@@ -1,6 +1,6 @@
 # Parallel Transaction Execution Notes
 
-Last updated: 2026-02-24
+Last updated: 2026-03-11
 
 ## Scope
 
@@ -9,6 +9,17 @@ This document summarizes:
 1. The current serial execution path in this workspace.
 2. The agreed target direction for parallel transaction execution.
 3. Key constraints and open decisions to pick up later.
+
+## Progress Update (2026-03-11)
+
+### Planning Decision
+
+1. For this research branch, Phase 5 rollout work is explicitly deferred.
+2. While Phase 4 semantics-parity work is still in progress, the next design track is balance-delta write sets:
+- tx-local balance changes should record relative changes when possible (`+x` / `-x`) instead of eagerly materializing a final absolute balance
+- the main goal is to reduce avoidable conflicts between speculative transactions that touch the same balance but do not semantically depend on the exact intermediate value
+3. A dedicated design note now lives in:
+- `graft/coreth/PARALLEL_TX_BALANCE_DELTA_PLAN.md`
 
 ## Progress Update (2026-02-24)
 
@@ -450,6 +461,27 @@ Goal: safe activation and observability.
 
 2. Gate by config/network rollout policy.
 3. Keep serial processor path available as operational fallback until confidence target is met.
+
+Status for this workspace: deferred for the current research project.
+
+### Phase 6: Balance Delta Write Sets
+
+Goal: reduce false balance conflicts by recording relative balance mutations in tx-local write sets when absolute overwrite semantics are not required.
+
+1. Keep `SetBalance(addr, value)` as an explicit absolute overwrite operation.
+2. Change `AddBalance(addr, amount)` and `SubBalance(addr, amount)` to accumulate a balance delta in the tx-local write set instead of forcing:
+- `GetBalance(addr)`
+- compute final balance
+- `SetBalance(addr, finalValue)`
+3. Preserve tx-local read-your-writes semantics:
+- `GetBalance(addr)` should resolve `base balance + accumulated delta` unless an explicit absolute balance overwrite already exists
+4. Apply delta entries against the current canonical balance only during ordered commit.
+5. Keep lifecycle operations (`CreateAccount`, `DestructAccount`, `DestructAccount6780`) as the source of truth for account existence transitions.
+
+Acceptance criteria:
+- txs that only contribute commutative balance deltas no longer conflict solely because another tx touched the same balance first
+- txs that truly depend on the observed balance still conflict via the read set
+- final committed balances remain serial-equivalent
 
 ## API Contract (Current Design)
 

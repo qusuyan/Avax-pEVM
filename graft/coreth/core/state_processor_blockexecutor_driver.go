@@ -18,7 +18,7 @@ import (
 )
 
 type txExecutionResult struct {
-	txState *parallel.TxnState
+	txState *parallel.DeltaTxnState
 	receipt *types.Receipt
 	gasUsed uint64
 }
@@ -126,11 +126,11 @@ func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex
 		return err
 	}
 
-	txState := parallel.NewTxnState(d.blockState, tx.Hash(), txIndex, workerID, 1)
+	txState := parallel.NewDeltaTxnState(d.blockState, tx.Hash(), txIndex, workerID, 1)
 
 	remainingGasSnapshot := d.remainingGas.Load()
 	gp := new(GasPool).AddGas(remainingGasSnapshot)
-	evm, err := d.acquireWorkerEVM(workerID, txState, msg)
+	evm, err := d.acquireWorkerEVM(workerID)
 	if err != nil {
 		slot.state.Store(txSlotIdle)
 		return err
@@ -257,7 +257,7 @@ func (d *stateProcessorBlockExecutorDriver) workerIDFromContext(ctx context.Cont
 	return workerID, nil
 }
 
-func (d *stateProcessorBlockExecutorDriver) acquireWorkerEVM(workerID int, txState *parallel.TxnState, msg *Message) (*vm.EVM, error) {
+func (d *stateProcessorBlockExecutorDriver) acquireWorkerEVM(workerID int) (*vm.EVM, error) {
 	if len(d.evmByWorker) == 0 {
 		return nil, fmt.Errorf("no worker EVMs configured")
 	}
@@ -284,7 +284,7 @@ func normalizeWorkerCount(configured int) int {
 
 func (d *stateProcessorBlockExecutorDriver) initWorkerEVMs() {
 	// Use one lightweight placeholder tx-state to initialize worker-scoped EVMs.
-	placeholder := parallel.NewTxnState(d.blockState, common.Hash{}, 0, 0, 1)
+	placeholder := parallel.NewDeltaTxnState(d.blockState, common.Hash{}, 0, 0, 1)
 	for i := range d.evmByWorker {
 		d.evmByWorker[i] = vm.NewEVM(d.blockCtx, vm.TxContext{}, placeholder, d.config, d.vmCfg)
 	}

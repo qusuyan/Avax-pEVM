@@ -450,3 +450,364 @@ func TestStateDBLastWriterBlockStateRejectsMissingWorkerReader(t *testing.T) {
 		t.Fatalf("expected missing reader error, got %v", err)
 	}
 }
+
+func TestStateDBLastWriterBlockStateMergesBalanceDeltasInOverlay(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	addr := common.HexToAddress("0x7777777777777777777777777777777777777777")
+
+	ws0 := NewTxWriteSet()
+	ws0.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(3)))
+	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
+		t.Fatalf("failed to apply first delta: %v", err)
+	}
+	ws1 := NewTxWriteSet()
+	ws1.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(4)))
+	if err := blockState.ApplyWriteSet(0, 2, ws1); err != nil {
+		t.Fatalf("failed to apply second delta: %v", err)
+	}
+
+	entry := blockState.loadObjectState(BalanceKey(addr))
+	if entry == nil {
+		t.Fatal("expected canonical balance entry")
+	}
+	bw, ok := entry.Value.BalanceWrite()
+	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(7)) != 0 {
+		t.Fatalf("unexpected canonical merged delta: %#v", bw)
+	}
+	if entry.Version != 2 {
+		t.Fatalf("unexpected canonical version: %d", entry.Version)
+	}
+}
+
+func TestStateDBLastWriterBlockStateReadResolvesDeltaToSet(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	addr := common.HexToAddress("0x8888888888888888888888888888888888888888")
+	seed.SetBalance(addr, uint256.NewInt(11))
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+
+	ws := NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+		t.Fatalf("failed to apply delta write-set: %v", err)
+	}
+
+	value, err := blockState.Read(BalanceKey(addr), 0)
+	if err != nil {
+		t.Fatalf("balance read failed: %v", err)
+	}
+	balance, ok := value.Value.Balance()
+	if !ok || balance.Cmp(uint256.NewInt(16)) != 0 {
+		t.Fatalf("unexpected resolved balance: %v", balance)
+	}
+	entry := blockState.loadObjectState(BalanceKey(addr))
+	if entry == nil {
+		t.Fatal("expected canonical balance entry after read")
+	}
+	if balance, ok := entry.Value.Balance(); !ok || balance.Cmp(uint256.NewInt(16)) != 0 {
+		t.Fatalf("expected canonical balance entry to be normalized to set(16), got %v", balance)
+	}
+}
+
+func TestStateDBLastWriterBlockStateWriteBackMaterializesBalanceDeltas(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	addrInc := common.HexToAddress("0x9999999999999999999999999999999999999999")
+	addrDec := common.HexToAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	seed.SetBalance(addrInc, uint256.NewInt(10))
+	seed.SetBalance(addrDec, uint256.NewInt(10))
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+
+	wsInc := NewTxWriteSet()
+	wsInc.Set(BalanceKey(addrInc), NewBalanceDeltaValue(false, uint256.NewInt(4)))
+	if err := blockState.ApplyWriteSet(0, 1, wsInc); err != nil {
+		t.Fatalf("failed to apply increment delta: %v", err)
+	}
+	wsDec := NewTxWriteSet()
+	wsDec.Set(BalanceKey(addrDec), NewBalanceDeltaValue(true, uint256.NewInt(3)))
+	if err := blockState.ApplyWriteSet(1, 2, wsDec); err != nil {
+		t.Fatalf("failed to apply decrement delta: %v", err)
+	}
+
+	if err := blockState.WriteBack(); err != nil {
+		t.Fatalf("writeback failed: %v", err)
+	}
+	if got := statedb.GetBalance(addrInc); got.Cmp(uint256.NewInt(14)) != 0 {
+		t.Fatalf("unexpected incremented balance after writeback: %s", got)
+	}
+	if got := statedb.GetBalance(addrDec); got.Cmp(uint256.NewInt(7)) != 0 {
+		t.Fatalf("unexpected decremented balance after writeback: %s", got)
+	}
+}
+
+func TestStateDBLastWriterBlockStateExactOpposingDeltasDropCanonicalBalanceWrite(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
+
+	ws0 := NewTxWriteSet()
+	ws0.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
+		t.Fatalf("failed to apply first delta: %v", err)
+	}
+	if entry := blockState.loadObjectState(BalanceKey(addr)); entry == nil {
+		t.Fatal("expected canonical balance entry after first delta")
+	}
+
+	ws1 := NewTxWriteSet()
+	ws1.Set(BalanceKey(addr), NewBalanceDeltaValue(true, uint256.NewInt(5)))
+	if err := blockState.ApplyWriteSet(1, 2, ws1); err != nil {
+		t.Fatalf("failed to apply second delta: %v", err)
+	}
+
+	if entry := blockState.loadObjectState(BalanceKey(addr)); entry != nil {
+		t.Fatalf("expected exact opposing canonical deltas to remove the balance entry, got %#v", entry)
+	}
+}
+
+func TestStateDBLastWriterBlockStateDeltaThenSetSetDominates(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	addr := common.HexToAddress("0xdddddddddddddddddddddddddddddddddddddddd")
+
+	ws := NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+		t.Fatalf("failed to apply delta: %v", err)
+	}
+	ws = NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceSetValue(uint256.NewInt(9)))
+	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
+		t.Fatalf("failed to apply set: %v", err)
+	}
+
+	entry := blockState.loadObjectState(BalanceKey(addr))
+	if entry == nil {
+		t.Fatal("expected canonical balance entry")
+	}
+	if balance, ok := entry.Value.Balance(); !ok || balance.Cmp(uint256.NewInt(9)) != 0 {
+		t.Fatalf("expected set to dominate delta with final balance 9, got %v", balance)
+	}
+}
+
+func TestStateDBLastWriterBlockStateSetThenDeltaAppliesOnTop(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	addr := common.HexToAddress("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+
+	ws := NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceSetValue(uint256.NewInt(9)))
+	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+		t.Fatalf("failed to apply set: %v", err)
+	}
+	ws = NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
+		t.Fatalf("failed to apply delta: %v", err)
+	}
+
+	entry := blockState.loadObjectState(BalanceKey(addr))
+	if entry == nil {
+		t.Fatal("expected canonical balance entry")
+	}
+	if balance, ok := entry.Value.Balance(); !ok || balance.Cmp(uint256.NewInt(14)) != 0 {
+		t.Fatalf("expected delta to apply on top of set with final balance 14, got %v", balance)
+	}
+}
+
+func TestStateDBLastWriterBlockStateDestructedAccountWithPendingDeltaEndsAtZero(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	addr := common.HexToAddress("0xffffffffffffffffffffffffffffffffffffffff")
+	seed.SetBalance(addr, uint256.NewInt(10))
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+
+	ws := NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws.DestructAccount(addr)
+	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+		t.Fatalf("failed to apply destructing delta write-set: %v", err)
+	}
+	if err := blockState.WriteBack(); err != nil {
+		t.Fatalf("writeback failed: %v", err)
+	}
+	if statedb.Exist(addr) {
+		t.Fatal("expected account to be destructed")
+	}
+	if got := statedb.GetBalance(addr); !got.IsZero() {
+		t.Fatalf("expected destructed account balance to be zero, got %s", got)
+	}
+}
+
+func TestStateDBLastWriterBlockStateLaterDestructClearsPriorCanonicalDelta(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	addr := common.HexToAddress("0x1111222233334444555566667777888899990000")
+	seed.SetBalance(addr, uint256.NewInt(10))
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+
+	ws0 := NewTxWriteSet()
+	ws0.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
+		t.Fatalf("failed to apply initial delta: %v", err)
+	}
+	entry := blockState.loadObjectState(BalanceKey(addr))
+	if entry == nil {
+		t.Fatal("expected canonical balance entry after delta")
+	}
+	bw, ok := entry.Value.BalanceWrite()
+	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
+		t.Fatalf("unexpected canonical delta entry before destruct: %#v", bw)
+	}
+
+	ws1 := NewTxWriteSet()
+	ws1.DestructAccount(addr)
+	if err := blockState.ApplyWriteSet(1, 2, ws1); err != nil {
+		t.Fatalf("failed to apply later destruct: %v", err)
+	}
+	entry = blockState.loadObjectState(BalanceKey(addr))
+	if entry == nil {
+		t.Fatal("expected canonical balance entry after destruct")
+	}
+	if balance, ok := entry.Value.Balance(); !ok || !balance.IsZero() {
+		t.Fatalf("expected later destruct to replace prior canonical delta with zero set, got %v", balance)
+	}
+
+	if err := blockState.WriteBack(); err != nil {
+		t.Fatalf("writeback failed: %v", err)
+	}
+	if statedb.Exist(addr) {
+		t.Fatal("expected account to be destructed after writeback")
+	}
+	if got := statedb.GetBalance(addr); !got.IsZero() {
+		t.Fatalf("expected destructed account balance to be zero, got %s", got)
+	}
+}
+
+func TestStateDBLastWriterBlockStateCreatePlusDeltaWriteBackMatchesSerial(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	addr := common.HexToAddress("0x1212121212121212121212121212121212121212")
+
+	txState := NewDeltaTxnState(blockState, txnHash0, 0, 0, 1)
+	txState.CreateAccount(addr)
+	txState.AddBalance(addr, uint256.NewInt(5))
+	if err := txState.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit delta tx state: %v", err)
+	}
+	if err := blockState.WriteBack(); err != nil {
+		t.Fatalf("writeback failed: %v", err)
+	}
+	if !statedb.Exist(addr) {
+		t.Fatal("expected created account to exist after writeback")
+	}
+	if got := statedb.GetBalance(addr); got.Cmp(uint256.NewInt(5)) != 0 {
+		t.Fatalf("unexpected created-account balance after writeback: %s", got)
+	}
+}
+
+func TestSequentialBlockStateApplyWriteSetMaterializesBalanceDeltas(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	addr := common.HexToAddress("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	seed.SetBalance(addr, uint256.NewInt(10))
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewSequentialBlockState(statedb)
+
+	ws := NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceDeltaValue(false, uint256.NewInt(3)))
+	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+		t.Fatalf("failed to apply sequential delta: %v", err)
+	}
+	ws = NewTxWriteSet()
+	ws.Set(BalanceKey(addr), NewBalanceDeltaValue(true, uint256.NewInt(1)))
+	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
+		t.Fatalf("failed to apply sequential decrement delta: %v", err)
+	}
+
+	if got := statedb.GetBalance(addr); got.Cmp(uint256.NewInt(12)) != 0 {
+		t.Fatalf("unexpected sequential balance after delta materialization: %s", got)
+	}
+}

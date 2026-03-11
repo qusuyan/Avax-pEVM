@@ -94,7 +94,7 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 	for addr, lifecycle := range ws.accountLifecycleChanges {
 		if lifecycle == lifecycleCreated {
 			b.base.CreateAccount(addr)
-		} else if lifecycle == lifecycleDestructed {
+		} else if lifecycle == lifecycleDestructed || lifecycle == lifecycleCreatedAndDestructed {
 			b.base.SelfDestruct(addr)
 		}
 	}
@@ -102,8 +102,17 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 	for key, write := range ws.Entries() {
 		switch key.Kind {
 		case StateObjectBalance:
-			if balance, ok := write.Balance(); ok {
-				b.base.SetBalance(key.Address, balance)
+			if balanceWrite, ok := write.BalanceWrite(); ok {
+				switch balanceWrite.Kind {
+				case BalanceWriteSet:
+					b.base.SetBalance(key.Address, &balanceWrite.Set)
+				case BalanceWriteDelta:
+					if balanceWrite.Delta.Negative {
+						b.base.SubBalance(key.Address, &balanceWrite.Delta.Amount)
+					} else {
+						b.base.AddBalance(key.Address, &balanceWrite.Delta.Amount)
+					}
+				}
 			}
 		case StateObjectNonce:
 			if nonce, ok := write.Nonce(); ok {

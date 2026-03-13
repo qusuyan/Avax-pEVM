@@ -45,14 +45,12 @@ func (t *DeltaTxnState) GetBalance(addr common.Address) *uint256.Int {
 				return cloneU256(&write.Set)
 			case BalanceWriteDelta:
 				baseBalance := new(uint256.Int)
-				if !t.writeSet.IsCreated(addr) {
-					baseValue, err := t.readFromBase(key)
-					if err != nil {
-						return uint256.NewInt(0)
-					}
-					if balance, ok := baseValue.Value.Balance(); ok {
-						baseBalance = balance
-					}
+				baseValue, err := t.readFromBase(key)
+				if err != nil {
+					return uint256.NewInt(0)
+				}
+				if balance, ok := baseValue.Value.Balance(); ok {
+					baseBalance = balance
 				}
 				resolved := resolveBalanceWrite(baseBalance, write)
 				t.writeSet.Set(key, NewBalanceSetValue(resolved))

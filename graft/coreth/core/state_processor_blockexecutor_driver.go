@@ -17,15 +17,15 @@ import (
 	ethparams "github.com/ava-labs/libevm/params"
 )
 
-type txExecutionResult struct {
-	txState *parallel.DeltaTxnState
-	receipt *types.Receipt
-	gasUsed uint64
+type txExecutionData struct {
+	txState    *parallel.DeltaTxnState
+	execResult *blockexecutor.TxResult
+	gasUsed    uint64
 }
 
 type txExecutionSlot struct {
-	state  atomic.Uint32
-	result atomic.Pointer[txExecutionResult]
+	state atomic.Uint32
+	data  atomic.Pointer[txExecutionData]
 }
 
 const (
@@ -139,8 +139,15 @@ func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex
 
 	result, err := ApplyMessage(evm, msg, gp)
 	if err != nil {
-		slot.state.Store(txSlotIdle)
-		return err
+		// ApplyMessage has an error - it may be resolved during validation
+		data := &txExecutionData{
+			txState:    txState,
+			execResult: &blockexecutor.TxResult{Err: err},
+			gasUsed:    0,
+		}
+		slot.data.Store(data)
+		slot.state.Store(txSlotReady)
+		return nil
 	}
 
 	receipt := &types.Receipt{
@@ -168,12 +175,12 @@ func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex
 	receipt.Logs = txState.GetLogs(tx.Hash(), d.blockNumber.Uint64(), d.blockHash)
 	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 
-	execResult := &txExecutionResult{
-		txState: txState,
-		receipt: receipt,
-		gasUsed: result.UsedGas,
+	execResult := &txExecutionData{
+		txState:    txState,
+		execResult: &blockexecutor.TxResult{Receipt: receipt},
+		gasUsed:    result.UsedGas,
 	}
-	slot.result.Store(execResult)
+	slot.data.Store(execResult)
 	slot.state.Store(txSlotReady)
 
 	return nil
@@ -191,18 +198,22 @@ func (d *stateProcessorBlockExecutorDriver) Validate(ctx context.Context, txInde
 	if slot.state.Load() != txSlotReady {
 		return false, fmt.Errorf("tx %d is not ready for validation", txIndex)
 	}
-	result := slot.result.Load()
+	result := slot.data.Load()
 	if result == nil {
 		return false, fmt.Errorf("tx %d has no execution result to validate", txIndex)
 	}
-	// validate block has enough gas
+	// validate if read set has changed
+	if !d.blockState.ValidateReadSet(result.txState.ReadSet(), workerID) {
+		return false, nil
+	}
+	// validate if gas remain is sufficient - since read set is consistent, replaying will not change anything
 	if result.gasUsed > d.remainingGas.Load() {
 		return false, ErrGasLimitReached
 	}
-	return d.blockState.ValidateReadSet(result.txState.ReadSet(), workerID), nil
+	return true, nil
 }
 
-func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*types.Receipt, error) {
+func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.TxResult, error) {
 	if txIndex < 0 || txIndex >= len(d.txs) {
 		return nil, fmt.Errorf("tx index %d out of range", txIndex)
 	}
@@ -210,10 +221,16 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*types.Receipt,
 	if !slot.state.CompareAndSwap(txSlotReady, txSlotRunning) {
 		return nil, fmt.Errorf("tx %d is not ready for commit", txIndex)
 	}
-	result := slot.result.Load()
-	if result == nil {
+	result := slot.data.Load()
+	if result == nil || result.execResult == nil {
 		slot.state.Store(txSlotReady)
 		return nil, fmt.Errorf("tx %d has no execution result to commit", txIndex)
+	}
+
+	if result.execResult.Err != nil {
+		// Txn failed, no gas consumed, continue
+		slot.state.Store(txSlotReady)
+		return result.execResult, nil
 	}
 
 	remainingAfter, err := d.consumeGas(result.gasUsed)
@@ -226,11 +243,11 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*types.Receipt,
 		return nil, err
 	}
 
-	result.receipt.CumulativeGasUsed = d.initialGasLimit - remainingAfter
-	slot.result.Store(nil)
+	result.execResult.Receipt.CumulativeGasUsed = d.initialGasLimit - remainingAfter
+	slot.data.Store(nil)
 	slot.state.Store(txSlotIdle)
 
-	return result.receipt, nil
+	return result.execResult, nil
 }
 
 func (d *stateProcessorBlockExecutorDriver) consumeGas(gasUsed uint64) (uint64, error) {

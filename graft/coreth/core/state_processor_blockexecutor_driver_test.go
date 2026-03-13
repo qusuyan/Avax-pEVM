@@ -155,10 +155,14 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0); err != nil {
 		t.Fatalf("execute failed: %v", err)
 	}
-	receipt, err := driver.Commit(0)
+	result, err := driver.Commit(0)
 	if err != nil {
 		t.Fatalf("commit failed: %v", err)
 	}
+	if result == nil {
+		t.Fatalf("expected non-nil receipt")
+	}
+	receipt := result.Receipt
 	if receipt == nil {
 		t.Fatalf("expected non-nil receipt")
 	}

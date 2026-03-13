@@ -32,11 +32,14 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (types.Receipts,
 		if err := d.Execute(workerCtx, i); err != nil {
 			return nil, &TxIndexedError{Index: i, Err: err}
 		}
-		receipt, err := d.Commit(i)
+		result, err := d.Commit(i)
 		if err != nil {
 			return nil, &TxIndexedError{Index: i, Err: err}
 		}
-		receipts[i] = receipt
+		if result.Err != nil {
+			return nil, &TxIndexedError{Index: i, Err: result.Err}
+		}
+		receipts[i] = result.Receipt
 	}
 
 	return receipts, nil

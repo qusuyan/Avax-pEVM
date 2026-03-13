@@ -301,9 +301,6 @@ func (b *StateDBLastWriterBlockState) getOrLoadAccountCache(addr common.Address,
 	if len(b.readers) == 0 {
 		return nil, fmt.Errorf("nil baseline reader")
 	}
-	if cache, ok := b.loadAccountCache(addr); ok {
-		return cache, nil
-	}
 	reader, err := b.stateReaderForWorker(workerID)
 	if err != nil {
 		return nil, err

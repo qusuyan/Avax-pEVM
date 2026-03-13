@@ -1,7 +1,10 @@
 package parallel
 
 import (
+	"bytes"
+
 	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/holiman/uint256"
 )
@@ -65,6 +68,30 @@ func (t *DeltaTxnState) GetBalance(addr common.Address) *uint256.Int {
 		return balance
 	}
 	return uint256.NewInt(0)
+}
+
+// This function is copied from TxnState so that Empty will call GetBalance of DeltaTxnState
+func (t *DeltaTxnState) Empty(addr common.Address) bool {
+	if !t.Exist(addr) {
+		return true
+	}
+	// 1. check if the balance is zero
+	if !t.GetBalance(addr).IsZero() {
+		return false
+	}
+	// 2. check if the nonce is zero
+	if t.GetNonce(addr) != 0 {
+		return false
+	}
+	// 3. check if the code is non-empty (non-empty code makes account non-empty)
+	if !bytes.Equal(t.GetCodeHash(addr).Bytes(), types.EmptyCodeHash.Bytes()) {
+		return false
+	}
+	// 4. check if extra is empty
+	if extra := t.GetExtra(addr); extra != nil && !extra.IsZero() {
+		return false
+	}
+	return true
 }
 
 func (t *DeltaTxnState) mergeBalanceDelta(addr common.Address, negative bool, amount *uint256.Int) {

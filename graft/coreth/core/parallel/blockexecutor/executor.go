@@ -25,7 +25,7 @@ type TxResult struct {
 // by multiple concrete executor designs.
 type Driver interface {
 	TxCount() int
-	Execute(ctx context.Context, txIndex int) error
+	Execute(ctx context.Context, txIndex int, nonce uint32) error
 	Validate(ctx context.Context, txIndex int) (bool, error)
 	Commit(txIndex int) (*TxResult, error)
 }

@@ -35,7 +35,7 @@ func newTestDriver(txCount int, failValidateOnce map[int]bool) *testDriver {
 
 func (d *testDriver) TxCount() int { return d.txCount }
 
-func (d *testDriver) Execute(ctx context.Context, txIndex int) error {
+func (d *testDriver) Execute(ctx context.Context, txIndex int, nonce uint32) error {
 	if d.execHook != nil {
 		return d.execHook(ctx, txIndex)
 	}

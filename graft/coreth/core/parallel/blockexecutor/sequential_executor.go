@@ -29,7 +29,7 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (types.Receipts,
 			return nil, err
 		}
 
-		if err := d.Execute(workerCtx, i); err != nil {
+		if err := d.Execute(workerCtx, i, 1); err != nil {
 			return nil, &TxIndexedError{Index: i, Err: err}
 		}
 		result, err := d.Commit(i)

@@ -152,7 +152,7 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 		t.Fatalf("expected receiver to start with zero balance")
 	}
 
-	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0); err != nil {
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1); err != nil {
 		t.Fatalf("execute failed: %v", err)
 	}
 	result, err := driver.Commit(0)
@@ -204,10 +204,10 @@ func TestStateProcessorBlockExecutorDriverAtomicGasLimitOnCommit(t *testing.T) {
 	blockchain, driver, _ := newDriverTestSetup(t, 21000, alloc, types.Transactions{tx0, tx1}, vm.Config{})
 	defer blockchain.Stop()
 
-	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0); err != nil {
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1); err != nil {
 		t.Fatalf("execute tx0 failed: %v", err)
 	}
-	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 1); err != nil {
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 1, 1); err != nil {
 		t.Fatalf("execute tx1 failed: %v", err)
 	}
 
@@ -235,7 +235,7 @@ func TestStateProcessorBlockExecutorDriverExecuteRequiresWorkerID(t *testing.T) 
 	blockchain, driver, _ := newDriverTestSetup(t, 1_000_000, alloc, types.Transactions{tx}, vm.Config{ParallelExecutionWorkers: 1})
 	defer blockchain.Stop()
 
-	err := driver.Execute(context.Background(), 0)
+	err := driver.Execute(context.Background(), 0, 1)
 	if err == nil || err.Error() != "missing worker ID in execution context" {
 		t.Fatalf("expected missing worker ID error, got %v", err)
 	}
@@ -257,7 +257,7 @@ func TestStateProcessorBlockExecutorDriverExecuteRejectsOutOfRangeWorkerID(t *te
 	blockchain, driver, _ := newDriverTestSetup(t, 1_000_000, alloc, types.Transactions{tx}, vm.Config{ParallelExecutionWorkers: 1})
 	defer blockchain.Stop()
 
-	err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 0)
+	err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 0, 1)
 	if err == nil || err.Error() != "worker ID 1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)
 	}
@@ -290,12 +290,12 @@ func TestStateProcessorBlockExecutorDriverConcurrentExecute(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0)
+		err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1)
 		errs[0] = err
 	}()
 	go func() {
 		defer wg.Done()
-		err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 1)
+		err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 1, 1)
 		errs[1] = err
 	}()
 	wg.Wait()
@@ -333,7 +333,7 @@ func TestStateProcessorBlockExecutorDriverValidateUsesValidatingWorkerID(t *test
 	}
 	driver.blockState = recordingBlockState
 
-	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0); err != nil {
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1); err != nil {
 		t.Fatalf("execute failed: %v", err)
 	}
 	valid, err := driver.Validate(blockexecutor.WithWorkerID(context.Background(), 1), 0)
@@ -373,10 +373,10 @@ func TestStateProcessorBlockExecutorDriverReusesEVMSequentialExecute(t *testing.
 	if slotEVM == nil {
 		t.Fatalf("expected preinitialized worker EVM")
 	}
-	if err := driver.Execute(ctx, 0); err != nil {
+	if err := driver.Execute(ctx, 0, 1); err != nil {
 		t.Fatalf("execute tx0 failed: %v", err)
 	}
-	if err := driver.Execute(ctx, 1); err != nil {
+	if err := driver.Execute(ctx, 1, 1); err != nil {
 		t.Fatalf("execute tx1 failed: %v", err)
 	}
 	if driver.evmByWorker[0] != slotEVM {
@@ -404,10 +404,10 @@ func TestStateProcessorBlockExecutorDriverCreatesOneEVMPerWorker(t *testing.T) {
 	blockchain, driver, _ := newDriverTestSetup(t, 1_000_000, alloc, types.Transactions{tx0, tx1}, vm.Config{ParallelExecutionWorkers: 2})
 	defer blockchain.Stop()
 
-	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0); err != nil {
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1); err != nil {
 		t.Fatalf("execute tx0 failed: %v", err)
 	}
-	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 1); err != nil {
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 1, 1); err != nil {
 		t.Fatalf("execute tx1 failed: %v", err)
 	}
 	if len(driver.evmByWorker) != 2 {

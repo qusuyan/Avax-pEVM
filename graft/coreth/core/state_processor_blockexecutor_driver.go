@@ -95,7 +95,7 @@ func (d *stateProcessorBlockExecutorDriver) TxCount() int {
 	return len(d.txs)
 }
 
-func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex int) error {
+func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex int, nonce uint32) error {
 	if txIndex < 0 || txIndex >= len(d.txs) {
 		return fmt.Errorf("tx index %d out of range", txIndex)
 	}

@@ -309,7 +309,7 @@ func (b *StateDBLastWriterBlockState) getOrLoadAccountCache(addr common.Address,
 	if err != nil {
 		return nil, err
 	}
-	b.getOrCreateAccountPtr(addr).Store(cache)
+	b.getOrCreateAccountPtr(addr).CompareAndSwap(nil, cache)
 	return cache, nil
 }
 
@@ -332,7 +332,7 @@ func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot
 		return common.Hash{}, err
 	}
 	valueCopy := value
-	b.getOrCreateStoragePtr(addr, slot).Store(&valueCopy)
+	b.getOrCreateStoragePtr(addr, slot).CompareAndSwap(nil, &valueCopy)
 	return value, nil
 }
 

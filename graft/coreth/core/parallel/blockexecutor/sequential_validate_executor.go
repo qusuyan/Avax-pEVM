@@ -96,7 +96,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 					}
 					receipts[committed] = result.Receipt
 				} else {
-					if err := d.Execute(workerCtx, committed); err != nil {
+					if err := d.Execute(workerCtx, committed, 2); err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
 					}
@@ -125,7 +125,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 				runtime.Gosched()
 				continue
 			}
-			err := d.Execute(workerCtx, i)
+			err := d.Execute(workerCtx, i, 1)
 			if err != nil {
 				storeErr(&TxIndexedError{Index: i, Err: err})
 				return

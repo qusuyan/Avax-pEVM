@@ -81,7 +81,7 @@ func TestWriteToDestructedAccountShouldNotRecreate(t *testing.T) {
 	if err := txnState0.CommitTxn(); err != nil {
 		t.Fatalf("failed to commit txn 0: %v", err)
 	}
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("failed to write back block state: %v", err)
 	}
 
@@ -90,6 +90,68 @@ func TestWriteToDestructedAccountShouldNotRecreate(t *testing.T) {
 	}
 	if actual := statedb.GetBalance(addr); actual.Cmp(uint256.NewInt(0)) != 0 {
 		t.Fatalf("unexpected balance for destructed account: got %s, want 0", actual)
+	}
+}
+
+func TestRecreatedAccountReadsDoNotLeakBaselineState(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	txnHash2 := common.HexToHash("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+
+	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
+	slot := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+	slotValue := common.HexToHash("0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")
+	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55}
+
+	seed.CreateAccount(addr)
+	seed.SetBalance(addr, uint256.NewInt(99))
+	seed.SetNonce(addr, 7)
+	seed.SetCode(addr, code)
+	seed.SetState(addr, slot, slotValue)
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+
+	txnHashes := []common.Hash{txnHash0, txnHash1, txnHash2}
+	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1)
+
+	tx0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	tx0.SelfDestruct(addr)
+	if err := tx0.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit tx0: %v", err)
+	}
+
+	tx1 := NewTxnState(blockState, txnHash1, 1, 0, 1)
+	tx1.CreateAccount(addr)
+	tx1.SetBalance(addr, uint256.NewInt(5))
+	if err := tx1.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit tx1: %v", err)
+	}
+
+	tx2 := NewTxnState(blockState, txnHash2, 2, 0, 1)
+	if got := tx2.GetNonce(addr); got != 0 {
+		t.Fatalf("unexpected nonce leaked from baseline: got %d want 0", got)
+	}
+	if got := tx2.GetState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("unexpected storage leaked from baseline: got %s want %s", got, common.Hash{})
+	}
+	if got := tx2.GetCode(addr); len(got) != 0 {
+		t.Fatalf("unexpected code leaked from baseline: got %x want empty", got)
+	}
+	if got := tx2.GetCodeHash(addr); got != types.EmptyCodeHash {
+		t.Fatalf("unexpected code hash leaked from baseline: got %s want %s", got, types.EmptyCodeHash)
+	}
+	if got := tx2.GetBalance(addr); got.Cmp(uint256.NewInt(5)) != 0 {
+		t.Fatalf("unexpected recreated account balance: got %s want 5", got)
 	}
 }
 
@@ -197,7 +259,7 @@ func TestWriteBackPreloadAvoidsCanonicalAccountReload(t *testing.T) {
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if got := statedb.AccountReads; got != 0 {
@@ -238,7 +300,7 @@ func TestWriteBackPreloadAvoidsCanonicalStorageReload(t *testing.T) {
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if got := statedb.AccountReads; got != 0 {
@@ -382,7 +444,7 @@ func TestConcurrentReadThenWriteBack(t *testing.T) {
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if got := statedb.AccountReads; got != 0 {
@@ -559,7 +621,7 @@ func TestStateDBLastWriterBlockStateWriteBackMaterializesBalanceDeltas(t *testin
 		t.Fatalf("failed to apply decrement delta: %v", err)
 	}
 
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if got := statedb.GetBalance(addrInc); got.Cmp(uint256.NewInt(14)) != 0 {
@@ -683,7 +745,7 @@ func TestStateDBLastWriterBlockStateDestructedAccountWithPendingDeltaEndsAtZero(
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply destructing delta write-set: %v", err)
 	}
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if statedb.Exist(addr) {
@@ -741,7 +803,7 @@ func TestStateDBLastWriterBlockStateLaterDestructClearsPriorCanonicalDelta(t *te
 		t.Fatalf("expected later destruct to replace prior canonical delta with zero set, got %v", balance)
 	}
 
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if statedb.Exist(addr) {
@@ -767,7 +829,7 @@ func TestStateDBLastWriterBlockStateCreatePlusDeltaWriteBackMatchesSerial(t *tes
 	if err := txState.CommitTxn(); err != nil {
 		t.Fatalf("failed to commit delta tx state: %v", err)
 	}
-	if err := blockState.WriteBack(); err != nil {
+	if err := blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if !statedb.Exist(addr) {

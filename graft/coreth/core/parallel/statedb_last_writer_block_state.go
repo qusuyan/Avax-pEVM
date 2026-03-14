@@ -539,7 +539,7 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID in
 }
 
 // We can assume that when Commit is called, transactions have been fully applied and no more concurrent writes are happening, so we can safely materialize the last-writer-wins map into the underlying StateDB without additional synchronization.
-func (b *StateDBLastWriterBlockState) WriteBack() error {
+func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 	if b.statedb == nil {
 		return fmt.Errorf("nil base state")
 	}
@@ -635,7 +635,7 @@ func (b *StateDBLastWriterBlockState) WriteBack() error {
 	}
 
 	b.statedb.SetError(b.dbErr)
-	b.statedb.Finalise(true)
+	b.statedb.Finalise(deleteEmptyObjects)
 	return nil
 }
 
@@ -678,7 +678,7 @@ func (b *StateDBLastWriterBlockState) preloadCanonicalState() error {
 }
 
 func (b *StateDBLastWriterBlockState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
-	if err := b.WriteBack(); err != nil {
+	if err := b.WriteBack(deleteEmptyObjects); err != nil {
 		return common.Hash{}, fmt.Errorf("failed to write back block state: %w", err)
 	}
 	return b.statedb.Commit(block, deleteEmptyObjects, opts...)

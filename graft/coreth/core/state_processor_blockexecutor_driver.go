@@ -126,7 +126,7 @@ func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex
 		return err
 	}
 
-	txState := parallel.NewDeltaTxnState(d.blockState, tx.Hash(), txIndex, workerID, 1)
+	txState := parallel.NewDeltaTxnState(d.blockState, tx.Hash(), txIndex, workerID, nonce)
 
 	remainingGasSnapshot := d.remainingGas.Load()
 	gp := new(GasPool).AddGas(remainingGasSnapshot)

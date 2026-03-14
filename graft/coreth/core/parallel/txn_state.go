@@ -129,30 +129,41 @@ func (t *TxnState) SetBalance(addr common.Address, value *uint256.Int) {
 }
 
 func (t *TxnState) SubBalance(addr common.Address, amount *uint256.Int) {
+	current, _ := t.getBalance(addr, true)
 	if amount == nil || amount.IsZero() {
 		return
 	}
-	current := t.GetBalance(addr)
 	next := new(uint256.Int).Sub(current, amount)
 	t.SetBalance(addr, next)
 }
 
 func (t *TxnState) AddBalance(addr common.Address, amount *uint256.Int) {
+	current, _ := t.getBalance(addr, true)
 	if amount == nil || amount.IsZero() {
 		return
 	}
-	current := t.GetBalance(addr)
 	next := new(uint256.Int).Add(current, amount)
 	t.SetBalance(addr, next)
 }
 
 func (t *TxnState) GetBalance(addr common.Address) *uint256.Int {
-	if value, err := t.read(BalanceKey(addr)); err == nil {
-		if balance, ok := value.Balance(); ok {
-			return balance
-		}
+	if value, err := t.getBalance(addr, false); err == nil {
+		return value
 	}
 	return uint256.NewInt(0)
+}
+
+func (t *TxnState) getBalance(addr common.Address, createAccountIfNotExist bool) (*uint256.Int, error) {
+	value, err := t.read(BalanceKey(addr))
+	if err == nil {
+		if balance, ok := value.Balance(); ok {
+			return balance, nil
+		}
+	} else if createAccountIfNotExist && err.Error() == fmt.Sprintf("account does not exist: %v", addr) {
+		t.CreateAccount(addr)
+		return uint256.NewInt(0), nil
+	}
+	return nil, err
 }
 
 func (t *TxnState) GetNonce(addr common.Address) uint64 {

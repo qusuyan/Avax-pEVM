@@ -93,13 +93,13 @@ func (t *DeltaTxnState) Empty(addr common.Address) bool {
 }
 
 func (t *DeltaTxnState) mergeBalanceDelta(addr common.Address, negative bool, amount *uint256.Int) {
+	if !t.Exist(addr) {
+		t.CreateAccount(addr)
+	}
 	if amount == nil || amount.IsZero() {
 		return
 	}
 	key := BalanceKey(addr)
-	if !t.Exist(addr) {
-		t.CreateAccount(addr)
-	}
 	incomingWrite := &BalanceWrite{
 		Kind: BalanceWriteDelta,
 		Delta: BalanceDelta{

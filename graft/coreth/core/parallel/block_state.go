@@ -19,7 +19,7 @@ type BlockState interface {
 	AddLogs(txIndex int, logs []*types.Log) error
 	AddPreimages(txIndex int, preimages map[common.Hash][]byte) error
 	ValidateReadSet(rs *TxReadSet, workerID int) bool
-	WriteBack() error
+	WriteBack(deleteEmptyObjects bool) error
 	Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error)
 }
 
@@ -159,7 +159,7 @@ func (b *SequentialBlockState) ValidateReadSet(_ *TxReadSet, _ int) bool {
 	return true
 }
 
-func (b *SequentialBlockState) WriteBack() error {
+func (b *SequentialBlockState) WriteBack(bool) error {
 	// No-op since this BlockState writes directly to the base StateDB.
 	return nil
 }

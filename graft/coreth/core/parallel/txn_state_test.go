@@ -50,7 +50,7 @@ func (b *recordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { 
 
 func (b *recordingBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
 
-func (b *recordingBlockState) WriteBack() error { return nil }
+func (b *recordingBlockState) WriteBack(bool) error { return nil }
 
 func (b *recordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (common.Hash, error) {
 	return common.Hash{}, nil
@@ -78,7 +78,7 @@ func (b *balanceRecordingBlockState) AddPreimages(int, map[common.Hash][]byte) e
 
 func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
 
-func (b *balanceRecordingBlockState) WriteBack() error { return nil }
+func (b *balanceRecordingBlockState) WriteBack(bool) error { return nil }
 
 func (b *balanceRecordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (common.Hash, error) {
 	return common.Hash{}, nil
@@ -117,7 +117,7 @@ func (testBlockState) AddPreimages(int, map[common.Hash][]byte) error { return n
 
 func (testBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
 
-func (testBlockState) WriteBack() error {
+func (testBlockState) WriteBack(bool) error {
 	return nil
 }
 

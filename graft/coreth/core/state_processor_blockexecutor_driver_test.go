@@ -56,8 +56,8 @@ func (b *validateWorkerRecordingBlockState) ValidateReadSet(rs *parallel.TxReadS
 	return b.inner.ValidateReadSet(rs, workerID)
 }
 
-func (b *validateWorkerRecordingBlockState) WriteBack() error {
-	return b.inner.WriteBack()
+func (b *validateWorkerRecordingBlockState) WriteBack(deleteEmptyObjects bool) error {
+	return b.inner.WriteBack(deleteEmptyObjects)
 }
 
 func (b *validateWorkerRecordingBlockState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
@@ -176,7 +176,7 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 		t.Fatalf("state should not be materialized before WriteBack")
 	}
 
-	if err := driver.blockState.WriteBack(); err != nil {
+	if err := driver.blockState.WriteBack(true); err != nil {
 		t.Fatalf("writeback failed: %v", err)
 	}
 	if statedb.GetBalance(receiver).Cmp(uint256.NewInt(1)) != 0 {

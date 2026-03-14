@@ -135,6 +135,7 @@ func (p *StateProcessor) processSerial(block *types.Block, parent *types.Header,
 
 func (p *StateProcessor) processParallel(block *types.Block, parent *types.Header, statedb *state.StateDB, cfg vm.Config, execType string) (types.Receipts, []*types.Log, uint64, error) {
 	var (
+		header   = block.Header()
 		allLogs  []*types.Log
 		receipts types.Receipts
 	)
@@ -167,7 +168,8 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 	if len(receipts) > 0 {
 		usedGas = receipts[len(receipts)-1].CumulativeGasUsed
 	}
-	if err := blockState.WriteBack(); err != nil {
+	deleteEmptyObjects := p.config.IsByzantium(header.Number) || p.config.IsEIP158(header.Number)
+	if err := blockState.WriteBack(deleteEmptyObjects); err != nil {
 		return nil, nil, 0, fmt.Errorf("failed to write back block state: %w", err)
 	}
 

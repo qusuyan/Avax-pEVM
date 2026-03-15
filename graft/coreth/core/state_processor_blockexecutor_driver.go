@@ -206,10 +206,6 @@ func (d *stateProcessorBlockExecutorDriver) Validate(ctx context.Context, txInde
 	if !d.blockState.ValidateReadSet(result.txState.ReadSet(), workerID) {
 		return false, nil
 	}
-	// validate if gas remain is sufficient - since read set is consistent, replaying will not change anything
-	if result.gasUsed > d.remainingGas.Load() {
-		return false, ErrGasLimitReached
-	}
 	return true, nil
 }
 
@@ -231,6 +227,13 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.
 		// Txn failed, no gas consumed, continue
 		slot.state.Store(txSlotReady)
 		return result.execResult, nil
+	}
+
+	// Canonical block admission reserves the full tx gas limit up front via GasPool.SubGas(msg.GasLimit).
+	// Keep that final decision at commit time so validation only answers read-set consistency.
+	if d.messages[txIndex].GasLimit > d.remainingGas.Load() {
+		slot.state.Store(txSlotReady)
+		return nil, ErrGasLimitReached
 	}
 
 	remainingAfter, err := d.consumeGas(result.gasUsed)

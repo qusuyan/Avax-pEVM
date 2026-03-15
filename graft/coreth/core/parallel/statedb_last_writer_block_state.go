@@ -105,39 +105,6 @@ func (b *StateDBLastWriterBlockState) loadObjectState(key StateObjectKey) *Versi
 	return object
 }
 
-func (b *StateDBLastWriterBlockState) resolveBalanceEntryForRead(key StateObjectKey, workerID int) (*VersionedValue, error) {
-	for {
-		entry := b.loadObjectState(key)
-		if entry == nil {
-			return nil, nil
-		}
-		if _, ok := entry.Value.Balance(); ok {
-			return entry, nil
-		}
-		bw, ok := entry.Value.BalanceWrite()
-		if !ok {
-			return entry, nil
-		}
-		cache, err := b.getOrLoadAccountCache(key.Address, workerID)
-		if err != nil {
-			return nil, err
-		}
-		baseBalance := new(uint256.Int)
-		if cache != nil && cache.Data != nil && cache.Data.Balance != nil {
-			baseBalance = cloneU256(cache.Data.Balance)
-		}
-		resolved := resolveBalanceWrite(baseBalance, bw)
-		resolvedEntry := &VersionedValue{
-			Value:   NewBalanceSetValue(resolved),
-			Version: entry.Version,
-		}
-		ptr := b.getOrCreateObjectPtr(key)
-		if ptr.CompareAndSwap(entry, resolvedEntry) {
-			return resolvedEntry, nil
-		}
-	}
-}
-
 func (b *StateDBLastWriterBlockState) storeMergedBalanceLWW(key StateObjectKey, version ObjectVersion, incoming StateObjectValue) bool {
 	incomingWrite, ok := incoming.BalanceWrite()
 	if !ok {
@@ -356,20 +323,41 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 		return &VersionedValue{Value: StateObjectValue{}, Version: version}, nil
 	}
 
-	if key.Kind == StateObjectBalance {
-		entry, err := b.resolveBalanceEntryForRead(key, workerID)
-		if err != nil {
-			return nil, err
-		}
-		if entry != nil {
+	// If a previous txn has written to this state, return that value
+	// Note that if value is written and the account is later created again, the stale write would have been
+	// removed during ApplyWriteSet for the creation lifecycle. If there is an entry here we know it happens
+	// after the account creation.
+	if entry := b.loadObjectState(key); entry != nil {
+		if balanceWrite, ok := entry.Value.BalanceWrite(); key.Kind == StateObjectBalance && ok {
+			// We got a balanceWrite entry, need to resolve it before returning.
+			cache, err := b.getOrLoadAccountCache(key.Address, workerID)
+			if err != nil {
+				return nil, err
+			}
+			baseBalance := new(uint256.Int)
+			if cache != nil && cache.Data != nil && cache.Data.Balance != nil {
+				baseBalance = cloneU256(cache.Data.Balance)
+			}
+			resolved := resolveBalanceWrite(baseBalance, balanceWrite)
+			resolvedEntry := &VersionedValue{
+				Value:   NewBalanceSetValue(resolved),
+				Version: entry.Version,
+			}
+			ptr := b.getOrCreateObjectPtr(key)
+			ptr.CompareAndSwap(entry, resolvedEntry)
+			return resolvedEntry, nil
+		} else {
 			return entry, nil
 		}
 	}
 
-	if entry := b.loadObjectState(key); entry != nil {
-		return entry, nil
+	// Accounts created in this block start a fresh non-balance object epoch even
+	// if the committed baseline had prior nonce/code/storage.
+	if version != COMMITTED_VERSION && key.Kind != StateObjectBalance {
+		return &VersionedValue{Value: zeroStateObjectValue(key.Kind), Version: version}, nil
 	}
 
+	// Reading from StateDB. We first check if it is already in cache.
 	cache, err := b.getOrLoadAccountCache(key.Address, workerID)
 	if err != nil {
 		return nil, err

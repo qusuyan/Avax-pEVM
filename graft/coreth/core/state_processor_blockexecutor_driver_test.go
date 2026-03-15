@@ -27,6 +27,10 @@ type validateWorkerRecordingBlockState struct {
 	validateWorkerIDs []int
 }
 
+type validateAlwaysPassBlockState struct {
+	inner parallel.BlockState
+}
+
 func (b *validateWorkerRecordingBlockState) Exists(addr common.Address, workerID int) (bool, parallel.ObjectVersion, error) {
 	return b.inner.Exists(addr, workerID)
 }
@@ -61,6 +65,42 @@ func (b *validateWorkerRecordingBlockState) WriteBack(deleteEmptyObjects bool) e
 }
 
 func (b *validateWorkerRecordingBlockState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
+	return b.inner.Commit(block, deleteEmptyObjects, opts...)
+}
+
+func (b *validateAlwaysPassBlockState) Exists(addr common.Address, workerID int) (bool, parallel.ObjectVersion, error) {
+	return b.inner.Exists(addr, workerID)
+}
+
+func (b *validateAlwaysPassBlockState) Read(key parallel.StateObjectKey, workerID int) (*parallel.VersionedValue, error) {
+	return b.inner.Read(key, workerID)
+}
+
+func (b *validateAlwaysPassBlockState) Logs() []*types.Log {
+	return b.inner.Logs()
+}
+
+func (b *validateAlwaysPassBlockState) ApplyWriteSet(txIndex int, version parallel.ObjectVersion, ws *parallel.TxWriteSet) error {
+	return b.inner.ApplyWriteSet(txIndex, version, ws)
+}
+
+func (b *validateAlwaysPassBlockState) AddLogs(txIndex int, logs []*types.Log) error {
+	return b.inner.AddLogs(txIndex, logs)
+}
+
+func (b *validateAlwaysPassBlockState) AddPreimages(txIndex int, preimages map[common.Hash][]byte) error {
+	return b.inner.AddPreimages(txIndex, preimages)
+}
+
+func (b *validateAlwaysPassBlockState) ValidateReadSet(_ *parallel.TxReadSet, _ int) bool {
+	return true
+}
+
+func (b *validateAlwaysPassBlockState) WriteBack(deleteEmptyObjects bool) error {
+	return b.inner.WriteBack(deleteEmptyObjects)
+}
+
+func (b *validateAlwaysPassBlockState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
 	return b.inner.Commit(block, deleteEmptyObjects, opts...)
 }
 
@@ -216,6 +256,52 @@ func TestStateProcessorBlockExecutorDriverAtomicGasLimitOnCommit(t *testing.T) {
 	}
 	if _, err := driver.Commit(1); err != ErrGasLimitReached {
 		t.Fatalf("expected ErrGasLimitReached on tx1 commit, got %v", err)
+	}
+}
+
+func TestStateProcessorBlockExecutorDriverCommitChecksTxGasLimitAgainstRemainingBlockGas(t *testing.T) {
+	key1, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	key2, _ := crypto.HexToECDSA("8a1f9a8f3f709e18e0ad2ef889ca7d57f7d2f1d7f181f7f4a45f4a3f8f8c1a21")
+	sender1 := crypto.PubkeyToAddress(key1.PublicKey)
+	sender2 := crypto.PubkeyToAddress(key2.PublicKey)
+	receiver0 := common.HexToAddress("0x2323232323232323232323232323232323232323")
+	receiver1 := common.HexToAddress("0x2424242424242424242424242424242424242424")
+
+	alloc := types.GenesisAlloc{
+		sender1: {Balance: big.NewInt(9_000_000_000_000_000_000)},
+		sender2: {Balance: big.NewInt(9_000_000_000_000_000_000)},
+	}
+
+	cfg := *params.TestChainConfig
+	signer := types.MakeSigner(&cfg, big.NewInt(1), 1)
+	tx0 := makeSignedLegacyTx(t, key1, signer, 0, receiver0, 30_000)
+	tx1 := makeSignedLegacyTx(t, key2, signer, 0, receiver1, 50_000)
+
+	blockchain, driver, _ := newDriverTestSetup(t, 60_000, alloc, types.Transactions{tx0, tx1}, vm.Config{ParallelExecutionWorkers: 2})
+	defer blockchain.Stop()
+	driver.blockState = &validateAlwaysPassBlockState{inner: driver.blockState}
+
+	// Speculatively execute tx1 while the full block gas limit is still available.
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 1), 1, 1); err != nil {
+		t.Fatalf("execute tx1 failed: %v", err)
+	}
+	// Canonical tx0 commits first and leaves only 39,000 gas remaining.
+	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1); err != nil {
+		t.Fatalf("execute tx0 failed: %v", err)
+	}
+	if _, err := driver.Commit(0); err != nil {
+		t.Fatalf("commit tx0 failed: %v", err)
+	}
+
+	valid, err := driver.Validate(blockexecutor.WithWorkerID(context.Background(), 1), 1)
+	if err != nil {
+		t.Fatalf("validate tx1 failed: %v", err)
+	}
+	if !valid {
+		t.Fatalf("expected validation to succeed when read-set is unchanged")
+	}
+	if _, err := driver.Commit(1); err != ErrGasLimitReached {
+		t.Fatalf("expected ErrGasLimitReached during commit, got %v", err)
 	}
 }
 

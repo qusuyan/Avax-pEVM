@@ -38,18 +38,20 @@ type TxnState struct {
 	preimage map[common.Hash][]byte
 
 	// These are per-transaction
-	refund     uint64
-	transient  state.TransientStorage
-	accessList *state.AccessList
+	refund      uint64
+	refundPanic string
+	transient   state.TransientStorage
+	accessList  *state.AccessList
 }
 
 type txnWriteSetSnapshot struct {
-	writeSet   *TxWriteSet
-	logs       []*types.Log
-	preimage   map[common.Hash][]byte
-	refund     uint64
-	transient  state.TransientStorage
-	accessList *state.AccessList
+	writeSet    *TxWriteSet
+	logs        []*types.Log
+	preimage    map[common.Hash][]byte
+	refund      uint64
+	refundPanic string
+	transient   state.TransientStorage
+	accessList  *state.AccessList
 }
 
 var _ vm.StateDB = (*TxnState)(nil)
@@ -99,6 +101,9 @@ func (t *TxnState) CommitTxn() error {
 	if t.base == nil {
 		return fmt.Errorf("nil base state")
 	}
+	if t.refundPanic != "" {
+		panic(t.refundPanic)
+	}
 	if err := t.base.ApplyWriteSet(t.txIndex, version, t.writeSet); err != nil {
 		return err
 	}
@@ -116,7 +121,6 @@ func (t *TxnState) Finalise(deleteEmptyObjects bool) {
 	if err := t.CommitTxn(); err != nil {
 		panic(err)
 	}
-	return
 }
 
 func (t *TxnState) CreateAccount(addr common.Address) {
@@ -219,7 +223,9 @@ func (t *TxnState) AddRefund(gas uint64) {
 
 func (t *TxnState) SubRefund(gas uint64) {
 	if gas > t.refund {
-		panic(fmt.Sprintf("Refund counter below zero (gas: %d > refund: %d)", gas, t.refund))
+		t.refundPanic = fmt.Sprintf("Refund counter below zero (gas: %d > refund: %d)", gas, t.refund)
+		t.writeSetDirty = true
+		return
 	}
 	t.refund -= gas
 	t.writeSetDirty = true
@@ -231,6 +237,9 @@ func (t *TxnState) GetRefund() uint64 {
 
 func (t *TxnState) GetCommittedState(addr common.Address, state_key common.Hash, opt ...stateconf.StateDBStateOption) common.Hash {
 	// Commited state refers to the state before transaction execution - we directly query blockstate for data.
+	// TODO(parallel): propagate read-version mismatches here instead of swallowing the error.
+	// A speculative tx can otherwise continue after observing a newer committed value than the one
+	// recorded in its read set; see TestTxnStateGetCommittedStateIgnoresVersionChange.
 	canonicalKey := state.TransformStateKey(addr, state_key, opt...)
 	key := StorageKey(addr, canonicalKey)
 	versionedValue, _ := t.readFromBase(key)
@@ -245,6 +254,7 @@ func (t *TxnState) GetCommittedState(addr common.Address, state_key common.Hash,
 
 func (t *TxnState) GetState(addr common.Address, key common.Hash, opt ...stateconf.StateDBStateOption) common.Hash {
 	canonicalKey := state.TransformStateKey(addr, key, opt...)
+	// TODO(parallel): propagate read-version mismatches here instead of swallowing the error.
 	if value, err := t.read(StorageKey(addr, canonicalKey)); err == nil {
 		if storageValue, ok := value.Storage(); ok {
 			return storageValue
@@ -388,6 +398,7 @@ func (t *TxnState) RevertToSnapshot(i int) {
 		t.logs = nil
 		t.preimage = make(map[common.Hash][]byte)
 		t.refund = 0
+		t.refundPanic = ""
 		t.transient = state.NewTransientStorage()
 		t.accessList = state.NewAccessList()
 		t.writeSetDirty = false
@@ -399,6 +410,7 @@ func (t *TxnState) RevertToSnapshot(i int) {
 	t.logs = copyLogs(snapshot.logs)
 	t.preimage = copyPreimages(snapshot.preimage)
 	t.refund = snapshot.refund
+	t.refundPanic = snapshot.refundPanic
 	t.transient = snapshot.transient.Copy()
 	t.accessList = snapshot.accessList.Copy()
 	t.writeSetDirty = false
@@ -529,12 +541,13 @@ func (t *TxnState) write(key StateObjectKey, value StateObjectValue) {
 
 func (t *TxnState) captureWriteSetSnapshot() *txnWriteSetSnapshot {
 	return &txnWriteSetSnapshot{
-		writeSet:   t.writeSet.Clone(),
-		logs:       copyLogs(t.logs),
-		preimage:   copyPreimages(t.preimage),
-		refund:     t.refund,
-		transient:  t.transient.Copy(),
-		accessList: t.accessList.Copy(),
+		writeSet:    t.writeSet.Clone(),
+		logs:        copyLogs(t.logs),
+		preimage:    copyPreimages(t.preimage),
+		refund:      t.refund,
+		refundPanic: t.refundPanic,
+		transient:   t.transient.Copy(),
+		accessList:  t.accessList.Copy(),
 	}
 }
 

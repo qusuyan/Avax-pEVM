@@ -75,10 +75,7 @@ func newWithDB(config Config, db sync.DB[*RangeProof, struct{}], targetRoot ids.
 }
 
 func (db *database) GetMerkleRoot(context.Context) (ids.ID, error) {
-	root, err := db.db.Root()
-	if err != nil {
-		return ids.ID{}, err
-	}
+	root := db.db.Root()
 	return ids.ID(root), nil
 }
 

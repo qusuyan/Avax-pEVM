@@ -93,6 +93,64 @@ func TestWriteToDestructedAccountShouldNotRecreate(t *testing.T) {
 	}
 }
 
+func TestWriteBackSkipsNonBalanceWritesForDestructedAccount(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+	seed, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+
+	addr := common.HexToAddress("0x7777777777777777777777777777777777777777")
+	slot := common.HexToHash("0x1234")
+	slotValue := common.HexToHash("0xbeef")
+	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55}
+
+	seed.CreateAccount(addr)
+	seed.SetBalance(addr, uint256.NewInt(1))
+	root, err := seed.Commit(0, true)
+	if err != nil {
+		t.Fatalf("seed commit failed: %v", err)
+	}
+	if err := tdb.Commit(root, false); err != nil {
+		t.Fatalf("triedb commit failed: %v", err)
+	}
+	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+
+	tx0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	tx0.SetCode(addr, code)
+	tx0.SetState(addr, slot, slotValue)
+	tx0.SetNonce(addr, 9)
+	if err := tx0.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit tx0: %v", err)
+	}
+
+	tx1 := NewTxnState(blockState, txnHash1, 1, 0, 1)
+	tx1.SelfDestruct(addr)
+	if err := tx1.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit tx1: %v", err)
+	}
+
+	if err := blockState.WriteBack(true); err != nil {
+		t.Fatalf("failed to write back block state: %v", err)
+	}
+
+	if statedb.Exist(addr) {
+		t.Fatalf("account should not exist after selfdestruct writeback")
+	}
+	if got := statedb.GetCode(addr); len(got) != 0 {
+		t.Fatalf("destructed account should not retain code, got %x", got)
+	}
+	if got := statedb.GetNonce(addr); got != 0 {
+		t.Fatalf("destructed account should not retain nonce, got %d", got)
+	}
+	if got := statedb.GetState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("destructed account should not retain storage, got %s", got)
+	}
+}
+
 func TestRecreatedAccountReadsDoNotLeakBaselineState(t *testing.T) {
 	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -152,6 +210,38 @@ func TestRecreatedAccountReadsDoNotLeakBaselineState(t *testing.T) {
 	}
 	if got := tx2.GetBalance(addr); got.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected recreated account balance: got %s want 5", got)
+	}
+}
+
+func TestValidateReadSetDetectsSpeculativeCreatedAccountReads(t *testing.T) {
+	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, nil)
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 2)
+
+	addr := common.HexToAddress("0x9999999999999999999999999999999999999999")
+	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55}
+
+	// Simulate speculative execution of tx1 against an address that does not yet exist.
+	tx1 := NewTxnState(blockState, txnHash1, 1, 1, 1)
+	tx1.CreateAccount(addr)
+	if got := tx1.GetCodeHash(addr); got != types.EmptyCodeHash {
+		t.Fatalf("unexpected speculative code hash: got %s want %s", got, types.EmptyCodeHash)
+	}
+
+	// Canonical tx0 then creates and populates the same address before tx1 validates.
+	tx0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	tx0.CreateAccount(addr)
+	tx0.SetCode(addr, code)
+	if err := tx0.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit tx0: %v", err)
+	}
+
+	if blockState.ValidateReadSet(tx1.ReadSet(), 0) {
+		t.Fatalf("expected speculative created-account read-set validation to fail after prior tx populated account")
 	}
 }
 

@@ -1,6 +1,7 @@
 package parallel
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ava-labs/libevm/common"
@@ -26,6 +27,12 @@ type recordingBlockState struct {
 type balanceRecordingBlockState struct {
 	readCount int
 	balance   *uint256.Int
+}
+
+type changingStorageBlockState struct {
+	readCount int
+	addr      common.Address
+	slot      common.Hash
 }
 
 func (b *recordingBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
@@ -81,6 +88,37 @@ func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, int) bool { ret
 func (b *balanceRecordingBlockState) WriteBack(bool) error { return nil }
 
 func (b *balanceRecordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (common.Hash, error) {
+	return common.Hash{}, nil
+}
+
+func (b *changingStorageBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
+	return true, COMMITTED_VERSION, nil
+}
+
+func (b *changingStorageBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+	if key.Kind == StateObjectStorage && key.Address == b.addr && key.Slot == b.slot {
+		b.readCount++
+		if b.readCount == 1 {
+			return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x1")), Version: COMMITTED_VERSION}, nil
+		}
+		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x2")), Version: 1}, nil
+	}
+	return (&testBlockState{}).Read(key, 0)
+}
+
+func (b *changingStorageBlockState) Logs() []*types.Log { return nil }
+
+func (b *changingStorageBlockState) ApplyWriteSet(int, ObjectVersion, *TxWriteSet) error { return nil }
+
+func (b *changingStorageBlockState) AddLogs(int, []*types.Log) error { return nil }
+
+func (b *changingStorageBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+
+func (b *changingStorageBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+
+func (b *changingStorageBlockState) WriteBack(bool) error { return nil }
+
+func (b *changingStorageBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (common.Hash, error) {
 	return common.Hash{}, nil
 }
 
@@ -160,6 +198,30 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 	}
 	if _, ok := tx.writeSet.Get(StorageKey(addr, slot2)); !ok {
 		t.Fatalf("expected second storage slot write to be tracked in writeSet")
+	}
+}
+
+func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
+	addr := common.HexToAddress("0xabc")
+	slot := common.HexToHash("0x2")
+	base := &changingStorageBlockState{addr: addr, slot: slot}
+	tx := NewTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+
+	first := tx.GetCommittedState(addr, slot)
+	if first != common.HexToHash("0x1") {
+		t.Fatalf("unexpected first committed state: %s", first)
+	}
+	second := tx.GetCommittedState(addr, slot)
+	if second != common.HexToHash("0x2") {
+		t.Fatalf("unexpected second committed state: %s", second)
+	}
+
+	recordedVersion, ok := tx.ReadSet().objectVersions[StorageKey(addr, slot)]
+	if !ok {
+		t.Fatalf("expected read set version to be recorded")
+	}
+	if recordedVersion != COMMITTED_VERSION {
+		t.Fatalf("expected original version to remain recorded, got %d", recordedVersion)
 	}
 }
 
@@ -347,6 +409,9 @@ func TestTxnStateRevertToZeroSnapshotResetsTrackedState(t *testing.T) {
 	if got := tx.GetRefund(); got != 0 {
 		t.Fatalf("expected zero refund after revert to 0, got %d", got)
 	}
+	if tx.refundPanic != "" {
+		t.Fatalf("expected refund panic to be cleared after revert to 0, got %q", tx.refundPanic)
+	}
 	if got := tx.GetTransientState(addr, slot); got != (common.Hash{}) {
 		t.Fatalf("expected empty transient after revert to 0, got %s", got)
 	}
@@ -417,6 +482,51 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 	}
 	if got := len(txn.GetLogs(txn.TxHash(), 1, common.HexToHash("0x1"))); got != 1 {
 		t.Fatalf("expected exactly one log after reverting to snapshot4, got %d", got)
+	}
+}
+
+func TestTxnStateSubRefundDefersPanicUntilCommit(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x3333"), 4, 0, 0)
+
+	tx.SubRefund(1)
+
+	if tx.refundPanic == "" {
+		t.Fatal("expected refund panic to be recorded")
+	}
+
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			t.Fatal("expected CommitTxn to panic")
+		}
+		msg, ok := recovered.(string)
+		if !ok {
+			t.Fatalf("expected string panic message, got %T", recovered)
+		}
+		if !strings.Contains(msg, "Refund counter below zero") {
+			t.Fatalf("unexpected panic message: %q", msg)
+		}
+	}()
+
+	_ = tx.CommitTxn()
+}
+
+func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x4444"), 5, 0, 0)
+
+	snap := tx.Snapshot()
+	tx.SubRefund(1)
+	if tx.refundPanic == "" {
+		t.Fatal("expected refund panic to be recorded")
+	}
+
+	tx.RevertToSnapshot(snap)
+
+	if tx.refundPanic != "" {
+		t.Fatalf("expected refund panic to be cleared after revert, got %q", tx.refundPanic)
+	}
+	if err := tx.CommitTxn(); err != nil {
+		t.Fatalf("expected commit to succeed after reverting recorded refund panic: %v", err)
 	}
 }
 

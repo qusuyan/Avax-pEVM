@@ -110,19 +110,19 @@ func (t *DeltaTxnState) mergeBalanceDelta(addr common.Address, negative bool, am
 	if current, ok := t.writeSet.Get(key); ok {
 		currentWrite, ok := current.BalanceWrite()
 		if !ok {
+			t.recordWriteUndo(key)
 			t.writeSet.Set(key, StateObjectValue{balance: incomingWrite})
-			t.writeSetDirty = true
 			return
 		}
 		merged, keep := mergeBalanceWrites(currentWrite, incomingWrite)
+		t.recordWriteUndo(key)
 		if keep {
 			t.writeSet.Set(key, StateObjectValue{balance: merged})
 		} else {
 			t.writeSet.Delete(key)
 		}
-		t.writeSetDirty = true
 		return
 	}
+	t.recordWriteUndo(key)
 	t.writeSet.Set(key, StateObjectValue{balance: incomingWrite})
-	t.writeSetDirty = true
 }

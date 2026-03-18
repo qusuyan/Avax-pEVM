@@ -302,26 +302,26 @@ func TestTxnStateStorageReadUsesCanonicalizedKey(t *testing.T) {
 	}
 }
 
-func TestTxnStateSnapshotDirtyBitAndIndices(t *testing.T) {
+func TestTxnStateSnapshotIndices(t *testing.T) {
 	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 
-	if snap := tx.Snapshot(); snap != 0 {
-		t.Fatalf("expected empty snapshot index 0, got %d", snap)
+	if snap := tx.Snapshot(); snap != 1 {
+		t.Fatalf("expected first snapshot index 1, got %d", snap)
 	}
 
 	tx.SetBalance(addr, uint256.NewInt(1))
-	if snap := tx.Snapshot(); snap != 1 {
-		t.Fatalf("expected first dirty snapshot index 1, got %d", snap)
+	if snap := tx.Snapshot(); snap != 2 {
+		t.Fatalf("expected second snapshot index 2, got %d", snap)
 	}
 
-	if snap := tx.Snapshot(); snap != 1 {
-		t.Fatalf("expected unchanged snapshot index 1, got %d", snap)
+	if snap := tx.Snapshot(); snap != 3 {
+		t.Fatalf("expected third snapshot index 3, got %d", snap)
 	}
 
 	tx.SetNonce(addr, 2)
-	if snap := tx.Snapshot(); snap != 2 {
-		t.Fatalf("expected second dirty snapshot index 2, got %d", snap)
+	if snap := tx.Snapshot(); snap != 4 {
+		t.Fatalf("expected fourth snapshot index 4, got %d", snap)
 	}
 }
 
@@ -383,6 +383,172 @@ func TestTxnStateRevertToSnapshotRestoresWriteSetAndTxnLocalData(t *testing.T) {
 	}
 	if _, exists := tx.Preimages()[preimage2Key]; exists {
 		t.Fatalf("unexpected second preimage after revert")
+	}
+}
+
+func TestTxnStateRevertToSnapshotRestoresWritesRemovedByCreateAccount(t *testing.T) {
+	tx := NewTxnState(&recordingBlockState{}, common.HexToHash("0x5555"), 6, 0, 0)
+	addr := common.HexToAddress("0xcafe")
+	slot := common.HexToHash("0x9")
+
+	tx.SetNonce(addr, 3)
+	tx.SetCode(addr, []byte{0x60, 0x00})
+	tx.SetState(addr, slot, common.HexToHash("0xaa"))
+
+	snap := tx.Snapshot()
+
+	tx.CreateAccount(addr)
+	tx.SetState(addr, slot, common.HexToHash("0xbb"))
+
+	tx.RevertToSnapshot(snap)
+
+	if got := tx.GetNonce(addr); got != 3 {
+		t.Fatalf("unexpected nonce after revert: %d", got)
+	}
+	if got := tx.GetCodeSize(addr); got != 2 {
+		t.Fatalf("unexpected code size after revert: %d", got)
+	}
+	if got := tx.GetState(addr, slot); got != common.HexToHash("0xaa") {
+		t.Fatalf("unexpected storage after revert: %s", got)
+	}
+	if tx.writeSet.IsCreated(addr) {
+		t.Fatalf("expected create-account lifecycle change to be reverted")
+	}
+}
+
+func TestTxnStateRevertToSnapshotRestoresBalanceOverwrittenBySelfDestruct(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x6666"), 7, 0, 0)
+	addr := common.HexToAddress("0xbead")
+
+	tx.SetBalance(addr, uint256.NewInt(25))
+
+	snap := tx.Snapshot()
+
+	tx.SelfDestruct(addr)
+
+	tx.RevertToSnapshot(snap)
+
+	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(25)) != 0 {
+		t.Fatalf("unexpected balance after revert: %s", got)
+	}
+	if tx.HasSelfDestructed(addr) {
+		t.Fatalf("expected selfdestruct lifecycle change to be reverted")
+	}
+}
+
+func TestTxnStateUndoJournalNestedLifecycleSnapshots(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x7777"), 8, 0, 0)
+	addr := common.HexToAddress("0xaaaa")
+	slot1 := common.HexToHash("0x1")
+	slot2 := common.HexToHash("0x2")
+
+	tx.SetNonce(addr, 3)
+	tx.SetCode(addr, []byte{0x60, 0x01})
+	tx.SetState(addr, slot1, common.HexToHash("0x11"))
+	tx.SetBalance(addr, uint256.NewInt(9))
+	snap1 := tx.Snapshot()
+
+	tx.CreateAccount(addr)
+	tx.SetState(addr, slot2, common.HexToHash("0x22"))
+	tx.AddLog(&types.Log{Address: addr})
+	snap2 := tx.Snapshot()
+
+	tx.SelfDestruct(addr)
+	tx.SetBalance(addr, uint256.NewInt(4))
+	tx.AddPreimage(common.HexToHash("0x44"), []byte{0x44})
+
+	tx.RevertToSnapshot(snap2)
+
+	if tx.HasSelfDestructed(addr) {
+		t.Fatalf("expected selfdestruct change to be reverted at inner snapshot")
+	}
+	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(9)) != 0 {
+		t.Fatalf("unexpected balance after inner revert: %s", got)
+	}
+	if got := tx.GetState(addr, slot2); got != common.HexToHash("0x22") {
+		t.Fatalf("unexpected slot2 after inner revert: %s", got)
+	}
+	if got := len(tx.GetLogs(tx.TxHash(), 1, common.HexToHash("0x1"))); got != 1 {
+		t.Fatalf("expected inner log to remain after inner revert, got %d", got)
+	}
+	if got := len(tx.Preimages()); got != 0 {
+		t.Fatalf("expected preimages added after inner snapshot to be reverted, got %d", got)
+	}
+
+	tx.RevertToSnapshot(snap1)
+
+	if !tx.writeSet.IsCreated(addr) {
+		t.Fatalf("expected created lifecycle from pre-snapshot writes to remain after outer revert")
+	}
+	if got := tx.GetNonce(addr); got != 3 {
+		t.Fatalf("unexpected nonce after outer revert: %d", got)
+	}
+	if got := tx.GetCodeSize(addr); got != 2 {
+		t.Fatalf("unexpected code size after outer revert: %d", got)
+	}
+	if got := tx.GetState(addr, slot1); got != common.HexToHash("0x11") {
+		t.Fatalf("unexpected slot1 after outer revert: %s", got)
+	}
+	if got := tx.GetState(addr, slot2); got != (common.Hash{}) {
+		t.Fatalf("expected slot2 to be removed after outer revert, got %s", got)
+	}
+	if got := len(tx.GetLogs(tx.TxHash(), 1, common.HexToHash("0x1"))); got != 0 {
+		t.Fatalf("expected logs added after outer snapshot to be reverted, got %d", got)
+	}
+}
+
+func TestTxnStateUndoJournalRevertToZeroAfterMixedMutations(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x8888"), 9, 0, 0)
+	addr := common.HexToAddress("0xbbbb")
+	slot := common.HexToHash("0x3")
+
+	tx.SetNonce(addr, 1)
+	tx.SetCode(addr, []byte{0x60, 0x02})
+	tx.SetState(addr, slot, common.HexToHash("0xaa"))
+	tx.AddBalance(addr, uint256.NewInt(5))
+	tx.AddAddressToAccessList(addr)
+	tx.AddSlotToAccessList(addr, slot)
+	tx.SetTransientState(addr, slot, common.HexToHash("0x55"))
+	tx.AddLog(&types.Log{Address: addr})
+	tx.AddPreimage(common.HexToHash("0x99"), []byte{0x99})
+	tx.CreateAccount(addr)
+	tx.SetState(addr, slot, common.HexToHash("0xbb"))
+	tx.SelfDestruct(addr)
+
+	tx.RevertToSnapshot(0)
+
+	if tx.writeSet.IsCreated(addr) {
+		t.Fatalf("expected zero revert to clear lifecycle changes")
+	}
+	if tx.HasSelfDestructed(addr) {
+		t.Fatalf("expected zero revert to clear selfdestruct changes")
+	}
+	if got := tx.GetNonce(addr); got != 0 {
+		t.Fatalf("expected zero nonce after zero revert, got %d", got)
+	}
+	if got := tx.GetCodeSize(addr); got != 0 {
+		t.Fatalf("expected zero code size after zero revert, got %d", got)
+	}
+	if got := tx.GetState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("expected zero storage after zero revert, got %s", got)
+	}
+	if got := tx.GetBalance(addr); !got.IsZero() {
+		t.Fatalf("expected zero balance after zero revert, got %s", got)
+	}
+	if present := tx.AddressInAccessList(addr); present {
+		t.Fatalf("expected zero revert to clear access-list address")
+	}
+	if _, slotPresent := tx.SlotInAccessList(addr, slot); slotPresent {
+		t.Fatalf("expected zero revert to clear access-list slot")
+	}
+	if got := tx.GetTransientState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("expected zero revert to clear transient storage, got %s", got)
+	}
+	if got := len(tx.GetLogs(tx.TxHash(), 1, common.HexToHash("0x1"))); got != 0 {
+		t.Fatalf("expected zero revert to clear logs, got %d", got)
+	}
+	if got := len(tx.Preimages()); got != 0 {
+		t.Fatalf("expected zero revert to clear preimages, got %d", got)
 	}
 }
 
@@ -464,14 +630,14 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 	}
 
 	snapshot4 := txn.Snapshot()
-	if snapshot4 != 4 {
-		t.Fatalf("expected snapshot index 4 after reverting and snapshotting again, got %d", snapshot4)
+	if snapshot4 != 3 {
+		t.Fatalf("expected snapshot index 3 after reverting and snapshotting again, got %d", snapshot4)
 	}
 
 	txn.AddLog(&types.Log{})
 	snapshot5 := txn.Snapshot()
-	if snapshot5 != 5 {
-		t.Fatalf("expected snapshot index 5 after additional mutation, got %d", snapshot5)
+	if snapshot5 != 4 {
+		t.Fatalf("expected snapshot index 4 after additional mutation, got %d", snapshot5)
 	}
 
 	txn.RevertToSnapshot(snapshot4)

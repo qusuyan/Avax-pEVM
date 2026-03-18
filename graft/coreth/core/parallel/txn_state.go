@@ -29,8 +29,8 @@ type TxnState struct {
 	readSet  *TxReadSet
 
 	// Snapshots for transactional rollback during EVM execution.
-	writeSetSnapshots []*txnWriteSetSnapshot
-	writeSetDirty     bool
+	journal   []txnUndo
+	snapshots []int
 
 	// These never have conflicts with other transactions (write-only)
 	// but we need to write them back to block state at the end of transaction execution.
@@ -44,14 +44,90 @@ type TxnState struct {
 	accessList  *state.AccessList
 }
 
-type txnWriteSetSnapshot struct {
-	writeSet    *TxWriteSet
-	logs        []*types.Log
-	preimage    map[common.Hash][]byte
-	refund      uint64
-	refundPanic string
-	transient   state.TransientStorage
-	accessList  *state.AccessList
+type txnUndo interface {
+	undo(*TxnState)
+}
+
+type undoWriteSetEntry struct {
+	key  StateObjectKey
+	prev *StateObjectValue
+}
+
+func (u undoWriteSetEntry) undo(t *TxnState) {
+	if u.prev == nil {
+		t.writeSet.Delete(u.key)
+		return
+	}
+	t.writeSet.Set(u.key, *u.prev)
+}
+
+type undoLifecycle struct {
+	addr common.Address
+	prev AccountLifecycle
+}
+
+func (u undoLifecycle) undo(t *TxnState) {
+	if u.prev == lifecycleUndoAbsent {
+		delete(t.writeSet.accountLifecycleChanges, u.addr)
+		return
+	}
+	t.writeSet.accountLifecycleChanges[u.addr] = u.prev
+}
+
+type undoLogAppend struct{}
+
+func (undoLogAppend) undo(t *TxnState) {
+	t.logs = t.logs[:len(t.logs)-1]
+}
+
+type undoPreimageAdd struct {
+	hash common.Hash
+}
+
+func (u undoPreimageAdd) undo(t *TxnState) {
+	delete(t.preimage, u.hash)
+}
+
+type undoRefund struct {
+	prev uint64
+}
+
+func (u undoRefund) undo(t *TxnState) {
+	t.refund = u.prev
+}
+
+type undoRefundPanic struct {
+}
+
+func (u undoRefundPanic) undo(t *TxnState) {
+	t.refundPanic = ""
+}
+
+type undoTransientState struct {
+	addr common.Address
+	key  common.Hash
+	prev common.Hash
+}
+
+func (u undoTransientState) undo(t *TxnState) {
+	t.transient.Set(u.addr, u.key, u.prev)
+}
+
+type undoAccessListAddressAdd struct {
+	addr common.Address
+}
+
+func (u undoAccessListAddressAdd) undo(t *TxnState) {
+	t.accessList.DeleteAddress(u.addr)
+}
+
+type undoAccessListSlotAdd struct {
+	addr common.Address
+	slot common.Hash
+}
+
+func (u undoAccessListSlotAdd) undo(t *TxnState) {
+	t.accessList.DeleteSlot(u.addr, u.slot)
 }
 
 var _ vm.StateDB = (*TxnState)(nil)
@@ -124,8 +200,8 @@ func (t *TxnState) Finalise(deleteEmptyObjects bool) {
 }
 
 func (t *TxnState) CreateAccount(addr common.Address) {
+	t.recordCreateAccountUndo(addr)
 	t.writeSet.CreateAccount(addr)
-	t.writeSetDirty = true
 }
 
 func (t *TxnState) SetBalance(addr common.Address, value *uint256.Int) {
@@ -217,18 +293,20 @@ func (t *TxnState) GetCodeSize(addr common.Address) int {
 }
 
 func (t *TxnState) AddRefund(gas uint64) {
+	t.journal = append(t.journal, undoRefund{prev: t.refund})
 	t.refund += gas
-	t.writeSetDirty = true
 }
 
 func (t *TxnState) SubRefund(gas uint64) {
+	t.journal = append(t.journal, undoRefund{prev: t.refund})
 	if gas > t.refund {
-		t.refundPanic = fmt.Sprintf("Refund counter below zero (gas: %d > refund: %d)", gas, t.refund)
-		t.writeSetDirty = true
+		if t.refundPanic == "" {
+			t.journal = append(t.journal, undoRefundPanic{})
+			t.refundPanic = fmt.Sprintf("Refund counter below zero (gas: %d > refund: %d)", gas, t.refund)
+		}
 		return
 	}
 	t.refund -= gas
-	t.writeSetDirty = true
 }
 
 func (t *TxnState) GetRefund() uint64 {
@@ -274,13 +352,21 @@ func (t *TxnState) GetTransientState(addr common.Address, key common.Hash) commo
 }
 
 func (t *TxnState) SetTransientState(addr common.Address, key, value common.Hash) {
+	prev := t.transient.Get(addr, key)
+	if prev == value {
+		return
+	}
+	t.journal = append(t.journal, undoTransientState{
+		addr: addr,
+		key:  key,
+		prev: prev,
+	})
 	t.transient.Set(addr, key, value)
-	t.writeSetDirty = true
 }
 
 func (t *TxnState) SelfDestruct(addr common.Address) {
+	t.recordDestructAccountUndo(addr)
 	t.writeSet.DestructAccount(addr)
-	t.writeSetDirty = true
 }
 
 // Only checks if an account is marked as self-destructed in the current transaction
@@ -294,8 +380,17 @@ func (t *TxnState) HasSelfDestructed(addr common.Address) bool {
 
 // call SelfDestruct only if the txn is created in the current transaction
 func (t *TxnState) Selfdestruct6780(addr common.Address) {
+	prev, hadPrev := t.writeSet.accountLifecycleChanges[addr]
 	t.writeSet.DestructAccount6780(addr)
-	t.writeSetDirty = true
+	if next, exists := t.writeSet.accountLifecycleChanges[addr]; !hadPrev && !exists {
+		return
+	} else if hadPrev && exists && prev == next {
+		return
+	}
+	if !hadPrev {
+		prev = lifecycleUndoAbsent
+	}
+	t.journal = append(t.journal, undoLifecycle{addr: addr, prev: prev})
 }
 
 func (t *TxnState) Exist(addr common.Address) bool {
@@ -353,13 +448,18 @@ func (t *TxnState) SlotInAccessList(addr common.Address, slot common.Hash) (bool
 
 func (t *TxnState) AddAddressToAccessList(addr common.Address) {
 	if t.accessList.AddAddress(addr) {
-		t.writeSetDirty = true
+		t.journal = append(t.journal, undoAccessListAddressAdd{addr: addr})
 	}
 }
 
 func (t *TxnState) AddSlotToAccessList(addr common.Address, slot common.Hash) {
 	if addrAdded, slotAdded := t.accessList.AddSlot(addr, slot); addrAdded || slotAdded {
-		t.writeSetDirty = true
+		if addrAdded {
+			t.journal = append(t.journal, undoAccessListAddressAdd{addr: addr})
+		}
+		if slotAdded {
+			t.journal = append(t.journal, undoAccessListSlotAdd{addr: addr, slot: slot})
+		}
 	}
 }
 
@@ -389,60 +489,43 @@ func (t *TxnState) Prepare(rules params.Rules, sender, coinbase common.Address, 
 	}
 	// Reset transient storage at the beginning of transaction execution
 	t.transient = state.NewTransientStorage()
-	t.writeSetDirty = true
 }
 
 func (t *TxnState) RevertToSnapshot(i int) {
-	if i < 0 || i > len(t.writeSetSnapshots) {
+	if i < 0 || i > len(t.snapshots) {
 		panic(fmt.Errorf("invalid snapshot id %d", i))
 	}
-	if i == 0 || t.writeSetSnapshots[i-1] == nil {
-		t.writeSet = NewTxWriteSet()
-		t.logs = nil
-		t.preimage = make(map[common.Hash][]byte)
-		t.refund = 0
-		t.refundPanic = ""
-		t.transient = state.NewTransientStorage()
-		t.accessList = state.NewAccessList()
-		t.writeSetDirty = false
-		t.writeSetSnapshots = append(t.writeSetSnapshots, nil)
-		return
+	target := 0
+	if i > 0 {
+		target = t.snapshots[i-1]
 	}
-	snapshot := t.writeSetSnapshots[i-1]
-	t.writeSet = snapshot.writeSet.Clone()
-	t.logs = copyLogs(snapshot.logs)
-	t.preimage = copyPreimages(snapshot.preimage)
-	t.refund = snapshot.refund
-	t.refundPanic = snapshot.refundPanic
-	t.transient = snapshot.transient.Copy()
-	t.accessList = snapshot.accessList.Copy()
-	t.writeSetDirty = false
-	t.writeSetSnapshots = append(t.writeSetSnapshots, snapshot)
+	for j := len(t.journal) - 1; j >= target; j-- {
+		t.journal[j].undo(t)
+	}
+	t.journal = t.journal[:target]
+	t.snapshots = t.snapshots[:i]
 }
 
 func (t *TxnState) Snapshot() int {
-	if t.writeSetDirty {
-		t.writeSetSnapshots = append(t.writeSetSnapshots, t.captureWriteSetSnapshot())
-	}
-	t.writeSetDirty = false
-	return len(t.writeSetSnapshots)
+	t.snapshots = append(t.snapshots, len(t.journal))
+	return len(t.snapshots)
 }
 
 func (t *TxnState) AddLog(log *types.Log) {
+	t.journal = append(t.journal, undoLogAppend{})
 	log.TxHash = t.txHash
 	log.TxIndex = uint(t.txIndex)
 	t.logs = append(t.logs, log)
-	t.writeSetDirty = true
 }
 
 func (t *TxnState) AddPreimage(hash common.Hash, preimage []byte) {
 	if _, exists := t.preimage[hash]; exists {
 		return
 	}
+	t.journal = append(t.journal, undoPreimageAdd{hash: hash})
 	copyPreimage := make([]byte, len(preimage))
 	copy(copyPreimage, preimage)
 	t.preimage[hash] = copyPreimage
-	t.writeSetDirty = true
 }
 
 // called only when finalizing a transaction - and only on the txn itself
@@ -538,40 +621,39 @@ func (t *TxnState) write(key StateObjectKey, value StateObjectValue) {
 	if !t.Exist(key.Address) {
 		t.CreateAccount(key.Address)
 	}
+	t.recordWriteUndo(key)
 	t.writeSet.Set(key, value)
-	t.writeSetDirty = true
 }
 
-func (t *TxnState) captureWriteSetSnapshot() *txnWriteSetSnapshot {
-	return &txnWriteSetSnapshot{
-		writeSet:    t.writeSet.Clone(),
-		logs:        copyLogs(t.logs),
-		preimage:    copyPreimages(t.preimage),
-		refund:      t.refund,
-		refundPanic: t.refundPanic,
-		transient:   t.transient.Copy(),
-		accessList:  t.accessList.Copy(),
+func (t *TxnState) recordLifecycleUndo(addr common.Address) {
+	prev, ok := t.writeSet.accountLifecycleChanges[addr]
+	if !ok {
+		prev = lifecycleUndoAbsent
 	}
+	t.journal = append(t.journal, undoLifecycle{addr: addr, prev: prev})
 }
 
-func copyLogs(logs []*types.Log) []*types.Log {
-	if len(logs) == 0 {
-		return nil
-	}
-	out := make([]*types.Log, len(logs))
-	for i, entry := range logs {
-		entryCopy := *entry
-		out[i] = &entryCopy
-	}
-	return out
+func (t *TxnState) recordCreateAccountUndo(addr common.Address) {
+	t.recordLifecycleUndo(addr)
+	t.writeSet.Range(func(key StateObjectKey, _ StateObjectValue) {
+		if key.Address != addr || key.Kind == StateObjectBalance {
+			return
+		}
+		t.recordWriteUndo(key)
+	})
 }
 
-func copyPreimages(preimages map[common.Hash][]byte) map[common.Hash][]byte {
-	out := make(map[common.Hash][]byte, len(preimages))
-	for hash, image := range preimages {
-		copyImage := make([]byte, len(image))
-		copy(copyImage, image)
-		out[hash] = copyImage
+func (t *TxnState) recordDestructAccountUndo(addr common.Address) {
+	t.recordLifecycleUndo(addr)
+	t.recordWriteUndo(BalanceKey(addr))
+}
+
+func (t *TxnState) recordWriteUndo(key StateObjectKey) {
+	prev, ok := t.writeSet.Get(key)
+	if !ok {
+		t.journal = append(t.journal, undoWriteSetEntry{key: key})
+		return
 	}
-	return out
+	prevCopy := cloneStateObjectValue(prev)
+	t.journal = append(t.journal, undoWriteSetEntry{key: key, prev: &prevCopy})
 }

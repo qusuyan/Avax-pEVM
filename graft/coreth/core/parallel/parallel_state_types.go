@@ -219,6 +219,8 @@ const (
 	// and create will not change balance.
 )
 
+const lifecycleUndoAbsent AccountLifecycle = 0
+
 // TxWriteSet captures keys mutated during a tx run and their new values.
 type TxWriteSet struct {
 	accountLifecycleChanges map[common.Address]AccountLifecycle

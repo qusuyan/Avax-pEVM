@@ -211,8 +211,9 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 	if first != common.HexToHash("0x1") {
 		t.Fatalf("unexpected first committed state: %s", first)
 	}
+	// committed value have changed but txn will ignore it and return the same value read the first time
 	second := tx.GetCommittedState(addr, slot)
-	if second != common.HexToHash("0x2") {
+	if second != common.HexToHash("0x1") {
 		t.Fatalf("unexpected second committed state: %s", second)
 	}
 
@@ -220,8 +221,8 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected read set version to be recorded")
 	}
-	if recordedVersion != COMMITTED_VERSION {
-		t.Fatalf("expected original version to remain recorded, got %d", recordedVersion)
+	if recordedVersion.Version != COMMITTED_VERSION {
+		t.Fatalf("expected original version to remain recorded, got %d", recordedVersion.Version)
 	}
 }
 
@@ -650,29 +651,29 @@ func TestDeltaTxnStateDestructOverwritesDeltaWithZeroSet(t *testing.T) {
 	}
 }
 
-func TestDeltaTxnStateCreatedAccountGetBalanceDoesNotReadBase(t *testing.T) {
+func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(99)}
 	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 
-	tx.CreateAccount(addr)
-	tx.AddBalance(addr, uint256.NewInt(5))
+	tx.SelfDestruct(addr)
+	tx.AddBalance(addr, uint256.NewInt(5)) // will re-create the account with balance 5
 
 	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(5)) != 0 {
-		t.Fatalf("unexpected created-account balance: %s", got)
+		t.Fatalf("unexpected destructed-account balance: %s", got)
 	}
 	if base.readCount != 0 {
-		t.Fatalf("expected no base balance reads for tx-local created account, got %d", base.readCount)
+		t.Fatalf("expected no base balance reads for tx-local destructed account, got %d", base.readCount)
 	}
 	if _, exists := tx.ReadSet().objectVersions[BalanceKey(addr)]; exists {
-		t.Fatalf("expected no base balance version recorded for tx-local created account")
+		t.Fatalf("expected no base balance version recorded for tx-local destructed account")
 	}
 	write, ok := tx.WriteSet().Get(BalanceKey(addr))
 	if !ok {
 		t.Fatal("expected normalized local balance write to be present")
 	}
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(5)) != 0 {
-		t.Fatalf("expected normalized created-account set balance 5, got %v", balance)
+		t.Fatalf("expected normalized destructed-account set balance 5, got %v", balance)
 	}
 }
 

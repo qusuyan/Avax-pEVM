@@ -2231,7 +2231,7 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 	return nil
 }
 
-func ReportStats() {
+func ReportStats() (int64, int64, int64) {
 	accountReadTime := accountReadTimer.Snapshot()
 	storageReadTime := storageReadTimer.Snapshot()
 	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
@@ -2254,7 +2254,7 @@ func ReportStats() {
 	validationTime := accountHashTime.Count() + storageHashTime.Count() + accountUpdateTime.Count() + storageUpdateTime.Count() + blockValidationTime.Count()
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
-	fmt.Printf("Execution Time: %dns, Validation Time: %dns, Commit Time: %dns\n", execTime, validationTime, commitTime)
+	return execTime, validationTime, commitTime
 }
 
 func ClearStats() {

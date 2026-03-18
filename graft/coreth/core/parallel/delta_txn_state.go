@@ -49,7 +49,7 @@ func (t *DeltaTxnState) GetBalance(addr common.Address) *uint256.Int {
 				if err != nil {
 					return uint256.NewInt(0)
 				}
-				if balance, ok := baseValue.Value.Balance(); ok {
+				if balance, ok := baseValue.Balance(); ok {
 					baseBalance = balance
 				}
 				resolved := resolveBalanceWrite(baseBalance, write)
@@ -58,11 +58,11 @@ func (t *DeltaTxnState) GetBalance(addr common.Address) *uint256.Int {
 			}
 		}
 	}
-	versionedValue, err := t.readFromBase(key)
+	value, err := t.readFromBase(key)
 	if err != nil {
 		return uint256.NewInt(0)
 	}
-	if balance, ok := versionedValue.Value.Balance(); ok {
+	if balance, ok := value.Balance(); ok {
 		return balance
 	}
 	return uint256.NewInt(0)

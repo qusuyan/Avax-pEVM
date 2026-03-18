@@ -242,11 +242,11 @@ func (t *TxnState) GetCommittedState(addr common.Address, state_key common.Hash,
 	// recorded in its read set; see TestTxnStateGetCommittedStateIgnoresVersionChange.
 	canonicalKey := state.TransformStateKey(addr, state_key, opt...)
 	key := StorageKey(addr, canonicalKey)
-	versionedValue, _ := t.readFromBase(key)
-	if versionedValue == nil {
+	value, _ := t.readFromBase(key)
+	if value == nil {
 		return common.Hash{}
 	}
-	if storageValue, ok := versionedValue.Value.Storage(); ok {
+	if storageValue, ok := value.Storage(); ok {
 		return storageValue
 	}
 	return common.Hash{}
@@ -305,14 +305,17 @@ func (t *TxnState) Exist(addr common.Address) bool {
 		}
 		// a self-destructed account is considered existing until the end of block execution - we should query BlockState if the account exists
 	}
+	// check read set
+	if cached, ok := t.readSet.GetCachedAccountExistence(addr); ok {
+		return cached
+	}
+	// query block state - this will also record the existence and version in read set for future checks
 	exists, version, err := t.base.Exists(addr, t.workerID)
 	if err != nil {
 		return false
 	}
-	if t.readSet.RecordAccountExistence(addr, version) != nil {
-		// TODO: existence read inconsistent with previous read - early terminate
-		return exists
-	}
+	// record existence and version in read set for future checks to avoid hitting block state again
+	t.readSet.RecordAccountExistence(addr, exists, version)
 	return exists
 }
 
@@ -495,30 +498,27 @@ func (t *TxnState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateco
 	return t.base.Commit(block, deleteEmptyObjects, opts...)
 }
 
-func (t *TxnState) readFromBase(key StateObjectKey) (*VersionedValue, error) {
-	if t.base == nil {
-		return nil, fmt.Errorf("base is nil")
+func (t *TxnState) readFromBase(key StateObjectKey) (*StateObjectValue, error) {
+	if vv, ok := t.readSet.GetCachedObjectVersion(key); ok {
+		return vv, nil
 	}
 	vv, err := t.base.Read(key, t.workerID)
 	if err != nil {
 		return nil, err
 	}
-	if oldVersion := t.readSet.RecordObjectVersion(key, vv.Version); oldVersion != nil {
-		return vv, fmt.Errorf("read version mismatch for key %v: previous version %d, current version %d", key, *oldVersion, vv.Version)
-	}
-	return vv, nil
+	t.readSet.RecordObjectVersion(key, vv)
+	return &vv.Value, nil
 }
 
 // TODO: we need to change StateDB interface so that we can propagate mismatching state reads up to the EVM execution for early termination.
 // For now we just keep the first read version so that it will fail the validation check
 func (t *TxnState) read(key StateObjectKey) (*StateObjectValue, error) {
-	if !t.Exist(key.Address) {
-		return nil, fmt.Errorf("account does not exist: %v", key.Address)
-	}
+	// Check writeSet first: write() guarantees account exists before adding any key,
+	// so a hit here avoids the more expensive Exist() sync.Map lookup.
 	if value, ok := t.writeSet.Get(key); ok {
 		return &value, nil
 	}
-	// if created in the current transaction, return empty and do not query block state
+	// Account is created in the current transaction but the value is not written - return empty and do not query block state
 	if t.writeSet.IsCreated(key.Address) && key.Kind != StateObjectBalance {
 		if key.Kind == StateObjectCodeHash {
 			// For an empty object, the code hash is not zero but EmptyCodeHash
@@ -527,8 +527,11 @@ func (t *TxnState) read(key StateObjectKey) (*StateObjectValue, error) {
 			return &StateObjectValue{}, nil
 		}
 	}
-	versionedValue, err := t.readFromBase(key)
-	return &versionedValue.Value, err
+	if exists, ok := t.readSet.GetCachedAccountExistence(key.Address); ok && !exists {
+		return nil, fmt.Errorf("account does not exist: %v", key.Address)
+	}
+	value, err := t.readFromBase(key)
+	return value, err
 }
 
 func (t *TxnState) write(key StateObjectKey, value StateObjectValue) {

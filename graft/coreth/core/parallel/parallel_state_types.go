@@ -87,6 +87,11 @@ type VersionedValue struct {
 	Version ObjectVersion
 }
 
+type VersionedExistence struct {
+	Exists  bool
+	Version ObjectVersion
+}
+
 // NewBalanceValue is kept as a compatibility alias for absolute balance writes.
 func NewBalanceValue(value *uint256.Int) StateObjectValue {
 	return NewBalanceSetValue(value)
@@ -302,6 +307,13 @@ func (w *TxWriteSet) Entries() map[StateObjectKey]StateObjectValue {
 	return out
 }
 
+// Range iterates over write entries without copying the map.
+func (w *TxWriteSet) Range(fn func(key StateObjectKey, value StateObjectValue)) {
+	for k, v := range w.writes {
+		fn(k, v)
+	}
+}
+
 func (w *TxWriteSet) Clone() *TxWriteSet {
 	if w == nil {
 		return NewTxWriteSet()
@@ -317,45 +329,41 @@ func (w *TxWriteSet) Clone() *TxWriteSet {
 }
 
 type TxReadSet struct {
-	accountExistsVersion map[common.Address]ObjectVersion
-	objectVersions       map[StateObjectKey]ObjectVersion
+	accountExistsVersion map[common.Address]VersionedExistence
+	objectVersions       map[StateObjectKey]*VersionedValue
 }
 
 func NewTxReadSet() *TxReadSet {
 	return &TxReadSet{
-		accountExistsVersion: make(map[common.Address]ObjectVersion),
-		objectVersions:       make(map[StateObjectKey]ObjectVersion),
+		accountExistsVersion: make(map[common.Address]VersionedExistence),
+		objectVersions:       make(map[StateObjectKey]*VersionedValue),
 	}
 }
 
-// Insert the version for the given address and return the previous version if it exists and is different from the new version.
-func (r *TxReadSet) RecordAccountExistence(addr common.Address, version ObjectVersion) *ObjectVersion {
-	if r.accountExistsVersion == nil {
-		r.accountExistsVersion = make(map[common.Address]ObjectVersion)
+func (r *TxReadSet) RecordAccountExistence(addr common.Address, exists bool, version ObjectVersion) {
+	r.accountExistsVersion[addr] = VersionedExistence{
+		Exists:  exists,
+		Version: version,
 	}
-	if prevVersion, exists := r.accountExistsVersion[addr]; exists {
-		if prevVersion != version {
-			return &prevVersion
-		}
-	} else {
-		r.accountExistsVersion[addr] = version
+}
+
+func (r *TxReadSet) GetCachedAccountExistence(addr common.Address) (bool, bool) {
+	if existence, ok := r.accountExistsVersion[addr]; ok {
+		return existence.Exists, true
 	}
-	return nil
+	return false, false
 }
 
 // Insert the version for the given key and return the previous version if it exists and is different from the new version.
-func (r *TxReadSet) RecordObjectVersion(key StateObjectKey, version ObjectVersion) *ObjectVersion {
-	if r.objectVersions == nil {
-		r.objectVersions = make(map[StateObjectKey]ObjectVersion)
+func (r *TxReadSet) RecordObjectVersion(key StateObjectKey, vv *VersionedValue) {
+	r.objectVersions[key] = vv
+}
+
+func (r *TxReadSet) GetCachedObjectVersion(key StateObjectKey) (*StateObjectValue, bool) {
+	if vv, ok := r.objectVersions[key]; ok {
+		return &vv.Value, true
 	}
-	if prevVersion, exists := r.objectVersions[key]; exists {
-		if prevVersion != version {
-			return &prevVersion
-		}
-	} else {
-		r.objectVersions[key] = version
-	}
-	return nil
+	return nil, false
 }
 
 func cloneBytes(value []byte) []byte {

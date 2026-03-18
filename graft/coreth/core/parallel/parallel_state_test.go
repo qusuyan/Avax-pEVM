@@ -240,8 +240,8 @@ func TestValidateReadSetDetectsSpeculativeCreatedAccountReads(t *testing.T) {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
-	if blockState.ValidateReadSet(tx1.ReadSet(), 0) {
-		t.Fatalf("expected speculative created-account read-set validation to fail after prior tx populated account")
+	if !blockState.ValidateReadSet(tx1.ReadSet(), 0) {
+		t.Fatalf("expected speculative created-account read-set validation to succeed since read-after-create will not query block state")
 	}
 }
 
@@ -264,16 +264,12 @@ func TestValidateReadSetMatchesCurrentVersions(t *testing.T) {
 	if exists {
 		t.Fatalf("expected test account to not exist initially")
 	}
-	if old := readSet.RecordAccountExistence(addr, existsVersion); old != nil {
-		t.Fatalf("unexpected existing version when recording existence")
-	}
+	readSet.RecordAccountExistence(addr, exists, existsVersion)
 	value, err := blockState.Read(key, 0)
 	if err != nil {
 		t.Fatalf("failed to read object version: %v", err)
 	}
-	if old := readSet.RecordObjectVersion(key, value.Version); old != nil {
-		t.Fatalf("unexpected existing version when recording object")
-	}
+	readSet.RecordObjectVersion(key, value)
 
 	if !blockState.ValidateReadSet(readSet, 0) {
 		t.Fatalf("expected read-set validation to succeed for unchanged versions")
@@ -293,20 +289,16 @@ func TestValidateReadSetDetectsVersionMismatches(t *testing.T) {
 
 	// Build a read-set against the initial committed versions.
 	readSet := NewTxReadSet()
-	_, existsVersion, err := blockState.Exists(addr, 0)
+	exists, existsVersion, err := blockState.Exists(addr, 0)
 	if err != nil {
 		t.Fatalf("failed to read existence: %v", err)
 	}
-	if old := readSet.RecordAccountExistence(addr, existsVersion); old != nil {
-		t.Fatalf("unexpected existing version when recording existence")
-	}
+	readSet.RecordAccountExistence(addr, exists, existsVersion)
 	value, err := blockState.Read(key, 0)
 	if err != nil {
 		t.Fatalf("failed to read object version: %v", err)
 	}
-	if old := readSet.RecordObjectVersion(key, value.Version); old != nil {
-		t.Fatalf("unexpected existing version when recording object")
-	}
+	readSet.RecordObjectVersion(key, value)
 
 	// Advance canonical versions via writes.
 	ws := NewTxWriteSet()
@@ -444,7 +436,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 				errCh <- testingError("expected account to exist")
 				return
 			}
-			readSet.RecordAccountExistence(addr, version)
+			readSet.RecordAccountExistence(addr, exists, version)
 
 			balanceValue, err := blockState.Read(BalanceKey(addr), workerID)
 			if err != nil {
@@ -456,7 +448,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 				errCh <- testingErrorf("unexpected balance: %v", balance)
 				return
 			}
-			readSet.RecordObjectVersion(BalanceKey(addr), balanceValue.Version)
+			readSet.RecordObjectVersion(BalanceKey(addr), balanceValue)
 
 			stateValue, err := blockState.Read(StorageKey(addr, slot), workerID)
 			if err != nil {
@@ -468,7 +460,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 				errCh <- testingErrorf("unexpected storage value: %x", storageValue)
 				return
 			}
-			readSet.RecordObjectVersion(StorageKey(addr, slot), stateValue.Version)
+			readSet.RecordObjectVersion(StorageKey(addr, slot), stateValue)
 
 			if !blockState.ValidateReadSet(readSet, workerID) {
 				errCh <- testingError("expected read-set validation to succeed")
@@ -570,8 +562,8 @@ func TestStateDBLastWriterBlockStateRejectsInvalidWorkerID(t *testing.T) {
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
-	if _, _, err := blockState.Exists(addr, -1); err == nil || err.Error() != "invalid worker ID -1" {
-		t.Fatalf("expected invalid worker ID error, got %v", err)
+	if _, _, err := blockState.Exists(addr, -1); err == nil || err.Error() != "worker ID -1 out of range [0,1)" {
+		t.Fatalf("expected out-of-range worker ID error, got %v", err)
 	}
 	if _, _, err := blockState.Exists(addr, 1); err == nil || err.Error() != "worker ID 1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)

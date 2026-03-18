@@ -99,7 +99,7 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 		}
 	}
 
-	for key, write := range ws.Entries() {
+	ws.Range(func(key StateObjectKey, write StateObjectValue) {
 		switch key.Kind {
 		case StateObjectBalance:
 			if balanceWrite, ok := write.BalanceWrite(); ok {
@@ -131,7 +131,7 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 				b.base.SetExtra(key.Address, extra)
 			}
 		}
-	}
+	})
 	return nil
 }
 

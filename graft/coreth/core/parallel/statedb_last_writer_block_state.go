@@ -105,6 +105,42 @@ func (b *StateDBLastWriterBlockState) loadObjectState(key StateObjectKey) *Versi
 	return object
 }
 
+func (b *StateDBLastWriterBlockState) storeMergedBalanceLWW(key StateObjectKey, version ObjectVersion, incoming StateObjectValue) bool {
+	incomingWrite, ok := incoming.BalanceWrite()
+	if !ok {
+		return b.storeObjectLWW(key, VersionedValue{Value: incoming, Version: version})
+	}
+	// Callers must commit in canonical tx order. This merge assumes later versions
+	// should dominate earlier ones when deciding whether an incoming write is stale.
+	ptr := b.getOrCreateObjectPtr(key)
+	for {
+		curr := ptr.Load()
+		if curr != nil && curr.Version > version {
+			return false
+		}
+		var next *VersionedValue
+		if curr != nil {
+			currWrite, ok := curr.Value.BalanceWrite()
+			if ok {
+				merged, keep := mergeBalanceWrites(currWrite, incomingWrite)
+				if keep {
+					next = &VersionedValue{
+						Value:   StateObjectValue{balance: merged},
+						Version: version,
+					}
+				}
+			} else {
+				next = &VersionedValue{Value: incoming, Version: version}
+			}
+		} else {
+			next = &VersionedValue{Value: incoming, Version: version}
+		}
+		if ptr.CompareAndSwap(curr, next) {
+			return true
+		}
+	}
+}
+
 func (b *StateDBLastWriterBlockState) loadAccountCache(addr common.Address) (*state.ParallelAccountCache, bool) {
 	value, ok := b.accountCache.Load(addr)
 	if !ok {
@@ -232,9 +268,6 @@ func (b *StateDBLastWriterBlockState) getOrLoadAccountCache(addr common.Address,
 	if len(b.readers) == 0 {
 		return nil, fmt.Errorf("nil baseline reader")
 	}
-	if cache, ok := b.loadAccountCache(addr); ok {
-		return cache, nil
-	}
 	reader, err := b.stateReaderForWorker(workerID)
 	if err != nil {
 		return nil, err
@@ -243,7 +276,7 @@ func (b *StateDBLastWriterBlockState) getOrLoadAccountCache(addr common.Address,
 	if err != nil {
 		return nil, err
 	}
-	b.getOrCreateAccountPtr(addr).Store(cache)
+	b.getOrCreateAccountPtr(addr).CompareAndSwap(nil, cache)
 	return cache, nil
 }
 
@@ -266,7 +299,7 @@ func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot
 		return common.Hash{}, err
 	}
 	valueCopy := value
-	b.getOrCreateStoragePtr(addr, slot).Store(&valueCopy)
+	b.getOrCreateStoragePtr(addr, slot).CompareAndSwap(nil, &valueCopy)
 	return value, nil
 }
 
@@ -290,10 +323,41 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 		return &VersionedValue{Value: StateObjectValue{}, Version: version}, nil
 	}
 
+	// If a previous txn has written to this state, return that value
+	// Note that if value is written and the account is later created again, the stale write would have been
+	// removed during ApplyWriteSet for the creation lifecycle. If there is an entry here we know it happens
+	// after the account creation.
 	if entry := b.loadObjectState(key); entry != nil {
-		return entry, nil
+		if balanceWrite, ok := entry.Value.BalanceWrite(); key.Kind == StateObjectBalance && ok {
+			// We got a balanceWrite entry, need to resolve it before returning.
+			cache, err := b.getOrLoadAccountCache(key.Address, workerID)
+			if err != nil {
+				return nil, err
+			}
+			baseBalance := new(uint256.Int)
+			if cache != nil && cache.Data != nil && cache.Data.Balance != nil {
+				baseBalance = cloneU256(cache.Data.Balance)
+			}
+			resolved := resolveBalanceWrite(baseBalance, balanceWrite)
+			resolvedEntry := &VersionedValue{
+				Value:   NewBalanceSetValue(resolved),
+				Version: entry.Version,
+			}
+			ptr := b.getOrCreateObjectPtr(key)
+			ptr.CompareAndSwap(entry, resolvedEntry)
+			return resolvedEntry, nil
+		} else {
+			return entry, nil
+		}
 	}
 
+	// Accounts created in this block start a fresh non-balance object epoch even
+	// if the committed baseline had prior nonce/code/storage.
+	if version != COMMITTED_VERSION && key.Kind != StateObjectBalance {
+		return &VersionedValue{Value: zeroStateObjectValue(key.Kind), Version: version}, nil
+	}
+
+	// Reading from StateDB. We first check if it is already in cache.
 	cache, err := b.getOrLoadAccountCache(key.Address, workerID)
 	if err != nil {
 		return nil, err
@@ -304,7 +368,7 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 
 	switch key.Kind {
 	case StateObjectBalance:
-		return &VersionedValue{Value: NewBalanceValue(cache.Data.Balance), Version: COMMITTED_VERSION}, nil
+		return &VersionedValue{Value: NewBalanceSetValue(cache.Data.Balance), Version: COMMITTED_VERSION}, nil
 	case StateObjectNonce:
 		return &VersionedValue{Value: NewNonceValue(cache.Data.Nonce), Version: COMMITTED_VERSION}, nil
 	case StateObjectCodeHash:
@@ -328,7 +392,7 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 func zeroStateObjectValue(kind StateObjectKind) StateObjectValue {
 	switch kind {
 	case StateObjectBalance:
-		return NewBalanceValue(uint256.NewInt(0))
+		return NewBalanceSetValue(uint256.NewInt(0))
 	case StateObjectNonce:
 		return NewNonceValue(0)
 	case StateObjectCodeHash:
@@ -401,9 +465,15 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 				continue
 			}
 		}
-		if !b.storeObjectLWW(key, VersionedValue{Value: write, Version: version}) {
-			// A newer object version already exists; skip stale write.
-			continue
+		if key.Kind == StateObjectBalance {
+			if !b.storeMergedBalanceLWW(key, version, write) {
+				continue
+			}
+		} else {
+			if !b.storeObjectLWW(key, VersionedValue{Value: write, Version: version}) {
+				// A newer object version already exists; skip stale write.
+				continue
+			}
 		}
 	}
 
@@ -457,7 +527,7 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID in
 }
 
 // We can assume that when Commit is called, transactions have been fully applied and no more concurrent writes are happening, so we can safely materialize the last-writer-wins map into the underlying StateDB without additional synchronization.
-func (b *StateDBLastWriterBlockState) WriteBack() error {
+func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 	if b.statedb == nil {
 		return fmt.Errorf("nil base state")
 	}
@@ -494,12 +564,20 @@ func (b *StateDBLastWriterBlockState) WriteBack() error {
 		}
 		switch key.Kind {
 		case StateObjectBalance:
-			if balance, ok := objectState.Value.Balance(); ok {
-				// We need this special handling for balance writes since we cleared writes for others in ApplyWriteSet
-				if exists := b.loadExistsState(key.Address); exists != nil && !exists.Exists {
-					// Account is destructed in this block - skip its balance
-				} else {
-					b.statedb.SetBalance(key.Address, balance)
+			if exists := b.loadExistsState(key.Address); exists != nil && !exists.Exists {
+				// Account is destructed in this block - skip its balance
+				return true
+			}
+			if balanceWrite, ok := objectState.Value.BalanceWrite(); ok {
+				switch balanceWrite.Kind {
+				case BalanceWriteSet:
+					b.statedb.SetBalance(key.Address, &balanceWrite.Set)
+				case BalanceWriteDelta:
+					if balanceWrite.Delta.Negative {
+						b.statedb.SubBalance(key.Address, &balanceWrite.Delta.Amount)
+					} else {
+						b.statedb.AddBalance(key.Address, &balanceWrite.Delta.Amount)
+					}
 				}
 			}
 		case StateObjectNonce:
@@ -545,7 +623,7 @@ func (b *StateDBLastWriterBlockState) WriteBack() error {
 	}
 
 	b.statedb.SetError(b.dbErr)
-	b.statedb.Finalise(true)
+	b.statedb.Finalise(deleteEmptyObjects)
 	return nil
 }
 
@@ -588,7 +666,7 @@ func (b *StateDBLastWriterBlockState) preloadCanonicalState() error {
 }
 
 func (b *StateDBLastWriterBlockState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
-	if err := b.WriteBack(); err != nil {
+	if err := b.WriteBack(deleteEmptyObjects); err != nil {
 		return common.Hash{}, fmt.Errorf("failed to write back block state: %w", err)
 	}
 	return b.statedb.Commit(block, deleteEmptyObjects, opts...)

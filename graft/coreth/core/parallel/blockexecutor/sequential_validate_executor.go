@@ -85,23 +85,31 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 				}
 
 				if valid {
-					receipt, err := d.Commit(committed)
+					result, err := d.Commit(committed)
 					if err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
 					}
-					receipts[committed] = receipt
+					if result.Err != nil {
+						storeErr(&TxIndexedError{Index: committed, Err: result.Err})
+						return
+					}
+					receipts[committed] = result.Receipt
 				} else {
-					if err := d.Execute(workerCtx, committed); err != nil {
+					if err := d.Execute(workerCtx, committed, 2); err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
 					}
-					receipt, err := d.Commit(committed)
+					result, err := d.Commit(committed)
 					if err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
 					}
-					receipts[committed] = receipt
+					if result.Err != nil {
+						storeErr(&TxIndexedError{Index: committed, Err: result.Err})
+						return
+					}
+					receipts[committed] = result.Receipt
 				}
 				nextValidateToCommit.Add(1)
 				continue
@@ -117,7 +125,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 				runtime.Gosched()
 				continue
 			}
-			err := d.Execute(workerCtx, i)
+			err := d.Execute(workerCtx, i, 1)
 			if err != nil {
 				storeErr(&TxIndexedError{Index: i, Err: err})
 				return

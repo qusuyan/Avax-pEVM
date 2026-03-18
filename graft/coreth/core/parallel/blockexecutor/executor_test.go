@@ -35,7 +35,7 @@ func newTestDriver(txCount int, failValidateOnce map[int]bool) *testDriver {
 
 func (d *testDriver) TxCount() int { return d.txCount }
 
-func (d *testDriver) Execute(ctx context.Context, txIndex int) error {
+func (d *testDriver) Execute(ctx context.Context, txIndex int, nonce uint32) error {
 	if d.execHook != nil {
 		return d.execHook(ctx, txIndex)
 	}
@@ -59,7 +59,7 @@ func (d *testDriver) Validate(ctx context.Context, txIndex int) (bool, error) {
 	return true, nil
 }
 
-func (d *testDriver) Commit(txIndex int) (*types.Receipt, error) {
+func (d *testDriver) Commit(txIndex int) (*TxResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.commitOrder = append(d.commitOrder, txIndex)
@@ -68,7 +68,7 @@ func (d *testDriver) Commit(txIndex int) (*types.Receipt, error) {
 		TransactionIndex: uint(txIndex),
 		Logs:             logs,
 	}
-	return receipt, nil
+	return &TxResult{Receipt: receipt}, nil
 }
 
 func TestSequentialValidateExecutorCommitOrder(t *testing.T) {

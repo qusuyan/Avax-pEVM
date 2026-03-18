@@ -16,13 +16,18 @@ type Executor interface {
 	Run(ctx context.Context, d Driver) (types.Receipts, error)
 }
 
+type TxResult struct {
+	Receipt *types.Receipt
+	Err     error
+}
+
 // Driver abstracts block execution operations so scheduler logic can be reused
 // by multiple concrete executor designs.
 type Driver interface {
 	TxCount() int
-	Execute(ctx context.Context, txIndex int) error
+	Execute(ctx context.Context, txIndex int, nonce uint32) error
 	Validate(ctx context.Context, txIndex int) (bool, error)
-	Commit(txIndex int) (*types.Receipt, error)
+	Commit(txIndex int) (*TxResult, error)
 }
 
 type Config struct {

@@ -6,6 +6,24 @@ import (
 	"github.com/holiman/uint256"
 )
 
+type BalanceWriteKind uint8
+
+const (
+	BalanceWriteSet BalanceWriteKind = iota + 1
+	BalanceWriteDelta
+)
+
+type BalanceDelta struct {
+	Negative bool
+	Amount   uint256.Int
+}
+
+type BalanceWrite struct {
+	Kind  BalanceWriteKind
+	Set   uint256.Int
+	Delta BalanceDelta
+}
+
 // StateObjectKind identifies tx-local write-set object granularity.
 type StateObjectKind uint8
 
@@ -51,7 +69,7 @@ func ExtraKey(addr common.Address) StateObjectKey {
 
 // StateObjectValue stores the new value written for a state object.
 type StateObjectValue struct {
-	balance  *uint256.Int
+	balance  *BalanceWrite
 	nonce    *uint64
 	codeHash *common.Hash
 	code     []byte
@@ -69,8 +87,38 @@ type VersionedValue struct {
 	Version ObjectVersion
 }
 
+// NewBalanceValue is kept as a compatibility alias for absolute balance writes.
 func NewBalanceValue(value *uint256.Int) StateObjectValue {
-	return StateObjectValue{balance: cloneU256(value)}
+	return NewBalanceSetValue(value)
+}
+
+func NewBalanceSetValue(value *uint256.Int) StateObjectValue {
+	setValue := uint256.Int{}
+	if value != nil {
+		setValue = *cloneU256(value)
+	}
+	return StateObjectValue{
+		balance: &BalanceWrite{
+			Kind: BalanceWriteSet,
+			Set:  setValue,
+		},
+	}
+}
+
+func NewBalanceDeltaValue(negative bool, amount *uint256.Int) StateObjectValue {
+	deltaAmount := uint256.Int{}
+	if amount != nil {
+		deltaAmount = *cloneU256(amount)
+	}
+	return StateObjectValue{
+		balance: &BalanceWrite{
+			Kind: BalanceWriteDelta,
+			Delta: BalanceDelta{
+				Negative: negative,
+				Amount:   deltaAmount,
+			},
+		},
+	}
 }
 
 func NewNonceValue(value uint64) StateObjectValue {
@@ -99,7 +147,25 @@ func (v StateObjectValue) Balance() (*uint256.Int, bool) {
 	if v.balance == nil {
 		return nil, false
 	}
-	return cloneU256(v.balance), true
+	if v.balance.Kind != BalanceWriteSet {
+		return nil, false
+	}
+	return cloneU256(&v.balance.Set), true
+}
+
+func (v StateObjectValue) BalanceWrite() (*BalanceWrite, bool) {
+	if v.balance == nil {
+		return nil, false
+	}
+	return cloneBalanceWrite(v.balance), true
+}
+
+func (v StateObjectValue) ResolveBalance(base *uint256.Int) (*uint256.Int, bool) {
+	bw, ok := v.BalanceWrite()
+	if !ok {
+		return nil, false
+	}
+	return resolveBalanceWrite(base, bw), true
 }
 
 func (v StateObjectValue) Nonce() (uint64, bool) {
@@ -188,7 +254,7 @@ func (w *TxWriteSet) DestructAccount(addr common.Address) {
 	} else {
 		w.accountLifecycleChanges[addr] = lifecycleDestructed
 	}
-	w.writes[BalanceKey(addr)] = StateObjectValue{balance: new(uint256.Int)}
+	w.writes[BalanceKey(addr)] = NewBalanceSetValue(new(uint256.Int))
 }
 
 func (w *TxWriteSet) DestructAccount6780(addr common.Address) {
@@ -214,6 +280,13 @@ func (w *TxWriteSet) Set(key StateObjectKey, value StateObjectValue) {
 		w.writes = make(map[StateObjectKey]StateObjectValue)
 	}
 	w.writes[key] = value
+}
+
+func (w *TxWriteSet) Delete(key StateObjectKey) {
+	if w == nil || w.writes == nil {
+		return
+	}
+	delete(w.writes, key)
 }
 
 func (w *TxWriteSet) Get(key StateObjectKey) (StateObjectValue, bool) {
@@ -303,7 +376,7 @@ func cloneU256(value *uint256.Int) *uint256.Int {
 
 func cloneStateObjectValue(value StateObjectValue) StateObjectValue {
 	cloned := StateObjectValue{
-		balance: cloneU256(value.balance),
+		balance: cloneBalanceWrite(value.balance),
 		code:    cloneBytes(value.code),
 		extra:   value.extra,
 	}
@@ -320,4 +393,88 @@ func cloneStateObjectValue(value StateObjectValue) StateObjectValue {
 		cloned.storage = &v
 	}
 	return cloned
+}
+
+func cloneBalanceWrite(value *BalanceWrite) *BalanceWrite {
+	if value == nil {
+		return nil
+	}
+	cloned := &BalanceWrite{
+		Kind: value.Kind,
+		Set:  value.Set,
+		Delta: BalanceDelta{
+			Negative: value.Delta.Negative,
+			Amount:   value.Delta.Amount,
+		},
+	}
+	return cloned
+}
+
+func resolveBalanceWrite(base *uint256.Int, write *BalanceWrite) *uint256.Int {
+	if write == nil {
+		return nil
+	}
+	switch write.Kind {
+	case BalanceWriteSet:
+		return cloneU256(&write.Set)
+	case BalanceWriteDelta:
+		resolved := cloneU256(base)
+		if resolved == nil {
+			resolved = new(uint256.Int)
+		}
+		if write.Delta.Negative {
+			return resolved.Sub(resolved, &write.Delta.Amount)
+		}
+		return resolved.Add(resolved, &write.Delta.Amount)
+	default:
+		return nil
+	}
+}
+
+func mergeBalanceWrites(existing *BalanceWrite, incoming *BalanceWrite) (*BalanceWrite, bool) {
+	if incoming == nil {
+		return cloneBalanceWrite(existing), existing != nil
+	}
+	if existing == nil || incoming.Kind == BalanceWriteSet {
+		return cloneBalanceWrite(incoming), true
+	}
+	if existing.Kind == BalanceWriteSet {
+		resolved := resolveBalanceWrite(&existing.Set, incoming)
+		return &BalanceWrite{
+			Kind: BalanceWriteSet,
+			Set:  *resolved,
+		}, true
+	}
+	if existing.Delta.Negative == incoming.Delta.Negative {
+		return &BalanceWrite{
+			Kind: BalanceWriteDelta,
+			Delta: BalanceDelta{
+				Negative: existing.Delta.Negative,
+				Amount:   *new(uint256.Int).Add(&existing.Delta.Amount, &incoming.Delta.Amount),
+			},
+		}, true
+	}
+	left := cloneU256(&existing.Delta.Amount)
+	right := cloneU256(&incoming.Delta.Amount)
+	cmp := left.Cmp(right)
+	switch {
+	case cmp == 0:
+		return nil, false
+	case cmp > 0:
+		return &BalanceWrite{
+			Kind: BalanceWriteDelta,
+			Delta: BalanceDelta{
+				Negative: existing.Delta.Negative,
+				Amount:   *left.Sub(left, right),
+			},
+		}, true
+	default:
+		return &BalanceWrite{
+			Kind: BalanceWriteDelta,
+			Delta: BalanceDelta{
+				Negative: incoming.Delta.Negative,
+				Amount:   *right.Sub(right, left),
+			},
+		}, true
+	}
 }

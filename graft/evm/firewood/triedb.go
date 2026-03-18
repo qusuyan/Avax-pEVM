@@ -138,7 +138,7 @@ func New(config TrieDBConfig) (*TrieDB, error) {
 	}
 	path := filepath.Join(config.DatabaseDir, firewoodDir)
 	options := []ffi.Option{
-		ffi.WithNodeCacheEntries(config.CacheSizeBytes / 256), // TODO(#4750): is 256 bytes per node a good estimate?
+		ffi.WithNodeCacheSizeInBytes(config.CacheSizeBytes), // TODO(#4750): is 256 bytes per node a good estimate?
 		ffi.WithFreeListCacheEntries(config.FreeListCacheEntries),
 		ffi.WithRevisions(config.RevisionsInMemory),
 		ffi.WithReadCacheStrategy(config.CacheStrategy),
@@ -155,14 +155,7 @@ func New(config TrieDBConfig) (*TrieDB, error) {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 
-	initialRoot, err := fw.Root()
-	if err != nil {
-		if closeErr := fw.Close(context.Background()); closeErr != nil {
-			return nil, fmt.Errorf("%w: error while closing: %w", err, closeErr)
-		}
-		return nil, err
-	}
-
+	initialRoot := fw.Root()
 	blockHashes := make(map[common.Hash]struct{})
 	blockHashes[common.Hash{}] = struct{}{}
 	return &TrieDB{
@@ -221,12 +214,7 @@ func (*TrieDB) Scheme() string {
 
 // Initialized checks whether a non-empty genesis block has been written.
 func (t *TrieDB) Initialized(common.Hash) bool {
-	root, err := t.Firewood.Root()
-	if err != nil {
-		log.Error("get current root", "error", err)
-		return false
-	}
-
+	root := t.Firewood.Root()
 	return common.Hash(root) != types.EmptyRootHash
 }
 
@@ -392,10 +380,7 @@ func (t *TrieDB) Commit(root common.Hash, report bool) error {
 	}
 	p.handle = nil // The proposal has been committed.
 
-	newRoot, err := t.Firewood.Root()
-	if err != nil {
-		return fmt.Errorf("getting current root after commit: %w", err)
-	}
+	newRoot := t.Firewood.Root()
 	if common.Hash(newRoot) != root {
 		return fmt.Errorf("root after commit (%x) does not match expected root %x", newRoot, root)
 	}
@@ -461,10 +446,7 @@ func (t *TrieDB) createProposal(parent *proposal, ops []ffi.BatchOp) (*proposal,
 		},
 	}
 
-	root, err := handle.Root()
-	if err != nil {
-		return nil, fmt.Errorf("getting root of proposal: %w", err)
-	}
+	root := handle.Root()
 	p.root = common.Hash(root)
 
 	return p, nil

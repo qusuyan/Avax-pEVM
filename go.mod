@@ -224,3 +224,5 @@ replace github.com/ava-labs/avalanchego/graft/evm => ./graft/evm
 replace google.golang.org/genproto => google.golang.org/genproto v0.0.0-20240903143218-8af14fe29dc1
 
 replace github.com/ava-labs/libevm => ../libevm
+
+replace github.com/ava-labs/firewood-go-ethhash/ffi => ../firewood/ffi

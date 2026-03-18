@@ -2,6 +2,20 @@
 
 Last updated: 2026-03-11
 
+## Location
+
+This note now lives under `doc/coreth/`. The related implementation is
+primarily in:
+
+- `graft/coreth/core/parallel/parallel_state_types.go`
+- `graft/coreth/core/parallel/txn_state.go`
+- `graft/coreth/core/parallel/delta_txn_state.go`
+- `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
+- `graft/coreth/core/parallel/block_state.go`
+
+This document is the design context for the balance-write strategy layered on
+top of the current parallel transaction state implementation.
+
 ## Goal
 
 Reduce avoidable balance conflicts by recording relative balance mutations in the tx-local write set instead of eagerly materializing final absolute balances during speculative execution.

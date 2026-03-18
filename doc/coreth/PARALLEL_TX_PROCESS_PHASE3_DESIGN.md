@@ -2,6 +2,19 @@
 
 Last updated: 2026-02-26
 
+## Location
+
+This note now lives under `doc/coreth/`. The code it describes is mainly
+in:
+
+- `graft/coreth/core/state_processor.go`
+- `graft/coreth/core/state_processor_blockexecutor_driver.go`
+- `graft/coreth/core/parallel/blockexecutor/`
+- `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
+
+Use those files as the current implementation map when comparing this phase
+design against the branch state.
+
 ## Goal
 
 Implement true parallel transaction execution in `state_processor` while preserving deterministic, serial-equivalent block output.

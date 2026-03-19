@@ -1,12 +1,14 @@
 package parallel
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
+	"github.com/ava-labs/libevm/crypto"
 	"github.com/ava-labs/libevm/libevm/stateconf"
 	"github.com/holiman/uint256"
 )
@@ -405,14 +407,43 @@ func TestTxnStateRevertToSnapshotRestoresWritesRemovedByCreateAccount(t *testing
 	if got := tx.GetNonce(addr); got != 3 {
 		t.Fatalf("unexpected nonce after revert: %d", got)
 	}
+	if got := tx.GetCodeHash(addr); got != crypto.Keccak256Hash([]byte{0x60, 0x00}) {
+		t.Fatalf("unexpected code hash after revert: %s", got)
+	}
 	if got := tx.GetCodeSize(addr); got != 2 {
 		t.Fatalf("unexpected code size after revert: %d", got)
+	}
+	if got := tx.GetCode(addr); !bytes.Equal(got, []byte{0x60, 0x00}) {
+		t.Fatalf("unexpected code after revert: %x", got)
 	}
 	if got := tx.GetState(addr, slot); got != common.HexToHash("0xaa") {
 		t.Fatalf("unexpected storage after revert: %s", got)
 	}
 	if tx.writeSet.IsCreated(addr) {
 		t.Fatalf("expected create-account lifecycle change to be reverted")
+	}
+}
+
+func TestTxnStateRevertToSnapshotRestoresPreviousCodeAndHash(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x7778"), 8, 0, 0)
+	addr := common.HexToAddress("0xacdc")
+	code1 := []byte{0x60, 0x01}
+	code2 := []byte{0x60, 0x02, 0x60, 0x03}
+
+	tx.SetCode(addr, code1)
+	snap := tx.Snapshot()
+	tx.SetCode(addr, code2)
+
+	tx.RevertToSnapshot(snap)
+
+	if got := tx.GetCodeHash(addr); got != crypto.Keccak256Hash(code1) {
+		t.Fatalf("unexpected code hash after revert: %s", got)
+	}
+	if got := tx.GetCodeSize(addr); got != len(code1) {
+		t.Fatalf("unexpected code size after revert: %d", got)
+	}
+	if got := tx.GetCode(addr); !bytes.Equal(got, code1) {
+		t.Fatalf("unexpected code after revert: %x", got)
 	}
 }
 

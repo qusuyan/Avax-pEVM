@@ -25,11 +25,6 @@ type txPreimages struct {
 	entries map[common.Hash][]byte
 }
 
-type storageCacheKey struct {
-	address common.Address
-	slot    common.Hash
-}
-
 // StateDBLastWriterBlockState keeps canonical in-block changes in a
 // last-writer-wins map and uses StateDB as baseline + final sink.
 //
@@ -365,14 +360,6 @@ func (b *StateDBLastWriterBlockState) Exists(addr common.Address, workerID int) 
 }
 
 func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*VersionedValue, error) {
-	exists, version, err := b.Exists(key.Address, workerID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check existence for address %s: %w", key.Address.Hex(), err)
-	}
-	if !exists {
-		return &VersionedValue{Value: StateObjectValue{}, Version: version}, nil
-	}
-
 	// If a previous txn has written to this state, return that value
 	// Note that if value is written and the account is later created again, the stale write would have been
 	// removed during ApplyWriteSet for the creation lifecycle. If there is an entry here we know it happens
@@ -401,19 +388,21 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 		}
 	}
 
-	// Accounts created in this block start a fresh non-balance object epoch even
-	// if the committed baseline had prior nonce/code/storage.
-	if version != COMMITTED_VERSION && key.Kind != StateObjectBalance {
-		return &VersionedValue{Value: zeroStateObjectValue(key.Kind), Version: version}, nil
+	// The field has not been written yet. Check if the account is created in this block. If so, return init value.
+	if entry := b.loadExistsState(key.Address); entry != nil {
+		if entry.Exists && key.Kind != StateObjectBalance {
+			return &VersionedValue{Value: InitStateObjectValue(key.Kind), Version: entry.Version}, nil
+		}
 	}
 
-	// Reading from StateDB. We first check if it is already in cache.
+	// Reading from StateDB - this will first check if the account is in cache.
 	cache, err := b.getOrLoadAccountCache(key.Address, workerID)
 	if err != nil {
 		return nil, err
 	}
 	if cache == nil || cache.Data == nil {
-		return &VersionedValue{Value: zeroStateObjectValue(key.Kind), Version: COMMITTED_VERSION}, nil
+		// The account does not exist at all -> return zero.
+		return &VersionedValue{Value: StateObjectValue{}, Version: COMMITTED_VERSION}, nil
 	}
 
 	switch key.Kind {
@@ -436,25 +425,6 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 		return &VersionedValue{Value: NewExtraValue(cache.Data.Extra), Version: COMMITTED_VERSION}, nil
 	default:
 		return nil, fmt.Errorf("unknown state object kind: %d", key.Kind)
-	}
-}
-
-func zeroStateObjectValue(kind StateObjectKind) StateObjectValue {
-	switch kind {
-	case StateObjectBalance:
-		return NewBalanceSetValue(uint256.NewInt(0))
-	case StateObjectNonce:
-		return NewNonceValue(0)
-	case StateObjectCodeHash:
-		return NewCodeHashValue(common.BytesToHash(types.EmptyCodeHash.Bytes()))
-	case StateObjectCode:
-		return NewCodeValue(nil)
-	case StateObjectStorage:
-		return NewStorageValue(common.Hash{})
-	case StateObjectExtra:
-		return NewExtraValue(nil)
-	default:
-		return StateObjectValue{}
 	}
 }
 

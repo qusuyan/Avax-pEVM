@@ -148,6 +148,25 @@ func NewExtraValue(value *types.StateAccountExtra) StateObjectValue {
 	return StateObjectValue{extra: value}
 }
 
+func InitStateObjectValue(kind StateObjectKind) StateObjectValue {
+	switch kind {
+	case StateObjectBalance:
+		return NewBalanceSetValue(uint256.NewInt(0))
+	case StateObjectNonce:
+		return NewNonceValue(0)
+	case StateObjectCodeHash:
+		return NewCodeHashValue(common.BytesToHash(types.EmptyCodeHash.Bytes()))
+	case StateObjectCode:
+		return NewCodeValue(nil)
+	case StateObjectStorage:
+		return NewStorageValue(common.Hash{})
+	case StateObjectExtra:
+		return NewExtraValue(nil)
+	default:
+		return StateObjectValue{}
+	}
+}
+
 func (v StateObjectValue) Balance() (*uint256.Int, bool) {
 	if v.balance == nil {
 		return nil, false

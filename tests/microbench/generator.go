@@ -165,7 +165,7 @@ func NewSetup(b *testing.B, cfg Config, rng *rand.Rand) *Setup {
 				// Sender txIdx: nonce = benchmark-block index.
 				tx, signErr := types.SignTx(
 					types.NewTransaction(
-						uint64(bIdx), contractAddr, common.Big0,
+						uint64(bIdx), contractAddr, common.Big1,
 						perTxGas, gasPrice, calldata,
 					),
 					signer, senderKeys[txIdx],
@@ -181,10 +181,7 @@ func NewSetup(b *testing.B, cfg Config, rng *rand.Rand) *Setup {
 		b.Fatalf("GenerateChainWithGenesis: %v", genErr)
 	}
 
-	var tempBase string
-	if cfg.StateScheme == customrawdb.FirewoodScheme {
-		tempBase = b.TempDir()
-	}
+	tempBase := b.TempDir()
 
 	return &Setup{
 		Gspec:           gspec,

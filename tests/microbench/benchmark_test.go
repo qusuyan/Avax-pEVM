@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime/pprof"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
@@ -73,50 +74,47 @@ func BenchmarkParallelEVM(b *testing.B) {
 		{"rw", ReadWrite},
 	}
 
-	numContractsVals := []int{1000}
 	zipfSVals := []float64{0.0, 1.0}
 	numKeysVals := []int{1, 10, 100, 1000}
 	keysPerTxVals := []int{1, 5}
 	txPerBlock := []int{20, 60, 100}
 
 	for _, op := range operations {
-		for _, nc := range numContractsVals {
-			for _, zs := range zipfSVals {
-				for _, nk := range numKeysVals {
-					for _, kpt := range keysPerTxVals {
-						if kpt < nk {
+		for _, zs := range zipfSVals {
+			for _, nk := range numKeysVals {
+				for _, kpt := range keysPerTxVals {
+					if kpt < nk {
+						continue
+					}
+					for _, tpb := range txPerBlock {
+						// Skip configurations where keysPerTx > numKeys (no conflict
+						// spread possible; sampleKeys returns all keys anyway but the
+						// scenario is redundant).
+						if kpt > nk {
 							continue
 						}
-						for _, tpb := range txPerBlock {
-							// Skip configurations where keysPerTx > numKeys (no conflict
-							// spread possible; sampleKeys returns all keys anyway but the
-							// scenario is redundant).
-							if kpt > nk {
-								continue
-							}
-							baseCfg := Config{
-								NumContracts: nc,
-								ZipfS:        zs,
-								NumKeys:      nk,
-								KeysPerTx:    kpt,
-								TxsPerBlock:  tpb,
-								NumBlocks:    100,
-								Operation:    op.op,
-								GasLimit:     defaultGasLimit,
-								StateScheme:  customrawdb.FirewoodScheme,
-							}
-							scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/keys_%d/keyspertx_%d/txperblock_%d",
-								op.name, zs, nk, kpt, tpb)
+						baseCfg := Config{
+							NumContracts: 1000,
+							ZipfS:        zs,
+							NumKeys:      nk,
+							KeysPerTx:    kpt,
+							TxsPerBlock:  tpb,
+							NumBlocks:    100,
+							Operation:    op.op,
+							GasLimit:     defaultGasLimit,
+							StateScheme:  customrawdb.FirewoodScheme,
+						}
+						scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/keys_%d/keyspertx_%d/txperblock_%d",
+							op.name, zs, nk, kpt, tpb)
 
-							for _, exec := range executors {
-								exec := exec
-								cfg := baseCfg
-								cfg.NumWorkers = exec.workers
+						for _, exec := range executors {
+							exec := exec
+							cfg := baseCfg
+							cfg.NumWorkers = exec.workers
 
-								b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
-									runBenchmark(b, cfg)
-								})
-							}
+							b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
+								runBenchmark(b, cfg)
+							})
 						}
 					}
 				}
@@ -135,12 +133,11 @@ func runBenchmark(b *testing.B, cfg Config) {
 
 	vmCfg := buildVMConfig(cfg)
 
-	b.ReportAllocs()
+	b.StopTimer()
+	// b.ReportAllocs()
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-
 		db := rawdb.NewMemoryDatabase()
 		chain, err := core.NewBlockChain(
 			db, setup.NewCacheConfig(i), setup.Gspec,
@@ -167,7 +164,103 @@ func runBenchmark(b *testing.B, cfg Config) {
 		}
 
 		b.StopTimer()
-		core.ReportStats()
+		execTime, validationTime, commitTime := core.ReportStats()
+		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
+		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
+		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
+		chain.Stop()
+	}
+}
+
+func BenchmarkProfileParallelEVM(b *testing.B) {
+	baseCfg := Config{
+		NumContracts: 1000,
+		ZipfS:        0.0,
+		NumKeys:      1,
+		KeysPerTx:    1,
+		TxsPerBlock:  100,
+		NumBlocks:    5000,
+		Operation:    WriteOnly,
+		GasLimit:     defaultGasLimit,
+		StateScheme:  customrawdb.FirewoodScheme,
+	}
+
+	// Fixed seed for reproducibility across runs and executor types.
+	rng := rand.New(rand.NewPCG(42, 0))
+	setup := NewSetup(b, baseCfg, rng)
+
+	b.Run("serial", func(b *testing.B) {
+		// Run serial
+		cfg := baseCfg
+		cfg.NumWorkers = 0           // serial execution for profiling baseline
+		setup.TempBase = b.TempDir() // use new directory for new experiment
+		vmCfg := buildVMConfig(cfg)
+		profileBenchmark(b, setup, vmCfg, "serial.prof")
+	})
+
+	fmt.Printf("Starting Parallel workload")
+
+	b.Run("parallel_w1", func(b *testing.B) {
+		// Run parallel with 1 worker
+		cfg := baseCfg
+		cfg.NumWorkers = 1           // serial execution for profiling baseline
+		setup.TempBase = b.TempDir() // use new directory for new experiment
+		vmCfg := buildVMConfig(cfg)
+		profileBenchmark(b, setup, vmCfg, "parallel_w1.prof")
+	})
+}
+
+func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName string) {
+	b.Helper()
+
+	b.StopTimer()
+	// b.ReportAllocs()
+	b.ResetTimer()
+
+	f, err := os.Create(profName)
+	if err != nil {
+		b.Fatalf("[os.Create](https://go.dev) error: %v", err)
+	}
+	defer f.Close()
+
+	for i := 0; i < b.N; i++ {
+		db := rawdb.NewMemoryDatabase()
+		chain, err := core.NewBlockChain(
+			db, setup.NewCacheConfig(i), setup.Gspec,
+			dummy.NewCoinbaseFaker(), vmCfg, common.Hash{}, false,
+		)
+		if err != nil {
+			b.Fatalf("NewBlockChain iter %d: %v", i, err)
+		}
+
+		// Insert deploy block outside the timer; this commits contract state.
+		if _, err := chain.InsertChain(setup.DeployBlocks); err != nil {
+			chain.Stop()
+			b.Fatalf("InsertChain deploy iter %d: %v", i, err)
+		}
+
+		core.ClearStats()
+		if err := pprof.StartCPUProfile(f); err != nil {
+			b.Fatalf("[pprof.StartCPUProfile](https://go.dev) error: %v", err)
+		}
+		b.StartTimer()
+
+		fmt.Printf("Benchmark Start\n")
+
+		// Insert all benchmark blocks; this is the measured work.
+		if _, err := chain.InsertChain(setup.BenchmarkBlocks); err != nil {
+			b.StopTimer()
+			pprof.StopCPUProfile()
+			chain.Stop()
+			b.Fatalf("InsertChain benchmark iter %d: %v", i, err)
+		}
+
+		b.StopTimer()
+		pprof.StopCPUProfile()
+		execTime, validationTime, commitTime := core.ReportStats()
+		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
+		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
+		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		chain.Stop()
 	}
 }

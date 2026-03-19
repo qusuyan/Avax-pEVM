@@ -603,12 +603,8 @@ func (t *TxnState) read(key StateObjectKey) (*StateObjectValue, error) {
 	}
 	// Account is created in the current transaction but the value is not written - return empty and do not query block state
 	if t.writeSet.IsCreated(key.Address) && key.Kind != StateObjectBalance {
-		if key.Kind == StateObjectCodeHash {
-			// For an empty object, the code hash is not zero but EmptyCodeHash
-			return &StateObjectValue{codeHash: &types.EmptyCodeHash}, nil
-		} else {
-			return &StateObjectValue{}, nil
-		}
+		initState := InitStateObjectValue(key.Kind)
+		return &initState, nil
 	}
 	if exists, ok := t.readSet.GetCachedAccountExistence(key.Address); ok && !exists {
 		return nil, fmt.Errorf("account does not exist: %v", key.Address)

@@ -2,6 +2,19 @@
 
 Last updated: 2026-03-11
 
+## Location
+
+This design log now lives under `doc/coreth/` alongside other Coreth
+design notes. The implementation it tracks is primarily under:
+
+- `graft/coreth/core/state_processor.go`
+- `graft/coreth/core/state_processor_blockexecutor_driver.go`
+- `graft/coreth/core/parallel/`
+- `graft/coreth/core/parallel/blockexecutor/`
+
+When this note references code, prefer the current files above over the
+historical phase labels in this document.
+
 ## Scope
 
 This document summarizes:
@@ -19,7 +32,7 @@ This document summarizes:
 - tx-local balance changes should record relative changes when possible (`+x` / `-x`) instead of eagerly materializing a final absolute balance
 - the main goal is to reduce avoidable conflicts between speculative transactions that touch the same balance but do not semantically depend on the exact intermediate value
 3. A dedicated design note now lives in:
-- `graft/coreth/PARALLEL_TX_BALANCE_DELTA_PLAN.md`
+- `doc/coreth/PARALLEL_TX_BALANCE_DELTA_PLAN.md`
 
 ## Progress Update (2026-02-24)
 

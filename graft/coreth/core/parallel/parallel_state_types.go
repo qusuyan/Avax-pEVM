@@ -136,7 +136,7 @@ func NewCodeHashValue(value common.Hash) StateObjectValue {
 }
 
 func NewCodeValue(value []byte) StateObjectValue {
-	return StateObjectValue{code: cloneBytes(value)}
+	return StateObjectValue{code: value}
 }
 
 func NewStorageValue(value common.Hash) StateObjectValue {
@@ -191,7 +191,7 @@ func (v StateObjectValue) Code() ([]byte, bool) {
 	if v.code == nil {
 		return nil, false
 	}
-	return cloneBytes(v.code), true
+	return v.code, true
 }
 
 func (v StateObjectValue) Storage() (common.Hash, bool) {
@@ -368,15 +368,6 @@ func (r *TxReadSet) GetCachedObjectVersion(key StateObjectKey) (*StateObjectValu
 	return nil, false
 }
 
-func cloneBytes(value []byte) []byte {
-	if value == nil {
-		return nil
-	}
-	clone := make([]byte, len(value))
-	copy(clone, value)
-	return clone
-}
-
 func cloneU256(value *uint256.Int) *uint256.Int {
 	if value == nil {
 		return nil
@@ -387,7 +378,7 @@ func cloneU256(value *uint256.Int) *uint256.Int {
 func cloneStateObjectValue(value StateObjectValue) StateObjectValue {
 	cloned := StateObjectValue{
 		balance: cloneBalanceWrite(value.balance),
-		code:    cloneBytes(value.code),
+		code:    value.code,
 		extra:   value.extra,
 	}
 	if value.nonce != nil {

@@ -214,7 +214,7 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 	b.Helper()
 
 	b.StopTimer()
-	// b.ReportAllocs()
+	b.ReportAllocs()
 	b.ResetTimer()
 
 	f, err := os.Create(profName)

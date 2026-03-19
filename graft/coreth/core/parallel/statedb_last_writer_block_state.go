@@ -180,9 +180,7 @@ func (b *StateDBLastWriterBlockState) getOrCreateAccountStorageCache(addr common
 func (b *StateDBLastWriterBlockState) getOrCreateStoragePtr(addr common.Address, slot common.Hash) *atomic.Pointer[common.Hash] {
 	storage := b.getOrCreateAccountStorageCache(addr)
 	ptr, _ := storage.LoadOrStore(slot, &atomic.Pointer[common.Hash]{})
-	storagePtr := ptr.(*atomic.Pointer[common.Hash])
-	storage.LoadOrStore(slot, storagePtr)
-	return storagePtr
+	return ptr.(*atomic.Pointer[common.Hash])
 }
 
 func (b *StateDBLastWriterBlockState) markWrittenAccount(addr common.Address) {
@@ -398,7 +396,7 @@ func (b *StateDBLastWriterBlockState) Read(key StateObjectKey, workerID int) (*V
 	// Reading from StateDB - this will first check if the account is in cache.
 	cache, err := b.getOrLoadAccountCache(key.Address, workerID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to check existence for address %v: %w", key.Address, err)
 	}
 	if cache == nil || cache.Data == nil {
 		// The account does not exist at all -> return zero.

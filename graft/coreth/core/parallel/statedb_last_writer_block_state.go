@@ -279,7 +279,7 @@ func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot
 	if err != nil {
 		return common.Hash{}, err
 	}
-	value, err := reader.GetState(addr, slot, stateconf.SkipStateKeyTransformation())
+	value, err := reader.GetState(addr, account.Data.Root, slot)
 	if err != nil {
 		return common.Hash{}, err
 	}

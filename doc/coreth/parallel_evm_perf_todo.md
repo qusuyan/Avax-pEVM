@@ -16,46 +16,51 @@ and cached the relevant account data, so this causes an avoidable extra account
 lookup before each storage lookup.
 
 Target:
-When `GetState()` is invoked from the parallel path, pass the storage-trie
-identity it needs directly from the shared `BlockState` cache, instead of
-re-deriving it by re-reading the account.
+Make `ParallelReader.GetAccount()` return the account payload with storage root,
+then have the parallel storage-read path pass that root directly into
+`GetState()`. The hot path should not need to rediscover the root by re-reading
+the account, and it should not carry `opts` when the only current parallel
+caller always bypasses key transformation.
 
 Plan:
-1. Inspect `ParallelReader.GetState()` and identify the minimum account data it
-   actually requires to open/read storage. The expected minimum is the account
-   storage root, plus any other trie identity needed by the backing DB.
-2. Extend the shared account cache shape carried by `BlockState` so the needed
-   storage-trie identity is always available once `GetAccount()` has populated
-   the cache.
-3. Add a `ParallelReader` entry point that accepts the cached account metadata
-   directly, or plumb the storage root through the `BlockState` read path so
-   `GetState()` does not need to call `GetAccount()` first.
-4. Update `StateDBLastWriterBlockState.getOrLoadStorage()` to use the cached
-   account metadata instead of forcing `ParallelReader.GetState()` to rediscover
-   it.
-5. Add tests around repeated `GetState()` calls to ensure they do not trigger an
-   extra account read when the account cache is already warm.
-6. Re-profile the parallel path and compare the storage-read and account-read
+1. Keep `ParallelReader.GetAccount()` as the single place that loads account
+   data and ensure its returned `ParallelAccountCache` is treated as the source
+   of truth for the storage root (`cache.Data.Root`) in the parallel path.
+2. Narrow `ParallelReader.GetState()` so it accepts the storage root explicitly,
+   e.g. `GetState(addr, root, slot)` for the parallel read path.
+3. Remove `opts` from that parallel storage-read API. `StateDBLastWriterBlockState`
+   currently always calls the reader with `SkipStateKeyTransformation()`, so the
+   extra option plumbing only obscures the hot path. Callers should pass the
+   already-canonical storage slot.
+4. Update `StateDBLastWriterBlockState.getOrLoadStorage()` to load the account
+   cache first, extract `cache.Data.Root`, and pass it into the narrowed
+   `ParallelReader.GetState()` entry point.
+5. Keep any broader compatibility wrapper only if another non-parallel caller
+   still needs the old signature. If that wrapper remains, it should be a thin
+   adapter around the new root-driven helper rather than the other way around.
+6. Add tests around repeated storage reads to ensure the warm-account path does
+   not trigger an extra account read and that empty / missing roots still return
+   zero values correctly.
+7. Re-profile the parallel path and compare the storage-read and account-read
    sample counts against the current baseline.
 
 File-by-file breakdown:
 - `libevm/core/state/parallel_reader.go`
-  - add a storage-read helper that accepts cached account metadata directly
-  - keep `GetState(...)` as a compatibility wrapper if needed, but route the
-    parallel hot path through the narrower helper
-  - avoid `GetAccount()` on the storage-read path when storage-root data is
-    already known
+  - make the parallel storage-read entry point accept `(addr, root, slot)`
+    directly
+  - remove `opts` from that narrower API and treat the provided slot as already
+    canonical
+  - if needed, keep a compatibility wrapper that first loads the account and
+    transforms the key, but route it through the new root-driven helper
 - `libevm/core/state/parallel_reader_test.go`
-  - add tests covering repeated storage reads with warm account metadata
-  - add tests proving the storage-read helper does not force an extra account read
+  - add tests covering repeated storage reads with an already-known root
+  - add tests proving the root-driven storage-read helper does not force an
+    extra account read
 - `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
-  - extend the shared account-cache usage so cached account metadata is reused
-    by `getOrLoadStorage(...)`
-  - change storage reads to pass cached storage-root information down into the
-    reader instead of rediscovering it
-- `graft/coreth/core/parallel/parallel_state_types.go`
-  - only if needed, extend the cached account metadata shape with the minimum
-    stable storage-trie identity required by the reader
+  - ensure `getOrLoadStorage(...)` first reuses the cached account data already
+    loaded by `Exists()` / `Read()`
+  - pass `cache.Data.Root` into the reader instead of forcing the reader to
+    rediscover it
 - `graft/coreth/core/parallel/parallel_state_test.go`
   - add a focused end-to-end regression covering repeated account/storage reads
     through `BlockState`
@@ -64,38 +69,35 @@ Sketch:
 
 ```go
 // libevm/core/state/parallel_reader.go
-type ParallelStorageAccountMeta struct {
-    Address common.Address
-    Root    common.Hash
-    Exists  bool
-}
-
-func (r *ParallelReader) GetStateWithAccountMeta(
-    meta ParallelStorageAccountMeta,
+func (r *ParallelReader) GetState(
+    addr common.Address,
+    root common.Hash,
     slot common.Hash,
-    opts ...stateconf.StateDBStateOption,
 ) (common.Hash, error) {
-    if !meta.Exists || meta.Root == types.EmptyRootHash {
+    if root == types.EmptyRootHash {
         return common.Hash{}, nil
     }
-    slot = TransformStateKey(meta.Address, slot, opts...)
-    return r.getStorage(meta.Address, meta.Root, slot)
+    return r.getStorage(addr, root, slot)
 }
 ```
 
 ```go
 // graft/coreth/core/parallel/statedb_last_writer_block_state.go
-value, err := reader.GetStateWithAccountMeta(state.ParallelStorageAccountMeta{
-    Address: addr,
-    Root:    account.Data.Root,
-    Exists:  true,
-}, slot, stateconf.SkipStateKeyTransformation())
+account, err := b.getOrLoadAccountCache(addr, workerID)
+if err != nil {
+    return common.Hash{}, err
+}
+if account == nil || account.Data == nil {
+    return common.Hash{}, nil
+}
+value, err := reader.GetState(addr, account.Data.Root, slot)
 ```
 
 Risks / Notes:
-The interface should stay narrow. Only pass the minimum stable account metadata
-needed for storage lookup so the cache layout does not become tightly coupled to
-unrelated reader internals.
+The interface should stay narrow. `GetState()` only needs the account address,
+storage root, and already-canonical slot for the parallel path. Keeping that
+boundary small avoids coupling `BlockState` to unrelated reader internals while
+also making the hot path easier to reason about.
 
 ### 2. Start prefetching earlier during parallel commit
 

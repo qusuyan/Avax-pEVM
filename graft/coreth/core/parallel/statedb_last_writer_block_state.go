@@ -19,7 +19,12 @@ type ExistsState struct {
 
 type accountObjectStates struct {
 	lifecycle atomic.Pointer[ExistsState]
-	objects   sync.Map // map[AccountFieldKey]*atomic.Pointer[VersionedValue]
+	balance   atomic.Pointer[VersionedValue]
+	nonce     atomic.Pointer[VersionedValue]
+	codeHash  atomic.Pointer[VersionedValue]
+	code      atomic.Pointer[VersionedValue]
+	extra     atomic.Pointer[VersionedValue]
+	storage   sync.Map // map[common.Hash]*atomic.Pointer[VersionedValue]
 }
 
 func (s *accountObjectStates) loadExists() *ExistsState {
@@ -27,18 +32,38 @@ func (s *accountObjectStates) loadExists() *ExistsState {
 }
 
 func (s *accountObjectStates) loadObject(key AccountFieldKey) *VersionedValue {
-	ptr, exists := s.objects.Load(key)
-	if !exists || ptr == nil {
+	switch key.Kind {
+	case StateObjectBalance:
+		return s.balance.Load()
+	case StateObjectNonce:
+		return s.nonce.Load()
+	case StateObjectCodeHash:
+		return s.codeHash.Load()
+	case StateObjectCode:
+		return s.code.Load()
+	case StateObjectExtra:
+		return s.extra.Load()
+	case StateObjectStorage:
+		ptr, exists := s.storage.Load(key.Slot)
+		if !exists || ptr == nil {
+			return nil
+		}
+		return ptr.(*atomic.Pointer[VersionedValue]).Load()
+	default:
 		return nil
 	}
-	return ptr.(*atomic.Pointer[VersionedValue]).Load()
 }
 
 func (s *accountObjectStates) clearObjectsUpToVersion(version ObjectVersion, keepBalance bool) {
-	s.objects.Range(func(k any, v any) bool {
-		if !keepBalance || k.(AccountFieldKey).Kind != StateObjectBalance {
-			clearValuePtrUpToVersion(v.(*atomic.Pointer[VersionedValue]), version)
-		}
+	if !keepBalance {
+		clearValuePtrUpToVersion(&s.balance, version)
+	}
+	clearValuePtrUpToVersion(&s.nonce, version)
+	clearValuePtrUpToVersion(&s.codeHash, version)
+	clearValuePtrUpToVersion(&s.code, version)
+	clearValuePtrUpToVersion(&s.extra, version)
+	s.storage.Range(func(_, v any) bool {
+		clearValuePtrUpToVersion(v.(*atomic.Pointer[VersionedValue]), version)
 		return true
 	})
 }
@@ -144,9 +169,24 @@ func (b *StateDBLastWriterBlockState) getOrCreateAccountObjects(addr common.Addr
 }
 
 func (b *StateDBLastWriterBlockState) getOrCreateObjectPtr(addr common.Address, key AccountFieldKey) *atomic.Pointer[VersionedValue] {
-	account_ptr := b.getOrCreateAccountObjects(addr)
-	ptr, _ := account_ptr.objects.LoadOrStore(key, &atomic.Pointer[VersionedValue]{})
-	return ptr.(*atomic.Pointer[VersionedValue])
+	accountPtr := b.getOrCreateAccountObjects(addr)
+	switch key.Kind {
+	case StateObjectBalance:
+		return &accountPtr.balance
+	case StateObjectNonce:
+		return &accountPtr.nonce
+	case StateObjectCodeHash:
+		return &accountPtr.codeHash
+	case StateObjectCode:
+		return &accountPtr.code
+	case StateObjectExtra:
+		return &accountPtr.extra
+	case StateObjectStorage:
+		ptr, _ := accountPtr.storage.LoadOrStore(key.Slot, &atomic.Pointer[VersionedValue]{})
+		return ptr.(*atomic.Pointer[VersionedValue])
+	default:
+		panic(fmt.Sprintf("unknown state object kind: %d", key.Kind))
+	}
 }
 
 func (b *StateDBLastWriterBlockState) storeExistsLWW(addr common.Address, next ExistsState) bool {
@@ -487,18 +527,33 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 			}
 		}
 
-		for key, write := range writes.objects {
-			if exists := b.loadExistsState(addr); exists != nil && !exists.Exists && exists.Version >= version {
-				if key.Kind != StateObjectBalance {
-					return
-				}
-			}
-			if key.Kind == StateObjectBalance {
-				b.storeMergedBalanceLWW(addr, key, version, write)
-			} else {
-				b.storeObjectLWW(addr, key, VersionedValue{Value: write, Version: version})
-			}
+		if writes.balance != nil {
+			b.storeMergedBalanceLWW(addr, BalanceKey(), version, *writes.balance)
+		}
 
+		if exists := b.loadExistsState(addr); exists != nil && !exists.Exists && exists.Version >= version {
+			// skip non-balance writes if the account does not exist at this version
+			return
+		}
+
+		if writes.code != nil {
+			b.storeObjectLWW(addr, CodeKey(), VersionedValue{Value: *writes.code, Version: version})
+		}
+
+		if writes.codeHash != nil {
+			b.storeObjectLWW(addr, CodeHashKey(), VersionedValue{Value: *writes.codeHash, Version: version})
+		}
+
+		if writes.nonce != nil {
+			b.storeObjectLWW(addr, NonceKey(), VersionedValue{Value: *writes.nonce, Version: version})
+		}
+
+		for slot, storageWrite := range writes.storage {
+			b.storeObjectLWW(addr, StorageKey(slot), VersionedValue{Value: storageWrite, Version: version})
+		}
+
+		if writes.extra != nil {
+			b.storeObjectLWW(addr, ExtraKey(), VersionedValue{Value: *writes.extra, Version: version})
 		}
 	})
 
@@ -521,6 +576,17 @@ func (b *StateDBLastWriterBlockState) AddPreimages(txIndex int, preimages map[co
 	return nil
 }
 
+func (b *StateDBLastWriterBlockState) validateVersion(addr common.Address, key AccountFieldKey, version ObjectVersion) bool {
+	currentVersion := COMMITTED_VERSION
+	if entry := b.loadObjectState(addr, BalanceKey()); entry != nil {
+		currentVersion = entry.Version
+	}
+	if currentVersion != version {
+		return false
+	}
+	return true
+}
+
 func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID int) bool {
 	if rs == nil {
 		return true
@@ -537,12 +603,38 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID in
 			}
 		}
 
-		for key, observedVersion := range readSet.objects {
-			currentVersion := COMMITTED_VERSION
-			if entry := b.loadObjectState(addr, key); entry != nil {
-				currentVersion = entry.Version
+		if readSet.balance != nil {
+			if !b.validateVersion(addr, BalanceKey(), readSet.balance.Version) {
+				return false
 			}
-			if currentVersion != observedVersion.Version {
+		}
+
+		if readSet.nonce != nil {
+			if !b.validateVersion(addr, NonceKey(), readSet.nonce.Version) {
+				return false
+			}
+		}
+
+		if readSet.code != nil {
+			if !b.validateVersion(addr, CodeKey(), readSet.code.Version) {
+				return false
+			}
+		}
+
+		if readSet.codeHash != nil {
+			if !b.validateVersion(addr, CodeHashKey(), readSet.codeHash.Version) {
+				return false
+			}
+		}
+
+		for slot, storageRead := range readSet.storage {
+			if !b.validateVersion(addr, StorageKey(slot), storageRead.Version) {
+				return false
+			}
+		}
+
+		if readSet.extra != nil {
+			if !b.validateVersion(addr, ExtraKey(), readSet.extra.Version) {
 				return false
 			}
 		}
@@ -574,48 +666,55 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 			}
 		}
 
-		accountStates.objects.Range(func(field, vv any) bool {
-			fieldKey := field.(AccountFieldKey)
-			storageState := vv.(*atomic.Pointer[VersionedValue]).Load()
-			if storageState == nil {
-				return true
-			}
-			switch fieldKey.Kind {
-			case StateObjectBalance:
-				// only persist balance if the account exists at the end of the block.
-				if lifecycle == nil || lifecycle.Exists {
-					if balanceWrite, ok := storageState.Value.BalanceWrite(); ok {
-						switch balanceWrite.Kind {
-						case BalanceWriteSet:
-							b.statedb.SetBalance(addr, &balanceWrite.Set)
-						case BalanceWriteDelta:
-							if balanceWrite.Delta.Negative {
-								b.statedb.SubBalance(addr, &balanceWrite.Delta.Amount)
-							} else {
-								b.statedb.AddBalance(addr, &balanceWrite.Delta.Amount)
-							}
+		balanceValue := accountStates.balance.Load()
+		if balanceValue != nil {
+			if lifecycle == nil || lifecycle.Exists {
+				if balanceWrite, ok := balanceValue.Value.BalanceWrite(); ok {
+					switch balanceWrite.Kind {
+					case BalanceWriteSet:
+						b.statedb.SetBalance(addr, &balanceWrite.Set)
+					case BalanceWriteDelta:
+						if balanceWrite.Delta.Negative {
+							b.statedb.SubBalance(addr, &balanceWrite.Delta.Amount)
+						} else {
+							b.statedb.AddBalance(addr, &balanceWrite.Delta.Amount)
 						}
 					}
 				}
-			case StateObjectNonce:
-				if nonce, ok := storageState.Value.Nonce(); ok {
-					b.statedb.SetNonce(addr, nonce)
-				}
-			case StateObjectCode:
-				if code, ok := storageState.Value.Code(); ok {
-					b.statedb.SetCode(addr, code)
-				}
-			case StateObjectStorage:
-				if storage, ok := storageState.Value.Storage(); ok {
-					b.statedb.SetState(addr, fieldKey.Slot, storage)
-				}
-			case StateObjectExtra:
-				if extra, ok := storageState.Value.Extra(); ok {
-					b.statedb.SetExtra(addr, extra)
+			}
+		}
+
+		nonceValue := accountStates.nonce.Load()
+		if nonceValue != nil {
+			if nonce, ok := nonceValue.Value.Nonce(); ok {
+				b.statedb.SetNonce(addr, nonce)
+			}
+		}
+
+		codeValue := accountStates.code.Load()
+		if codeValue != nil {
+			if code, ok := codeValue.Value.Code(); ok {
+				b.statedb.SetCode(addr, code)
+			}
+		}
+
+		accountStates.storage.Range(func(k, v any) bool {
+			slot := k.(common.Hash)
+			storageValue := v.(*atomic.Pointer[VersionedValue]).Load()
+			if storageValue != nil {
+				if storage, ok := storageValue.Value.Storage(); ok {
+					b.statedb.SetState(addr, slot, storage)
 				}
 			}
 			return true
 		})
+
+		extraValue := accountStates.extra.Load()
+		if extraValue != nil {
+			if extra, ok := extraValue.Value.Extra(); ok {
+				b.statedb.SetExtra(addr, extra)
+			}
+		}
 
 		return true
 	})

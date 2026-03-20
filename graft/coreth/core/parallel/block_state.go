@@ -99,37 +99,42 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 			b.base.SelfDestruct(addr)
 		}
 
-		for key, write := range writes.objects {
-			switch key.Kind {
-			case StateObjectBalance:
-				if balanceWrite, ok := write.BalanceWrite(); ok {
-					switch balanceWrite.Kind {
-					case BalanceWriteSet:
-						b.base.SetBalance(addr, &balanceWrite.Set)
-					case BalanceWriteDelta:
-						if balanceWrite.Delta.Negative {
-							b.base.SubBalance(addr, &balanceWrite.Delta.Amount)
-						} else {
-							b.base.AddBalance(addr, &balanceWrite.Delta.Amount)
-						}
+		if writes.balance != nil {
+			if balanceWrite, ok := writes.balance.BalanceWrite(); ok {
+				switch balanceWrite.Kind {
+				case BalanceWriteSet:
+					b.base.SetBalance(addr, &balanceWrite.Set)
+				case BalanceWriteDelta:
+					if balanceWrite.Delta.Negative {
+						b.base.SubBalance(addr, &balanceWrite.Delta.Amount)
+					} else {
+						b.base.AddBalance(addr, &balanceWrite.Delta.Amount)
 					}
 				}
-			case StateObjectNonce:
-				if nonce, ok := write.Nonce(); ok {
-					b.base.SetNonce(addr, nonce)
-				}
-			case StateObjectCode:
-				if code, ok := write.Code(); ok {
-					b.base.SetCode(addr, code)
-				}
-			case StateObjectStorage:
-				if storageValue, ok := write.Storage(); ok {
-					b.base.SetState(addr, key.Slot, storageValue, stateconf.SkipStateKeyTransformation())
-				}
-			case StateObjectExtra:
-				if extra, ok := write.Extra(); ok {
-					b.base.SetExtra(addr, extra)
-				}
+			}
+		}
+
+		if writes.nonce != nil {
+			if nonce, ok := writes.nonce.Nonce(); ok {
+				b.base.SetNonce(addr, nonce)
+			}
+		}
+
+		if writes.code != nil {
+			if code, ok := writes.code.Code(); ok {
+				b.base.SetCode(addr, code)
+			}
+		}
+
+		for slot, storageWrite := range writes.storage {
+			if storageValue, ok := storageWrite.Storage(); ok {
+				b.base.SetState(addr, slot, storageValue, stateconf.SkipStateKeyTransformation())
+			}
+		}
+
+		if writes.extra != nil {
+			if extra, ok := writes.extra.Extra(); ok {
+				b.base.SetExtra(addr, extra)
 			}
 		}
 	})

@@ -194,8 +194,8 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 	if got := tx.GetCodeSize(addr); got != 2 {
 		t.Fatalf("unexpected code size: %d", got)
 	}
-	if accountReads, ok := tx.readSet.accounts[addr]; ok && len(accountReads.objects) != 0 {
-		t.Fatalf("expected no base object reads when reading own writes, got %d", len(accountReads.objects))
+	if accountReads, ok := tx.readSet.accounts[addr]; ok && accountReads.ObjectCount() != 0 {
+		t.Fatalf("expected no base object reads when reading own writes, got %d", accountReads.ObjectCount())
 	}
 	if _, ok := tx.writeSet.Get(addr, StorageKey(slot)); !ok {
 		t.Fatalf("expected first storage slot write to be tracked in writeSet")
@@ -221,12 +221,12 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 		t.Fatalf("unexpected second committed state: %s", second)
 	}
 
-	recordedVersion, ok := tx.ReadSet().accounts[addr].objects[StorageKey(slot)]
+	recordedValue, ok := tx.ReadSet().GetCachedObjectVersion(addr, StorageKey(slot))
 	if !ok {
 		t.Fatalf("expected read set version to be recorded")
 	}
-	if recordedVersion.Version != COMMITTED_VERSION {
-		t.Fatalf("expected original version to remain recorded, got %d", recordedVersion.Version)
+	if storageValue, ok := recordedValue.Storage(); !ok || storageValue != common.HexToHash("0x1") {
+		t.Fatalf("expected original value to remain recorded, got %s", storageValue)
 	}
 }
 
@@ -765,8 +765,8 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if base.readCount != 0 {
 		t.Fatalf("expected no base balance reads during AddBalance, got %d", base.readCount)
 	}
-	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && len(accountReads.objects) != 0 {
-		t.Fatalf("expected no object version reads during AddBalance, got %d", len(accountReads.objects))
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && accountReads.ObjectCount() != 0 {
+		t.Fatalf("expected no object version reads during AddBalance, got %d", accountReads.ObjectCount())
 	}
 	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
@@ -869,7 +869,7 @@ func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 		t.Fatalf("expected no base balance reads for tx-local destructed account, got %d", base.readCount)
 	}
 	if accountReads, ok := tx.ReadSet().accounts[addr]; ok {
-		if _, exists := accountReads.objects[BalanceKey()]; exists {
+		if accountReads.HasObject(BalanceKey()) {
 			t.Fatalf("expected no base balance version recorded for tx-local destructed account")
 		}
 	}
@@ -893,8 +893,8 @@ func TestDeltaTxnStateExactOpposingDeltasDropBalanceWrite(t *testing.T) {
 	if _, ok := tx.WriteSet().Get(addr, BalanceKey()); ok {
 		t.Fatal("expected exact opposing deltas to remove the balance write")
 	}
-	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && len(accountReads.objects) != 0 {
-		t.Fatalf("expected no base balance read for exact opposing deltas, got %d", len(accountReads.objects))
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && accountReads.ObjectCount() != 0 {
+		t.Fatalf("expected no base balance read for exact opposing deltas, got %d", accountReads.ObjectCount())
 	}
 	if base.readCount != 0 {
 		t.Fatalf("expected no base reads for exact opposing deltas, got %d", base.readCount)

@@ -63,13 +63,12 @@ func (u undoWriteSetEntry) undo(t *TxnState) {
 }
 
 type undoCreateAccount struct {
-	addr       common.Address
-	prevExists AccountLifecycle
-	prevWrites map[AccountFieldKey]StateObjectValue
+	addr common.Address
+	prev *AccountWriteSet
 }
 
 func (u undoCreateAccount) undo(t *TxnState) {
-	t.writeSet.SetAccountWriteSet(u.addr, u.prevExists, u.prevWrites)
+	t.writeSet.SetAccountWriteSet(u.addr, u.prev)
 }
 
 type undoDestructAccount struct {
@@ -617,25 +616,25 @@ func (t *TxnState) write(addr common.Address, key AccountFieldKey, value StateOb
 }
 
 func (t *TxnState) recordCreateAccountUndo(addr common.Address) {
-	lifecycle, storage := t.writeSet.getAccountWriteSet(addr)
+	prevAcct := t.writeSet.getAccountWriteSet(addr)
 	t.journal = append(t.journal, undoCreateAccount{
-		addr:       addr,
-		prevExists: lifecycle,
-		prevWrites: storage,
+		addr: addr,
+		prev: prevAcct,
 	})
 }
 
 func (t *TxnState) recordDestructAccountUndo(addr common.Address) {
-	lifecycle, _ := t.writeSet.getAccountWriteSet(addr)
-	var balance *StateObjectValue
-	if prevBalance, ok := t.writeSet.Get(addr, BalanceKey()); ok {
-		prevCopy := cloneStateObjectValue(prevBalance)
-		balance = &prevCopy
+	acct := t.writeSet.getAccountWriteSet(addr)
+	lifecycle := lifecycleUndoAbsent
+	var prevBalance *StateObjectValue
+	if acct != nil {
+		lifecycle = acct.lifecycle
+		prevBalance = acct.balance
 	}
 	t.journal = append(t.journal, undoDestructAccount{
 		addr:        addr,
 		prevExists:  lifecycle,
-		prevBalance: balance,
+		prevBalance: prevBalance,
 	})
 }
 

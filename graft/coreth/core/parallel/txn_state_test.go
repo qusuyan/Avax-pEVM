@@ -23,7 +23,8 @@ func (transformTestHooks) TransformStateKey(_ common.Address, key common.Hash) c
 }
 
 type recordingBlockState struct {
-	lastReadKey StateObjectKey
+	lastReadAddr common.Address
+	lastReadKey  AccountFieldKey
 }
 
 type balanceRecordingBlockState struct {
@@ -41,12 +42,13 @@ func (b *recordingBlockState) Exists(common.Address, int) (bool, ObjectVersion, 
 	return true, COMMITTED_VERSION, nil
 }
 
-func (b *recordingBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+	b.lastReadAddr = addr
 	b.lastReadKey = key
 	if key.Kind == StateObjectStorage {
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x99")), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(key, 0)
+	return (&testBlockState{}).Read(addr, key, 0)
 }
 
 func (b *recordingBlockState) Logs() []*types.Log { return nil }
@@ -69,12 +71,12 @@ func (b *balanceRecordingBlockState) Exists(common.Address, int) (bool, ObjectVe
 	return true, COMMITTED_VERSION, nil
 }
 
-func (b *balanceRecordingBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
 	if key.Kind == StateObjectBalance {
 		b.readCount++
 		return &VersionedValue{Value: NewBalanceSetValue(b.balance), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(key, 0)
+	return (&testBlockState{}).Read(addr, key, 0)
 }
 
 func (b *balanceRecordingBlockState) Logs() []*types.Log { return nil }
@@ -97,15 +99,15 @@ func (b *changingStorageBlockState) Exists(common.Address, int) (bool, ObjectVer
 	return true, COMMITTED_VERSION, nil
 }
 
-func (b *changingStorageBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
-	if key.Kind == StateObjectStorage && key.Address == b.addr && key.Slot == b.slot {
+func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+	if key.Kind == StateObjectStorage && addr == b.addr && key.Slot == b.slot {
 		b.readCount++
 		if b.readCount == 1 {
 			return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x1")), Version: COMMITTED_VERSION}, nil
 		}
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x2")), Version: 1}, nil
 	}
-	return (&testBlockState{}).Read(key, 0)
+	return (&testBlockState{}).Read(addr, key, 0)
 }
 
 func (b *changingStorageBlockState) Logs() []*types.Log { return nil }
@@ -128,7 +130,7 @@ func (testBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
 	return false, COMMITTED_VERSION, nil
 }
 
-func (testBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{Value: NewBalanceValue(uint256.NewInt(0)), Version: COMMITTED_VERSION}, nil
@@ -192,13 +194,13 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 	if got := tx.GetCodeSize(addr); got != 2 {
 		t.Fatalf("unexpected code size: %d", got)
 	}
-	if len(tx.readSet.objectVersions) != 0 {
-		t.Fatalf("expected no base reads when reading own writes, got %d", len(tx.readSet.objectVersions))
+	if accountReads, ok := tx.readSet.accounts[addr]; ok && len(accountReads.objects) != 0 {
+		t.Fatalf("expected no base object reads when reading own writes, got %d", len(accountReads.objects))
 	}
-	if _, ok := tx.writeSet.Get(StorageKey(addr, slot)); !ok {
+	if _, ok := tx.writeSet.Get(addr, StorageKey(slot)); !ok {
 		t.Fatalf("expected first storage slot write to be tracked in writeSet")
 	}
-	if _, ok := tx.writeSet.Get(StorageKey(addr, slot2)); !ok {
+	if _, ok := tx.writeSet.Get(addr, StorageKey(slot2)); !ok {
 		t.Fatalf("expected second storage slot write to be tracked in writeSet")
 	}
 }
@@ -219,7 +221,7 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 		t.Fatalf("unexpected second committed state: %s", second)
 	}
 
-	recordedVersion, ok := tx.ReadSet().objectVersions[StorageKey(addr, slot)]
+	recordedVersion, ok := tx.ReadSet().accounts[addr].objects[StorageKey(slot)]
 	if !ok {
 		t.Fatalf("expected read set version to be recorded")
 	}
@@ -271,11 +273,15 @@ func TestTxnStateStorageCanonicalization(t *testing.T) {
 
 	tx.SetState(addr, slot, value)
 
-	if _, ok := tx.writeSet.Get(StorageKey(addr, slot)); ok {
-		t.Fatalf("expected raw slot key to not be present in writeset")
+	rawSlot, ok := tx.writeSet.Get(addr, StorageKey(slot))
+	if !ok {
+		t.Fatalf("SetState should create new account and overwrite all previous states")
+	}
+	if rawData, ok := rawSlot.Storage(); !ok || (rawData != common.Hash{}) {
+		t.Fatalf("SetState should create new account and overwrite all previous states, so the get should return a default storage value")
 	}
 
-	write, ok := tx.writeSet.Entries()[StorageKey(addr, transformedSlot)]
+	write, ok := tx.writeSet.Get(addr, StorageKey(transformedSlot))
 	if !ok {
 		t.Fatalf("expected transformed slot key to be present in writeset")
 	}
@@ -299,8 +305,8 @@ func TestTxnStateStorageReadUsesCanonicalizedKey(t *testing.T) {
 	if got != common.HexToHash("0x99") {
 		t.Fatalf("unexpected storage value: %s", got)
 	}
-	if base.lastReadKey != StorageKey(addr, transformedSlot) {
-		t.Fatalf("expected transformed key %v, got %v", StorageKey(addr, transformedSlot), base.lastReadKey)
+	if base.lastReadAddr != addr || base.lastReadKey != StorageKey(transformedSlot) {
+		t.Fatalf("expected transformed read (%v, %v), got (%v, %v)", addr, StorageKey(transformedSlot), base.lastReadAddr, base.lastReadKey)
 	}
 }
 
@@ -419,7 +425,7 @@ func TestTxnStateRevertToSnapshotRestoresWritesRemovedByCreateAccount(t *testing
 	if got := tx.GetState(addr, slot); got != common.HexToHash("0xaa") {
 		t.Fatalf("unexpected storage after revert: %s", got)
 	}
-	if tx.writeSet.IsCreated(addr) {
+	if lifecycle, exists := tx.writeSet.Lifecycle(addr); exists && (lifecycle == lifecycleCreated || lifecycle == lifecycleCreatedAndDestructed) {
 		t.Fatalf("expected create-account lifecycle change to be reverted")
 	}
 }
@@ -508,7 +514,7 @@ func TestTxnStateUndoJournalNestedLifecycleSnapshots(t *testing.T) {
 
 	tx.RevertToSnapshot(snap1)
 
-	if !tx.writeSet.IsCreated(addr) {
+	if lifecycle, exists := tx.writeSet.Lifecycle(addr); !exists || (lifecycle != lifecycleCreated && lifecycle != lifecycleCreatedAndDestructed) {
 		t.Fatalf("expected created lifecycle from pre-snapshot writes to remain after outer revert")
 	}
 	if got := tx.GetNonce(addr); got != 3 {
@@ -548,7 +554,7 @@ func TestTxnStateUndoJournalRevertToZeroAfterMixedMutations(t *testing.T) {
 
 	tx.RevertToSnapshot(0)
 
-	if tx.writeSet.IsCreated(addr) {
+	if lifecycle, exists := tx.writeSet.Lifecycle(addr); exists && (lifecycle == lifecycleCreated || lifecycle == lifecycleCreatedAndDestructed) {
 		t.Fatalf("expected zero revert to clear lifecycle changes")
 	}
 	if tx.HasSelfDestructed(addr) {
@@ -759,10 +765,10 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if base.readCount != 0 {
 		t.Fatalf("expected no base balance reads during AddBalance, got %d", base.readCount)
 	}
-	if len(tx.ReadSet().objectVersions) != 0 {
-		t.Fatalf("expected no object version reads during AddBalance, got %d", len(tx.ReadSet().objectVersions))
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && len(accountReads.objects) != 0 {
+		t.Fatalf("expected no object version reads during AddBalance, got %d", len(accountReads.objects))
 	}
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
+	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected balance write to be present")
 	}
@@ -777,7 +783,7 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if base.readCount != 1 {
 		t.Fatalf("expected one base balance read after GetBalance, got %d", base.readCount)
 	}
-	write, ok = tx.WriteSet().Get(BalanceKey(addr))
+	write, ok = tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected normalized balance write to remain present")
 	}
@@ -800,7 +806,7 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(7))
 	tx.SubBalance(addr, uint256.NewInt(2))
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
+	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected balance delta to be present")
 	}
@@ -811,7 +817,7 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 
 	snap := tx.Snapshot()
 	tx.SubBalance(addr, uint256.NewInt(9))
-	write, ok = tx.WriteSet().Get(BalanceKey(addr))
+	write, ok = tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected balance delta to remain present")
 	}
@@ -821,7 +827,7 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 	}
 
 	tx.RevertToSnapshot(snap)
-	write, ok = tx.WriteSet().Get(BalanceKey(addr))
+	write, ok = tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected reverted balance delta to be present")
 	}
@@ -839,7 +845,7 @@ func TestDeltaTxnStateDestructOverwritesDeltaWithZeroSet(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SelfDestruct(addr)
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
+	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected destructed balance write to be present")
 	}
@@ -862,10 +868,12 @@ func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 	if base.readCount != 0 {
 		t.Fatalf("expected no base balance reads for tx-local destructed account, got %d", base.readCount)
 	}
-	if _, exists := tx.ReadSet().objectVersions[BalanceKey(addr)]; exists {
-		t.Fatalf("expected no base balance version recorded for tx-local destructed account")
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok {
+		if _, exists := accountReads.objects[BalanceKey()]; exists {
+			t.Fatalf("expected no base balance version recorded for tx-local destructed account")
+		}
 	}
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
+	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected normalized local balance write to be present")
 	}
@@ -882,11 +890,11 @@ func TestDeltaTxnStateExactOpposingDeltasDropBalanceWrite(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SubBalance(addr, uint256.NewInt(5))
 
-	if _, ok := tx.WriteSet().Get(BalanceKey(addr)); ok {
+	if _, ok := tx.WriteSet().Get(addr, BalanceKey()); ok {
 		t.Fatal("expected exact opposing deltas to remove the balance write")
 	}
-	if got := len(tx.ReadSet().objectVersions); got != 0 {
-		t.Fatalf("expected no base balance read for exact opposing deltas, got %d", got)
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && len(accountReads.objects) != 0 {
+		t.Fatalf("expected no base balance read for exact opposing deltas, got %d", len(accountReads.objects))
 	}
 	if base.readCount != 0 {
 		t.Fatalf("expected no base reads for exact opposing deltas, got %d", base.readCount)
@@ -901,7 +909,7 @@ func TestDeltaTxnStateSetBalanceAfterDeltaCollapsesToAbsoluteSet(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SetBalance(addr, uint256.NewInt(42))
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
+	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected balance write to be present")
 	}
@@ -918,7 +926,7 @@ func TestDeltaTxnStateDeltaAfterSetUpdatesAbsoluteSetInPlace(t *testing.T) {
 	tx.SetBalance(addr, uint256.NewInt(40))
 	tx.AddBalance(addr, uint256.NewInt(2))
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
+	write, ok := tx.WriteSet().Get(addr, BalanceKey())
 	if !ok {
 		t.Fatal("expected balance write to be present")
 	}

@@ -35,8 +35,8 @@ func (b *validateWorkerRecordingBlockState) Exists(addr common.Address, workerID
 	return b.inner.Exists(addr, workerID)
 }
 
-func (b *validateWorkerRecordingBlockState) Read(key parallel.StateObjectKey, workerID int) (*parallel.VersionedValue, error) {
-	return b.inner.Read(key, workerID)
+func (b *validateWorkerRecordingBlockState) Read(addr common.Address, key parallel.AccountFieldKey, workerID int) (*parallel.VersionedValue, error) {
+	return b.inner.Read(addr, key, workerID)
 }
 
 func (b *validateWorkerRecordingBlockState) Logs() []*types.Log {
@@ -72,8 +72,8 @@ func (b *validateAlwaysPassBlockState) Exists(addr common.Address, workerID int)
 	return b.inner.Exists(addr, workerID)
 }
 
-func (b *validateAlwaysPassBlockState) Read(key parallel.StateObjectKey, workerID int) (*parallel.VersionedValue, error) {
-	return b.inner.Read(key, workerID)
+func (b *validateAlwaysPassBlockState) Read(addr common.Address, key parallel.AccountFieldKey, workerID int) (*parallel.VersionedValue, error) {
+	return b.inner.Read(addr, key, workerID)
 }
 
 func (b *validateAlwaysPassBlockState) Logs() []*types.Log {

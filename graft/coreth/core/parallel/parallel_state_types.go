@@ -36,35 +36,34 @@ const (
 	StateObjectExtra
 )
 
-// StateObjectKey identifies a single tracked object.
-type StateObjectKey struct {
-	Kind    StateObjectKind
-	Address common.Address
-	Slot    common.Hash // Only used for storage keys.
+// AccountFieldKey identifies a single tracked object.
+type AccountFieldKey struct {
+	Kind StateObjectKind
+	Slot common.Hash // Only used for storage keys.
 }
 
-func BalanceKey(addr common.Address) StateObjectKey {
-	return StateObjectKey{Kind: StateObjectBalance, Address: addr}
+func BalanceKey() AccountFieldKey {
+	return AccountFieldKey{Kind: StateObjectBalance}
 }
 
-func NonceKey(addr common.Address) StateObjectKey {
-	return StateObjectKey{Kind: StateObjectNonce, Address: addr}
+func NonceKey() AccountFieldKey {
+	return AccountFieldKey{Kind: StateObjectNonce}
 }
 
-func CodeKey(addr common.Address) StateObjectKey {
-	return StateObjectKey{Kind: StateObjectCode, Address: addr}
+func CodeKey() AccountFieldKey {
+	return AccountFieldKey{Kind: StateObjectCode}
 }
 
-func CodeHashKey(addr common.Address) StateObjectKey {
-	return StateObjectKey{Kind: StateObjectCodeHash, Address: addr}
+func CodeHashKey() AccountFieldKey {
+	return AccountFieldKey{Kind: StateObjectCodeHash}
 }
 
-func StorageKey(addr common.Address, slot common.Hash) StateObjectKey {
-	return StateObjectKey{Kind: StateObjectStorage, Address: addr, Slot: slot}
+func StorageKey(slot common.Hash) AccountFieldKey {
+	return AccountFieldKey{Kind: StateObjectStorage, Slot: slot}
 }
 
-func ExtraKey(addr common.Address) StateObjectKey {
-	return StateObjectKey{Kind: StateObjectExtra, Address: addr}
+func ExtraKey() AccountFieldKey {
+	return AccountFieldKey{Kind: StateObjectExtra}
 }
 
 // StateObjectValue stores the new value written for a state object.
@@ -242,147 +241,238 @@ const lifecycleUndoAbsent AccountLifecycle = 0
 
 // TxWriteSet captures keys mutated during a tx run and their new values.
 type TxWriteSet struct {
-	accountLifecycleChanges map[common.Address]AccountLifecycle
-	writes                  map[StateObjectKey]StateObjectValue
+	accounts map[common.Address]*AccountWriteSet
+}
+
+type AccountWriteSet struct {
+	lifecycle AccountLifecycle
+	objects   map[AccountFieldKey]StateObjectValue
 }
 
 func NewTxWriteSet() *TxWriteSet {
 	return &TxWriteSet{
-		accountLifecycleChanges: make(map[common.Address]AccountLifecycle),
-		writes:                  make(map[StateObjectKey]StateObjectValue),
+		accounts: make(map[common.Address]*AccountWriteSet),
+	}
+}
+
+func (w *TxWriteSet) getOrCreateAccount(addr common.Address) *AccountWriteSet {
+	if w.accounts == nil {
+		w.accounts = make(map[common.Address]*AccountWriteSet)
+	}
+	account, ok := w.accounts[addr]
+	if !ok {
+		account = &AccountWriteSet{}
+		w.accounts[addr] = account
+	}
+	return account
+}
+
+func (a *AccountWriteSet) isCreated() bool {
+	return a.lifecycle == lifecycleCreated || a.lifecycle == lifecycleCreatedAndDestructed
+}
+
+func (a *AccountWriteSet) isEmpty() bool {
+	return a.lifecycle == lifecycleUndoAbsent && len(a.objects) == 0
+}
+
+func (a *AccountWriteSet) get(key AccountFieldKey) (StateObjectValue, bool) {
+	if a.objects == nil {
+		return StateObjectValue{}, false
+	}
+	value, ok := a.objects[key]
+	return value, ok
+}
+
+func (a *AccountWriteSet) set(key AccountFieldKey, value StateObjectValue) {
+	if a.objects == nil {
+		a.objects = make(map[AccountFieldKey]StateObjectValue)
+	}
+	a.objects[key] = value
+}
+
+func (a *AccountWriteSet) delete(key AccountFieldKey) {
+	if a.objects != nil {
+		delete(a.objects, key)
 	}
 }
 
 // Add tracks that a key was written. Prefer Set for writes with value.
 func (w *TxWriteSet) CreateAccount(addr common.Address) {
-	if w.accountLifecycleChanges == nil {
-		w.accountLifecycleChanges = make(map[common.Address]AccountLifecycle)
-	}
-	w.accountLifecycleChanges[addr] = lifecycleCreated
-	// remove all writes to the account - we start with a clean slate for the created account
-	for key := range w.writes {
-		// balance of the original account will be carried over
-		// if the account was previously self-destructed, its balance would have been set to 0, so we don't need to remove the balance write
-		if key.Address == addr && key.Kind != StateObjectBalance {
-			delete(w.writes, key)
-		}
+	account := w.getOrCreateAccount(addr)
+	account.lifecycle = lifecycleCreated
+	// balance of the original account is carried over.
+	balanceKey := BalanceKey()
+	balance, hasBalance := account.get(balanceKey)
+	account.objects = make(map[AccountFieldKey]StateObjectValue) // create a new map - the old map will be in journal
+	if hasBalance {
+		account.objects[balanceKey] = balance
 	}
 }
 
 func (w *TxWriteSet) DestructAccount(addr common.Address) {
-	if w.accountLifecycleChanges == nil {
-		w.accountLifecycleChanges = make(map[common.Address]AccountLifecycle)
-	}
+	account := w.getOrCreateAccount(addr)
 	// Note: even if the account was created in the same transaction, we still want to mark it as self-destructed,
 	// since CreateAccount can be called on an address with a non-empty account.
-	if w.IsCreated(addr) {
-		w.accountLifecycleChanges[addr] = lifecycleCreatedAndDestructed
+	if account.isCreated() {
+		account.lifecycle = lifecycleCreatedAndDestructed
 	} else {
-		w.accountLifecycleChanges[addr] = lifecycleDestructed
+		account.lifecycle = lifecycleDestructed
 	}
-	w.writes[BalanceKey(addr)] = NewBalanceSetValue(new(uint256.Int))
+	account.set(BalanceKey(), NewBalanceSetValue(&uint256.Int{}))
 }
 
-func (w *TxWriteSet) DestructAccount6780(addr common.Address) {
-	if w.accountLifecycleChanges == nil {
-		w.accountLifecycleChanges = make(map[common.Address]AccountLifecycle)
-	}
+func (w *TxWriteSet) DestructAccount6780(addr common.Address) bool {
 	// Only mark as self-destructed if the account was created in the same transaction.
-	if lifecycle, exists := w.accountLifecycleChanges[addr]; exists && lifecycle == lifecycleCreated {
+	if lifecycle, exists := w.Lifecycle(addr); exists && lifecycle == lifecycleCreated {
 		w.DestructAccount(addr)
+		return true
 	}
+	return false
 }
 
-func (w *TxWriteSet) IsCreated(addr common.Address) bool {
-	if w.accountLifecycleChanges == nil {
-		return false
+func (w *TxWriteSet) Lifecycle(addr common.Address) (AccountLifecycle, bool) {
+	if w.accounts == nil {
+		return lifecycleUndoAbsent, false
 	}
-	lifecycle, exists := w.accountLifecycleChanges[addr]
-	return exists && (lifecycle == lifecycleCreated || lifecycle == lifecycleCreatedAndDestructed)
+	account, exists := w.accounts[addr]
+	if !exists || account.lifecycle == lifecycleUndoAbsent {
+		return lifecycleUndoAbsent, false
+	}
+	return account.lifecycle, true
 }
 
-func (w *TxWriteSet) Set(key StateObjectKey, value StateObjectValue) {
-	if w.writes == nil {
-		w.writes = make(map[StateObjectKey]StateObjectValue)
-	}
-	w.writes[key] = value
+func (w *TxWriteSet) SetLifecycle(addr common.Address, lifecycle AccountLifecycle) {
+	account := w.getOrCreateAccount(addr)
+	account.lifecycle = lifecycle
 }
 
-func (w *TxWriteSet) Delete(key StateObjectKey) {
-	if w == nil || w.writes == nil {
+func (w *TxWriteSet) Set(addr common.Address, key AccountFieldKey, value StateObjectValue) {
+	w.getOrCreateAccount(addr).set(key, value)
+}
+
+func (w *TxWriteSet) Delete(addr common.Address, key AccountFieldKey) {
+	if w == nil || w.accounts == nil {
 		return
 	}
-	delete(w.writes, key)
-}
-
-func (w *TxWriteSet) Get(key StateObjectKey) (StateObjectValue, bool) {
-	value, ok := w.writes[key]
-	return value, ok
-}
-
-func (w *TxWriteSet) Entries() map[StateObjectKey]StateObjectValue {
-	out := make(map[StateObjectKey]StateObjectValue, len(w.writes))
-	for key, value := range w.writes {
-		out[key] = value
+	account, ok := w.accounts[addr]
+	if !ok {
+		return
 	}
-	return out
+	account.delete(key)
+}
+
+func (w *TxWriteSet) Get(addr common.Address, key AccountFieldKey) (StateObjectValue, bool) {
+	if w == nil || w.accounts == nil {
+		return StateObjectValue{}, false
+	}
+	account, ok := w.accounts[addr]
+	if !ok {
+		return StateObjectValue{}, false
+	}
+	// If the key is in the write set, return the value
+	if value, ok := account.get(key); ok {
+		return value, true
+	}
+	// If the key is not in the write set but the account is created in this transaction, return the default value for that key.
+	if account.isCreated() && key.Kind != StateObjectBalance {
+		// For created accounts, if the key is not set in the write set, we return the default value for that key.
+		return InitStateObjectValue(key.Kind), true
+	}
+	return StateObjectValue{}, false
+}
+
+func (w *TxWriteSet) getAccountWriteSet(addr common.Address) (AccountLifecycle, map[AccountFieldKey]StateObjectValue) {
+	if w == nil || w.accounts == nil {
+		return lifecycleUndoAbsent, nil
+	}
+	account, ok := w.accounts[addr]
+	if !ok {
+		return lifecycleUndoAbsent, nil
+	}
+	return account.lifecycle, account.objects
+}
+
+func (w *TxWriteSet) SetAccountWriteSet(addr common.Address, lifecycle AccountLifecycle, objects map[AccountFieldKey]StateObjectValue) {
+	if w.accounts == nil {
+		w.accounts = make(map[common.Address]*AccountWriteSet)
+	}
+	w.accounts[addr] = &AccountWriteSet{
+		lifecycle: lifecycle,
+		objects:   objects,
+	}
 }
 
 // Range iterates over write entries without copying the map.
-func (w *TxWriteSet) Range(fn func(key StateObjectKey, value StateObjectValue)) {
-	for k, v := range w.writes {
-		fn(k, v)
+func (w *TxWriteSet) Range(fn func(key common.Address, writes *AccountWriteSet)) {
+	for addr, account := range w.accounts {
+		if account == nil || account.isEmpty() {
+			continue
+		}
+		fn(addr, account)
 	}
 }
 
-func (w *TxWriteSet) Clone() *TxWriteSet {
-	if w == nil {
-		return NewTxWriteSet()
-	}
-	out := NewTxWriteSet()
-	for addr, lifecycle := range w.accountLifecycleChanges {
-		out.accountLifecycleChanges[addr] = lifecycle
-	}
-	for key, value := range w.writes {
-		out.writes[key] = cloneStateObjectValue(value)
-	}
-	return out
+type AccountReadSet struct {
+	exists  *VersionedExistence
+	objects map[AccountFieldKey]VersionedValue
 }
 
 type TxReadSet struct {
-	accountExistsVersion map[common.Address]VersionedExistence
-	objectVersions       map[StateObjectKey]*VersionedValue
+	accounts map[common.Address]AccountReadSet
 }
 
 func NewTxReadSet() *TxReadSet {
 	return &TxReadSet{
-		accountExistsVersion: make(map[common.Address]VersionedExistence),
-		objectVersions:       make(map[StateObjectKey]*VersionedValue),
+		accounts: make(map[common.Address]AccountReadSet),
 	}
 }
 
 func (r *TxReadSet) RecordAccountExistence(addr common.Address, exists bool, version ObjectVersion) {
-	r.accountExistsVersion[addr] = VersionedExistence{
+	existsEntry := &VersionedExistence{
 		Exists:  exists,
 		Version: version,
+	}
+	account, ok := r.accounts[addr]
+	if !ok {
+		account = AccountReadSet{
+			exists:  existsEntry,
+			objects: make(map[AccountFieldKey]VersionedValue),
+		}
+		r.accounts[addr] = account
+	} else {
+		account.exists = existsEntry
 	}
 }
 
 func (r *TxReadSet) GetCachedAccountExistence(addr common.Address) (bool, bool) {
-	if existence, ok := r.accountExistsVersion[addr]; ok {
-		return existence.Exists, true
+	if account, ok := r.accounts[addr]; ok {
+		if account.exists != nil {
+			return account.exists.Exists, true
+		}
 	}
 	return false, false
 }
 
 // Insert the version for the given key and return the previous version if it exists and is different from the new version.
-func (r *TxReadSet) RecordObjectVersion(key StateObjectKey, vv *VersionedValue) {
-	r.objectVersions[key] = vv
+func (r *TxReadSet) RecordObjectVersion(addr common.Address, key AccountFieldKey, vv *VersionedValue) {
+	account, ok := r.accounts[addr]
+	if !ok {
+		account = AccountReadSet{
+			exists:  nil,
+			objects: make(map[AccountFieldKey]VersionedValue),
+		}
+		r.accounts[addr] = account
+	}
+	account.objects[key] = *vv
 }
 
-func (r *TxReadSet) GetCachedObjectVersion(key StateObjectKey) (*StateObjectValue, bool) {
-	if vv, ok := r.objectVersions[key]; ok {
-		return &vv.Value, true
+func (r *TxReadSet) GetCachedObjectVersion(addr common.Address, key AccountFieldKey) (*StateObjectValue, bool) {
+	if account, ok := r.accounts[addr]; ok {
+		if account.objects != nil {
+			if vv, ok := account.objects[key]; ok {
+				return &vv.Value, true
+			}
+		}
 	}
 	return nil, false
 }

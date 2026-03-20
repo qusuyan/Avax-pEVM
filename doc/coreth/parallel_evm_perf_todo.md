@@ -7,7 +7,10 @@ and commit costs that currently erase the speculative execution gains.
 
 ## TODO List
 
-### 1. Avoid the extra account read in `ParallelReader.GetState`
+### 1. [Completed] Remove the extra account read in `ParallelReader.GetState`
+
+Status:
+Completed.
 
 Problem:
 `libevm/core/state/parallel_reader.go` currently needs to call `GetAccount()`
@@ -180,7 +183,10 @@ Risks / Notes:
 Prefetch must not observe partially reverted speculative state. The trigger
 should only use the committed write set, not per-worker transient views.
 
-### 3. Preload `StateDB` caches during `WriteBack`, starting with written accounts
+### 3. [Completed] Reintroduce selective `StateDB` cache preload for written accounts only
+
+Status:
+Completed.
 
 Problem:
 During `WriteBack()`, `StateDB` often re-queries the trie for original values
@@ -283,7 +289,10 @@ The previous preload attempt was slower overall, so the new design must stay
 strictly selective. The first version should optimize for fewer accounts and
 less iteration, not for completeness.
 
-### 4. Stop cloning account code in the parallel write path
+### 4. [Completed] Stop cloning account code in the parallel write path
+
+Status:
+Completed.
 
 Problem:
 Account code updates are whole-value replacements, not partial writes. The
@@ -504,13 +513,295 @@ Second-pass targets only after re-profiling:
 Do not optimize away defensive copies blindly. Some of them are correctness
 boundaries, especially for balances, preimages, and external read APIs.
 
+### 6. Replace `sync.Map` with a reusable typed concurrent map abstraction
+
+Problem:
+`StateDBLastWriterBlockState` currently leans heavily on `sync.Map` for
+`objectStates`, `existsStates`, `writtenAccounts`, `accountCache`, and nested
+`accountStorageCache`. The current profiles suggest the issue is not only
+allocation rate, but also GC mark cost from scanning `sync.Map`'s pointer- and
+interface-heavy internal structure. Because `sync.Map` is used so broadly in the
+parallel state path, ad hoc replacements would be hard to compare or iterate on.
+
+Target:
+Introduce a reusable, typed, thread-safe map abstraction in `libevm/common`
+that is optimized for the actual parallel-EVM access pattern:
+many reads, low write concurrency, block-scoped lifetime, and hot-key reuse.
+Use that abstraction to replace the current `sync.Map` usage incrementally so
+its design can be tuned later without rewriting every call site again.
+
+Plan:
+1. Define the expected concurrency model for each current `sync.Map` field:
+   - `objectStates`: many readers, effectively one canonical writer
+   - `existsStates`: many readers, effectively one canonical writer
+   - `writtenAccounts`: append/check-only during block execution
+   - `accountCache`: many readers, load-once writes
+   - `accountStorageCache`: many readers, load-once writes, nested by account
+2. Design a first typed concurrent map in `libevm/common`, likely generic and
+   sharded with `RWMutex` rather than interface-boxed `sync.Map`.
+3. Keep the initial API intentionally narrow:
+   `Load`, `Store`, `LoadOrStore`, `Delete`, `Range`, and optionally `Len`.
+4. Add focused benchmarks in the new common package that compare:
+   `sync.Map`,
+   plain `map + RWMutex`,
+   and the new typed concurrent map
+   under representative read-heavy and write-light workloads.
+5. Swap the easiest `sync.Map` users in `StateDBLastWriterBlockState` first:
+   `writtenAccounts`,
+   `existsStates`,
+   and `accountCache`.
+6. Re-profile after the first swaps before changing `objectStates` or
+   `accountStorageCache`, since those carry more structural assumptions.
+7. If the first design still scans too much or contends too much, iterate on
+   the shared common abstraction instead of inventing another bespoke map in the
+   parallel package.
+
+File-by-file breakdown:
+- `libevm/common/`
+  - add a reusable typed concurrent map implementation and package-level
+    benchmarks
+  - expose only the minimal operations needed by the current callers
+- `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
+  - replace the easiest `sync.Map` fields first with the new common map
+  - keep field-by-field rollout so perf and correctness regressions are easier
+    to localize
+- `graft/coreth/core/parallel/parallel_state_test.go`
+  - add regressions covering the new map-backed field access paths
+- `tests/microbench/benchmark_test.go`
+  - use as the end-to-end benchmark for GC/mark-time comparison after each map
+    migration step
+
+Sketch:
+
+```go
+// libevm/common/concurrent_map.go
+type ConcurrentMap[K comparable, V any] struct {
+    shards []concurrentMapShard[K, V]
+}
+
+type concurrentMapShard[K comparable, V any] struct {
+    mu sync.RWMutex
+    m  map[K]V
+}
+
+func (m *ConcurrentMap[K, V]) Load(key K) (V, bool) { ... }
+func (m *ConcurrentMap[K, V]) Store(key K, value V) { ... }
+func (m *ConcurrentMap[K, V]) LoadOrStore(key K, value V) (V, bool) { ... }
+func (m *ConcurrentMap[K, V]) Range(fn func(K, V) bool) { ... }
+```
+
+```go
+// graft/coreth/core/parallel/statedb_last_writer_block_state.go
+type StateDBLastWriterBlockState struct {
+    // ...
+    writtenAccounts common.ConcurrentMap[common.Address, struct{}]
+    existsStates    common.ConcurrentMap[common.Address, *atomic.Pointer[ExistsState]]
+}
+```
+
+Risks / Notes:
+The goal is not to prematurely design a perfect universal map. The goal is to
+move away from `sync.Map`'s expensive generic runtime shape while keeping a
+single shared abstraction that can be reworked after measurement.
+
+### 7. [Completed] Reshape `objectStates` to `Address -> (Object -> VersionedValue)`
+
+Status:
+Completed.
+
+Problem:
+`objectStates` is currently a flat `sync.Map` keyed by `StateObjectKey`, which
+duplicates the account address into every lookup key and spreads a single
+account's canonical state across unrelated top-level entries. That hurts cache
+locality, forces repeated key hashing, and makes the live object graph larger
+than necessary. It also prevents account-scoped operations from being naturally
+expressed in the data layout.
+
+Target:
+Refactor `objectStates` from a flat `StateObjectKey -> VersionedValue` map into
+an account-first structure:
+`Address -> accountStateOverlay`,
+where each account overlay stores its own balance/nonce/code/codeHash/extra and
+its own storage-slot map. This should reduce key duplication, improve locality,
+and make later GC/perf tuning much easier.
+
+Plan:
+1. Define a typed per-account overlay structure with fixed fields for the
+   non-storage objects and a nested map for storage slots.
+2. Preserve the current semantics:
+   last-writer-wins by version,
+   balance-delta merging,
+   existence/lifecycle interaction,
+   and deterministic write-back order.
+3. Change read paths so `Read(...)` first resolves the account overlay by
+   address, then checks the requested object kind inside that overlay rather
+   than probing a global flat map.
+4. Change write paths so `ApplyWriteSet(...)` and balance merge logic operate on
+   the per-account overlay in place.
+5. Fold `existsStates` and `objectStates` closer together conceptually where it
+   makes sense, since account lifecycle and account-local objects are tightly
+   coupled.
+6. Update write-back and preload helpers to iterate by account first, then by
+   object/slot, which should also simplify commit-side batching.
+7. Re-profile GC mark time and heap shape specifically after this change, since
+   this refactor targets live-set structure more than allocation count.
+
+File-by-file breakdown:
+- `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
+  - replace flat `objectStates` access with account-first overlays
+  - move object load/store helpers to account-scoped helpers
+  - specialize storage access under the owning account overlay
+- `graft/coreth/core/parallel/parallel_state_types.go`
+  - keep `StateObjectKey` at the API boundary for callers if needed, but do not
+    require the block-state internals to store data in that flat shape
+- `graft/coreth/core/parallel/parallel_state_test.go`
+  - add regressions for:
+    balance + nonce + code updates in one account overlay,
+    storage writes across many slots on one account,
+    lifecycle resets clearing non-balance fields correctly,
+    and write-back preserving serial semantics
+- `tests/microbench/benchmark_test.go`
+  - compare GC worker time, heap growth, and total execution time before/after
+    the layout change
+
+Sketch:
+
+```go
+type accountObjectStates struct {
+    balance  *atomic.Pointer[VersionedValue]
+    nonce    *atomic.Pointer[VersionedValue]
+    codeHash *atomic.Pointer[VersionedValue]
+    code     *atomic.Pointer[VersionedValue]
+    extra    *atomic.Pointer[VersionedValue]
+    storage  common.ConcurrentMap[common.Hash, *atomic.Pointer[VersionedValue]]
+}
+```
+
+```go
+type StateDBLastWriterBlockState struct {
+    // ...
+    objectStates common.ConcurrentMap[common.Address, *accountObjectStates]
+}
+```
+
+```go
+func (b *StateDBLastWriterBlockState) getOrCreateAccountOverlay(addr common.Address) *accountObjectStates {
+    // load/create once per account, then resolve object kind inside the overlay
+}
+```
+
+Risks / Notes:
+This is a structural refactor, not just a container swap. It should probably
+follow the first concurrent-map rollout so the data-structure change and the
+concurrency-container change can be measured separately.
+
+### 8. [Completed] Reshape `TxWriteSet` to `Address -> account-local writes`
+
+Status:
+Completed.
+
+Problem:
+`TxWriteSet` is still stored as a flat `map[StateObjectKey]StateObjectValue`,
+which repeats the account address in every key, scatters one account's writes
+across a single global map, and forces account-scoped operations like
+`CreateAccount`, `DestructAccount`, and account-local cleanup to re-scan or
+re-hash flat keys. This is not as important as the block-level overlay from a
+GC perspective, but it still adds avoidable hash churn and makes the tx-local
+shape diverge from the direction we likely want for block state too.
+
+Target:
+Refactor `TxWriteSet` from a flat key/value map into an account-first layout so
+tx-local writes are grouped by address. Prefer fixed fields for common
+non-storage objects and a nested storage map for slots rather than a generic
+`ObjectKind -> Value` map for everything.
+
+Plan:
+1. Introduce a typed per-account tx-local write container, for example:
+   lifecycle, balance, nonce, codeHash, code, extra, and storage-slot writes.
+2. Preserve current semantics for:
+   last write wins within a tx,
+   lifecycle transitions,
+   balance-delta handling,
+   and snapshot/revert behavior.
+3. Change `CreateAccount` / `DestructAccount` to operate on the owning account's
+   local write container instead of scanning a flat map for matching addresses.
+4. Update `Get`, `Set`, `Delete`, and `Range` helpers so existing callers can
+   migrate incrementally even if the public API still accepts `StateObjectKey`
+   at first.
+5. Rework undo journaling only as much as necessary for correctness, keeping the
+   tx-local rollback semantics easy to compare against the current behavior.
+6. If the block-level `objectStates` refactor lands first, mirror its
+   account-local shape here where possible so commit-time translation becomes
+   simpler and more cache-friendly.
+7. Re-profile after the tx-local refactor to determine whether the win is large
+   enough to justify keeping both the tx-local and block-level account-first
+   layouts aligned long-term.
+
+File-by-file breakdown:
+- `graft/coreth/core/parallel/parallel_state_types.go`
+  - replace flat `TxWriteSet.writes` storage with an account-first structure
+  - keep API-compatibility helpers temporarily if that reduces migration risk
+- `graft/coreth/core/parallel/txn_state.go`
+  - update tx-local read/write helpers and rollback helpers to use the new
+    account-first write set
+  - simplify account-scoped operations like create/destruct cleanup
+- `graft/coreth/core/parallel/delta_txn_state.go`
+  - update balance-delta merge paths to target the new account-local layout
+- `graft/coreth/core/parallel/txn_state_test.go`
+  - add regressions for snapshot/revert, lifecycle, and storage-write behavior
+    under the new layout
+- `tests/microbench/benchmark_test.go`
+  - use as the end-to-end check after the block-state layout work is in place
+
+Sketch:
+
+```go
+type accountWriteSet struct {
+    lifecycle *AccountLifecycle
+    balance   *StateObjectValue
+    nonce     *StateObjectValue
+    codeHash  *StateObjectValue
+    code      *StateObjectValue
+    extra     *StateObjectValue
+    storage   map[common.Hash]StateObjectValue
+}
+
+type TxWriteSet struct {
+    accounts map[common.Address]*accountWriteSet
+}
+```
+
+```go
+func (w *TxWriteSet) Set(key StateObjectKey, value StateObjectValue) {
+    acct := w.getOrCreateAccountWrites(key.Address)
+    switch key.Kind {
+    case StateObjectBalance:
+        acct.balance = &value
+    case StateObjectStorage:
+        if acct.storage == nil {
+            acct.storage = make(map[common.Hash]StateObjectValue)
+        }
+        acct.storage[key.Slot] = value
+    }
+}
+```
+
+Risks / Notes:
+This should come after the block-level `objectStates` refactor in the execution
+order. The block-level structure has the larger GC impact, while `TxWriteSet`
+mainly matters for tx-local hash churn, locality, and alignment with the future
+block-state shape.
+
 ## Recommended Order
 
 1. Remove the extra account read in `ParallelReader.GetState`.
 2. Reintroduce selective `StateDB` cache preload for written accounts only.
 3. Stop cloning account code in the parallel write path.
 4. Reduce avoidable object creation and copying across the parallel path.
-5. Start prefetching earlier during the parallel commit path.
+5. Replace `sync.Map` with a reusable typed concurrent map abstraction.
+6. Reshape `objectStates` to `Address -> (Object -> VersionedValue)`.
+7. Reshape `TxWriteSet` to `Address -> account-local writes`.
+8. Start prefetching earlier during the parallel commit path.
 
 Reasoning:
 1. The `GetState` extra-read issue is the narrowest, easiest-to-measure fix.
@@ -520,5 +811,14 @@ Reasoning:
    surface area compared with the commit-timing changes.
 4. The broader allocation review should follow the first specific low-risk
    allocation win, so it can reuse what we learn while still staying measurable.
-5. Earlier prefetching depends more on commit-path structure and is slightly more
-   timing-sensitive, so it should come after the simpler cache-path cleanup.
+5. Replacing `sync.Map` is the first direct attack on GC mark cost, but it is
+   easier to measure cleanly once the simpler allocation-only wins are already in.
+6. The account-first `objectStates` layout is likely a larger win than a pure
+   container swap, but it should follow the common concurrent-map groundwork so
+   the two effects can be separated and the rollout stays debuggable.
+7. The tx-local `TxWriteSet` layout should follow the block-level `objectStates`
+   change so we can measure the larger GC/liveness win first and then decide how
+   much benefit still remains in aligning the tx-local shape.
+8. Earlier prefetching depends more on commit-path structure and is slightly more
+   timing-sensitive, so it should come after the simpler cache- and heap-shape
+   cleanup.

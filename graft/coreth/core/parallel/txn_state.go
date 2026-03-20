@@ -49,29 +49,42 @@ type txnUndo interface {
 }
 
 type undoWriteSetEntry struct {
-	key  StateObjectKey
+	addr common.Address
+	key  AccountFieldKey
 	prev *StateObjectValue
 }
 
 func (u undoWriteSetEntry) undo(t *TxnState) {
 	if u.prev == nil {
-		t.writeSet.Delete(u.key)
+		t.writeSet.Delete(u.addr, u.key)
 		return
 	}
-	t.writeSet.Set(u.key, *u.prev)
+	t.writeSet.Set(u.addr, u.key, *u.prev)
 }
 
-type undoLifecycle struct {
-	addr common.Address
-	prev AccountLifecycle
+type undoCreateAccount struct {
+	addr       common.Address
+	prevExists AccountLifecycle
+	prevWrites map[AccountFieldKey]StateObjectValue
 }
 
-func (u undoLifecycle) undo(t *TxnState) {
-	if u.prev == lifecycleUndoAbsent {
-		delete(t.writeSet.accountLifecycleChanges, u.addr)
+func (u undoCreateAccount) undo(t *TxnState) {
+	t.writeSet.SetAccountWriteSet(u.addr, u.prevExists, u.prevWrites)
+}
+
+type undoDestructAccount struct {
+	addr        common.Address
+	prevExists  AccountLifecycle
+	prevBalance *StateObjectValue
+}
+
+func (u undoDestructAccount) undo(t *TxnState) {
+	t.writeSet.SetLifecycle(u.addr, u.prevExists)
+	if u.prevBalance == nil {
+		t.writeSet.Delete(u.addr, BalanceKey())
 		return
 	}
-	t.writeSet.accountLifecycleChanges[u.addr] = u.prev
+	t.writeSet.Set(u.addr, BalanceKey(), *u.prevBalance)
 }
 
 type undoLogAppend struct{}
@@ -205,7 +218,7 @@ func (t *TxnState) CreateAccount(addr common.Address) {
 }
 
 func (t *TxnState) SetBalance(addr common.Address, value *uint256.Int) {
-	t.write(BalanceKey(addr), NewBalanceValue(value))
+	t.write(addr, BalanceKey(), NewBalanceValue(value))
 }
 
 func (t *TxnState) SubBalance(addr common.Address, amount *uint256.Int) {
@@ -234,7 +247,7 @@ func (t *TxnState) GetBalance(addr common.Address) *uint256.Int {
 }
 
 func (t *TxnState) getBalance(addr common.Address, createAccountIfNotExist bool) (*uint256.Int, error) {
-	value, err := t.read(BalanceKey(addr))
+	value, err := t.read(addr, BalanceKey())
 	if err == nil {
 		if balance, ok := value.Balance(); ok {
 			return balance, nil
@@ -247,7 +260,7 @@ func (t *TxnState) getBalance(addr common.Address, createAccountIfNotExist bool)
 }
 
 func (t *TxnState) GetNonce(addr common.Address) uint64 {
-	if value, err := t.read(NonceKey(addr)); err == nil {
+	if value, err := t.read(addr, NonceKey()); err == nil {
 		if nonce, ok := value.Nonce(); ok {
 			return nonce
 		}
@@ -256,11 +269,11 @@ func (t *TxnState) GetNonce(addr common.Address) uint64 {
 }
 
 func (t *TxnState) SetNonce(addr common.Address, nonce uint64) {
-	t.write(NonceKey(addr), NewNonceValue(nonce))
+	t.write(addr, NonceKey(), NewNonceValue(nonce))
 }
 
 func (t *TxnState) GetCodeHash(addr common.Address) common.Hash {
-	if value, err := t.read(CodeHashKey(addr)); err == nil {
+	if value, err := t.read(addr, CodeHashKey()); err == nil {
 		if codeHash, ok := value.CodeHash(); ok {
 			return codeHash
 		}
@@ -269,7 +282,7 @@ func (t *TxnState) GetCodeHash(addr common.Address) common.Hash {
 }
 
 func (t *TxnState) GetCode(addr common.Address) []byte {
-	if value, err := t.read(CodeKey(addr)); err == nil {
+	if value, err := t.read(addr, CodeKey()); err == nil {
 		if code, ok := value.Code(); ok {
 			return code
 		}
@@ -279,12 +292,12 @@ func (t *TxnState) GetCode(addr common.Address) []byte {
 
 func (t *TxnState) SetCode(addr common.Address, code []byte) {
 	codeHash := crypto.Keccak256Hash(code)
-	t.write(CodeKey(addr), NewCodeValue(code))
-	t.write(CodeHashKey(addr), NewCodeHashValue(codeHash))
+	t.write(addr, CodeKey(), NewCodeValue(code))
+	t.write(addr, CodeHashKey(), NewCodeHashValue(codeHash))
 }
 
 func (t *TxnState) GetCodeSize(addr common.Address) int {
-	if value, err := t.read(CodeKey(addr)); err == nil {
+	if value, err := t.read(addr, CodeKey()); err == nil {
 		if code, ok := value.Code(); ok {
 			return len(code)
 		}
@@ -319,8 +332,7 @@ func (t *TxnState) GetCommittedState(addr common.Address, state_key common.Hash,
 	// A speculative tx can otherwise continue after observing a newer committed value than the one
 	// recorded in its read set; see TestTxnStateGetCommittedStateIgnoresVersionChange.
 	canonicalKey := state.TransformStateKey(addr, state_key, opt...)
-	key := StorageKey(addr, canonicalKey)
-	value, _ := t.readFromBase(key)
+	value, _ := t.readFromBase(addr, StorageKey(canonicalKey))
 	if value == nil {
 		return common.Hash{}
 	}
@@ -333,7 +345,7 @@ func (t *TxnState) GetCommittedState(addr common.Address, state_key common.Hash,
 func (t *TxnState) GetState(addr common.Address, key common.Hash, opt ...stateconf.StateDBStateOption) common.Hash {
 	canonicalKey := state.TransformStateKey(addr, key, opt...)
 	// TODO(parallel): propagate read-version mismatches here instead of swallowing the error.
-	if value, err := t.read(StorageKey(addr, canonicalKey)); err == nil {
+	if value, err := t.read(addr, StorageKey(canonicalKey)); err == nil {
 		if storageValue, ok := value.Storage(); ok {
 			return storageValue
 		}
@@ -343,7 +355,7 @@ func (t *TxnState) GetState(addr common.Address, key common.Hash, opt ...stateco
 
 func (t *TxnState) SetState(addr common.Address, key, value common.Hash, opt ...stateconf.StateDBStateOption) {
 	canonicalKey := state.TransformStateKey(addr, key, opt...)
-	t.write(StorageKey(addr, canonicalKey), NewStorageValue(value))
+	t.write(addr, StorageKey(canonicalKey), NewStorageValue(value))
 }
 
 // Transient state are local to transaction and not tracked in read/write sets.
@@ -372,7 +384,7 @@ func (t *TxnState) SelfDestruct(addr common.Address) {
 // Only checks if an account is marked as self-destructed in the current transaction
 // If the account is destructed in another transaction, it is marked deleted and will not be considered HasSelfDestructed
 func (t *TxnState) HasSelfDestructed(addr common.Address) bool {
-	if op, ok := t.writeSet.accountLifecycleChanges[addr]; ok {
+	if op, ok := t.writeSet.Lifecycle(addr); ok {
 		return op == lifecycleDestructed || op == lifecycleCreatedAndDestructed
 	}
 	return false // accounts that do not exist in the first place are not considered self-destructed
@@ -380,21 +392,12 @@ func (t *TxnState) HasSelfDestructed(addr common.Address) bool {
 
 // call SelfDestruct only if the txn is created in the current transaction
 func (t *TxnState) Selfdestruct6780(addr common.Address) {
-	prev, hadPrev := t.writeSet.accountLifecycleChanges[addr]
+	t.recordDestructAccountUndo(addr)
 	t.writeSet.DestructAccount6780(addr)
-	if next, exists := t.writeSet.accountLifecycleChanges[addr]; !hadPrev && !exists {
-		return
-	} else if hadPrev && exists && prev == next {
-		return
-	}
-	if !hadPrev {
-		prev = lifecycleUndoAbsent
-	}
-	t.journal = append(t.journal, undoLifecycle{addr: addr, prev: prev})
 }
 
 func (t *TxnState) Exist(addr common.Address) bool {
-	if op, ok := t.writeSet.accountLifecycleChanges[addr]; ok {
+	if op, ok := t.writeSet.Lifecycle(addr); ok {
 		if op == lifecycleCreated || op == lifecycleCreatedAndDestructed {
 			return true
 		}
@@ -561,7 +564,7 @@ func (t *TxnState) Preimages() map[common.Hash][]byte {
 }
 
 func (t *TxnState) GetExtra(addr common.Address) *types.StateAccountExtra {
-	if value, err := t.read(ExtraKey(addr)); err == nil {
+	if value, err := t.read(addr, ExtraKey()); err == nil {
 		if extra, ok := value.Extra(); ok {
 			return extra
 		}
@@ -570,7 +573,7 @@ func (t *TxnState) GetExtra(addr common.Address) *types.StateAccountExtra {
 }
 
 func (t *TxnState) SetExtra(addr common.Address, extra *types.StateAccountExtra) {
-	t.write(ExtraKey(addr), NewExtraValue(extra))
+	t.write(addr, ExtraKey(), NewExtraValue(extra))
 }
 
 // For testing purposes - in the common case, BlockState will write changes back to database
@@ -581,75 +584,67 @@ func (t *TxnState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateco
 	return t.base.Commit(block, deleteEmptyObjects, opts...)
 }
 
-func (t *TxnState) readFromBase(key StateObjectKey) (*StateObjectValue, error) {
-	if vv, ok := t.readSet.GetCachedObjectVersion(key); ok {
+func (t *TxnState) readFromBase(addr common.Address, key AccountFieldKey) (*StateObjectValue, error) {
+	if vv, ok := t.readSet.GetCachedObjectVersion(addr, key); ok {
 		return vv, nil
 	}
-	vv, err := t.base.Read(key, t.workerID)
+	vv, err := t.base.Read(addr, key, t.workerID)
 	if err != nil {
 		return nil, err
 	}
-	t.readSet.RecordObjectVersion(key, vv)
+	t.readSet.RecordObjectVersion(addr, key, vv)
 	return &vv.Value, nil
 }
 
 // TODO: we need to change StateDB interface so that we can propagate mismatching state reads up to the EVM execution for early termination.
 // For now we just keep the first read version so that it will fail the validation check
-func (t *TxnState) read(key StateObjectKey) (*StateObjectValue, error) {
-	// Check writeSet first: write() guarantees account exists before adding any key,
-	// so a hit here avoids the more expensive Exist() sync.Map lookup.
-	if value, ok := t.writeSet.Get(key); ok {
+func (t *TxnState) read(addr common.Address, key AccountFieldKey) (*StateObjectValue, error) {
+	// Check writeSet first
+	if value, ok := t.writeSet.Get(addr, key); ok {
 		return &value, nil
 	}
-	// Account is created in the current transaction but the value is not written - return empty and do not query block state
-	if t.writeSet.IsCreated(key.Address) && key.Kind != StateObjectBalance {
-		initState := InitStateObjectValue(key.Kind)
-		return &initState, nil
-	}
-	if exists, ok := t.readSet.GetCachedAccountExistence(key.Address); ok && !exists {
-		return nil, fmt.Errorf("account does not exist: %v", key.Address)
-	}
-	value, err := t.readFromBase(key)
+	// Fallback to base state
+	value, err := t.readFromBase(addr, key)
 	return value, err
 }
 
-func (t *TxnState) write(key StateObjectKey, value StateObjectValue) {
-	if !t.Exist(key.Address) {
-		t.CreateAccount(key.Address)
+func (t *TxnState) write(addr common.Address, key AccountFieldKey, value StateObjectValue) {
+	if !t.Exist(addr) {
+		t.CreateAccount(addr)
 	}
-	t.recordWriteUndo(key)
-	t.writeSet.Set(key, value)
-}
-
-func (t *TxnState) recordLifecycleUndo(addr common.Address) {
-	prev, ok := t.writeSet.accountLifecycleChanges[addr]
-	if !ok {
-		prev = lifecycleUndoAbsent
-	}
-	t.journal = append(t.journal, undoLifecycle{addr: addr, prev: prev})
+	t.recordWriteUndo(addr, key)
+	t.writeSet.Set(addr, key, value)
 }
 
 func (t *TxnState) recordCreateAccountUndo(addr common.Address) {
-	t.recordLifecycleUndo(addr)
-	t.writeSet.Range(func(key StateObjectKey, _ StateObjectValue) {
-		if key.Address != addr || key.Kind == StateObjectBalance {
-			return
-		}
-		t.recordWriteUndo(key)
+	lifecycle, storage := t.writeSet.getAccountWriteSet(addr)
+	t.journal = append(t.journal, undoCreateAccount{
+		addr:       addr,
+		prevExists: lifecycle,
+		prevWrites: storage,
 	})
 }
 
 func (t *TxnState) recordDestructAccountUndo(addr common.Address) {
-	t.recordLifecycleUndo(addr)
-	t.recordWriteUndo(BalanceKey(addr))
+	lifecycle, _ := t.writeSet.getAccountWriteSet(addr)
+	var balance *StateObjectValue
+	if prevBalance, ok := t.writeSet.Get(addr, BalanceKey()); ok {
+		prevCopy := cloneStateObjectValue(prevBalance)
+		balance = &prevCopy
+	}
+	t.journal = append(t.journal, undoDestructAccount{
+		addr:        addr,
+		prevExists:  lifecycle,
+		prevBalance: balance,
+	})
 }
 
-func (t *TxnState) recordWriteUndo(key StateObjectKey) {
-	prev, ok := t.writeSet.Get(key)
+func (t *TxnState) recordWriteUndo(addr common.Address, key AccountFieldKey) {
+	prev, ok := t.writeSet.Get(addr, key)
 	if !ok {
-		t.journal = append(t.journal, undoWriteSetEntry{key: key})
+		t.journal = append(t.journal, undoWriteSetEntry{addr: addr, key: key})
 		return
 	}
 	prevCopy := cloneStateObjectValue(prev)
-	t.journal = append(t.journal, undoWriteSetEntry{key: key, prev: &prevCopy})
+	t.journal = append(t.journal, undoWriteSetEntry{addr: addr, key: key, prev: &prevCopy})
 }

@@ -106,8 +106,6 @@ type StateDBLastWriterBlockState struct {
 	// Canonical last-writer-wins entries are grouped by account so lifecycle and
 	// objects share one container and account recreation can reset state locally.
 	objectStates sync.Map // map[common.Address]*accountObjectStates
-	// writtenAccounts tracks addresses that survive into the canonical writeback set.
-	writtenAccounts sync.Map // map[common.Address]struct{}
 	// Account and storage caches are used to avoid redundant loads from StateDB for commonly accessed accounts
 	accountCache        sync.Map // map[common.Address]*atomic.Pointer[state.ParallelAccountCache]
 	accountStorageCache sync.Map // map[common.Address]*sync.Map(slot -> *atomic.Pointer[common.Hash])
@@ -337,10 +335,6 @@ func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot
 
 // ========================== Functions for Cache Preload Helpers ============================
 
-func (b *StateDBLastWriterBlockState) markWrittenAccount(addr common.Address) {
-	b.writtenAccounts.Store(addr, struct{}{})
-}
-
 func (b *StateDBLastWriterBlockState) buildPreloadAccountCache(addr common.Address) *state.ParallelAccountCache {
 	cache, ok := b.loadAccountCache(addr)
 	if !ok || cache == nil || cache.Data == nil {
@@ -366,7 +360,7 @@ func (b *StateDBLastWriterBlockState) buildPreloadAccountCache(addr common.Addre
 
 func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
 	var load_err error
-	b.writtenAccounts.Range(func(k, _ any) bool {
+	b.objectStates.Range(func(k, _ any) bool {
 		addr := k.(common.Address)
 		if cache := b.buildPreloadAccountCache(addr); cache != nil {
 			if err := b.statedb.PreloadParallelAccount(cache); err != nil {
@@ -510,7 +504,6 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 	}
 
 	ws.Range(func(addr common.Address, writes *AccountWriteSet) {
-		b.markWrittenAccount(addr)
 		switch writes.lifecycle {
 		case lifecycleCreated:
 			if !b.storeExistsLWW(addr, ExistsState{Exists: true, Version: version}) {

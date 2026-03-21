@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -18,9 +19,33 @@ import (
 )
 
 type txExecutionData struct {
-	txState    *parallel.DeltaTxnState
-	execResult *blockexecutor.TxResult
-	gasUsed    uint64
+	txState *parallel.DeltaTxnState
+	err     error
+	gasUsed uint64
+	failed  bool
+}
+
+var txExecutionDataPool = sync.Pool{
+	New: func() any {
+		return new(txExecutionData)
+	},
+}
+
+func acquireTxExecutionData(txState *parallel.DeltaTxnState, gasUsed uint64, failed bool, err error) *txExecutionData {
+	data := txExecutionDataPool.Get().(*txExecutionData)
+	data.txState = txState
+	data.gasUsed = gasUsed
+	data.failed = failed
+	data.err = err
+	return data
+}
+
+func releaseTxExecutionData(data *txExecutionData) {
+	if data == nil {
+		return
+	}
+	*data = txExecutionData{}
+	txExecutionDataPool.Put(data)
 }
 
 type txExecutionSlot struct {
@@ -140,46 +165,13 @@ func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex
 	result, err := ApplyMessage(evm, msg, gp)
 	if err != nil {
 		// ApplyMessage has an error - it may be resolved during validation
-		data := &txExecutionData{
-			txState:    txState,
-			execResult: &blockexecutor.TxResult{Err: err},
-			gasUsed:    0,
-		}
+		data := acquireTxExecutionData(txState, 0, false, err)
 		slot.data.Store(data)
 		slot.state.Store(txSlotReady)
 		return nil
 	}
 
-	receipt := &types.Receipt{
-		Type: tx.Type(),
-		// CumulativeGasUsed is assigned deterministically at commit time.
-		GasUsed:          result.UsedGas,
-		TxHash:           tx.Hash(),
-		BlockHash:        d.blockHash,
-		BlockNumber:      d.blockNumber,
-		TransactionIndex: uint(txIndex),
-	}
-	if result.Failed() {
-		receipt.Status = types.ReceiptStatusFailed
-	} else {
-		receipt.Status = types.ReceiptStatusSuccessful
-	}
-	if tx.Type() == types.BlobTxType {
-		receipt.BlobGasUsed = uint64(len(tx.BlobHashes()) * ethparams.BlobTxBlobGasPerBlob)
-		receipt.BlobGasPrice = d.blockCtx.BlobBaseFee
-	}
-	if msg.To == nil {
-		receipt.ContractAddress = crypto.CreateAddress(evm.TxContext.Origin, tx.Nonce())
-	}
-
-	receipt.Logs = txState.GetLogs(tx.Hash(), d.blockNumber.Uint64(), d.blockHash)
-	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
-
-	execResult := &txExecutionData{
-		txState:    txState,
-		execResult: &blockexecutor.TxResult{Receipt: receipt},
-		gasUsed:    result.UsedGas,
-	}
+	execResult := acquireTxExecutionData(txState, result.UsedGas, result.Failed(), nil)
 	slot.data.Store(execResult)
 	slot.state.Store(txSlotReady)
 
@@ -218,15 +210,18 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.
 		return nil, fmt.Errorf("tx %d is not ready for commit", txIndex)
 	}
 	result := slot.data.Load()
-	if result == nil || result.execResult == nil {
+	if result == nil {
 		slot.state.Store(txSlotReady)
 		return nil, fmt.Errorf("tx %d has no execution result to commit", txIndex)
 	}
 
-	if result.execResult.Err != nil {
+	if result.err != nil {
 		// Txn failed, no gas consumed, continue
+		slot.data.Store(nil)
 		slot.state.Store(txSlotReady)
-		return result.execResult, nil
+		txErr := result.err
+		releaseTxExecutionData(result)
+		return &blockexecutor.TxResult{Err: txErr}, nil
 	}
 
 	// Canonical block admission reserves the full tx gas limit up front via GasPool.SubGas(msg.GasLimit).
@@ -242,15 +237,19 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.
 		return nil, err
 	}
 	if err := result.txState.CommitTxn(); err != nil {
+		slot.data.Store(nil)
+		releaseTxExecutionData(result)
 		slot.state.Store(txSlotReady)
 		return nil, err
 	}
 
-	result.execResult.Receipt.CumulativeGasUsed = d.initialGasLimit - remainingAfter
+	receipt := d.buildReceipt(txIndex, result)
+	receipt.CumulativeGasUsed = d.initialGasLimit - remainingAfter
 	slot.data.Store(nil)
 	slot.state.Store(txSlotIdle)
+	releaseTxExecutionData(result)
 
-	return result.execResult, nil
+	return &blockexecutor.TxResult{Receipt: receipt}, nil
 }
 
 func (d *stateProcessorBlockExecutorDriver) consumeGas(gasUsed uint64) (uint64, error) {
@@ -308,6 +307,35 @@ func (d *stateProcessorBlockExecutorDriver) initWorkerEVMs() {
 	for i := range d.evmByWorker {
 		d.evmByWorker[i] = vm.NewEVM(d.blockCtx, vm.TxContext{}, placeholder, d.config, d.vmCfg)
 	}
+}
+
+func (d *stateProcessorBlockExecutorDriver) buildReceipt(txIndex int, result *txExecutionData) *types.Receipt {
+	tx := d.txs[txIndex]
+	msg := d.messages[txIndex]
+	receipt := &types.Receipt{
+		Type: tx.Type(),
+		// CumulativeGasUsed is assigned deterministically at commit time.
+		GasUsed:          result.gasUsed,
+		TxHash:           tx.Hash(),
+		BlockHash:        d.blockHash,
+		BlockNumber:      d.blockNumber,
+		TransactionIndex: uint(txIndex),
+	}
+	if result.failed {
+		receipt.Status = types.ReceiptStatusFailed
+	} else {
+		receipt.Status = types.ReceiptStatusSuccessful
+	}
+	if tx.Type() == types.BlobTxType {
+		receipt.BlobGasUsed = uint64(len(tx.BlobHashes()) * ethparams.BlobTxBlobGasPerBlob)
+		receipt.BlobGasPrice = d.blockCtx.BlobBaseFee
+	}
+	if msg.To == nil {
+		receipt.ContractAddress = crypto.CreateAddress(msg.From, tx.Nonce())
+	}
+	receipt.Logs = result.txState.GetLogs(tx.Hash(), d.blockNumber.Uint64(), d.blockHash)
+	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
+	return receipt
 }
 
 var _ blockexecutor.Driver = (*stateProcessorBlockExecutorDriver)(nil)

@@ -2,6 +2,7 @@ package parallel
 
 import (
 	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/crypto"
 	"github.com/ava-labs/libevm/libevm/stateconf"
+	"github.com/ava-labs/libevm/params"
 	"github.com/holiman/uint256"
 )
 
@@ -202,6 +204,60 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 	}
 	if _, ok := tx.writeSet.Get(addr, StorageKey(slot2)); !ok {
 		t.Fatalf("expected second storage slot write to be tracked in writeSet")
+	}
+}
+
+func TestTxnStateLazilyAllocatesAndReusesPerTxContainers(t *testing.T) {
+	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	if tx.preimage != nil {
+		t.Fatalf("expected preimages to be allocated lazily")
+	}
+	if tx.accessList != nil {
+		t.Fatalf("expected access list to be allocated lazily")
+	}
+	if tx.transient != nil {
+		t.Fatalf("expected transient storage to be allocated lazily")
+	}
+
+	tx.AddPreimage(common.HexToHash("0x1"), []byte{0x1})
+	if tx.preimage == nil {
+		t.Fatalf("expected AddPreimage to allocate the preimage map")
+	}
+
+	rules := params.Rules{IsBerlin: true}
+	sender := common.HexToAddress("0x100")
+	dst := common.HexToAddress("0x200")
+	precompile := common.HexToAddress("0x300")
+	slot := common.HexToHash("0x400")
+	tx.Prepare(rules, sender, common.Address{}, &dst, []common.Address{precompile}, types.AccessList{
+		{Address: dst, StorageKeys: []common.Hash{slot}},
+	})
+	firstAccessList := tx.accessList
+	if firstAccessList == nil {
+		t.Fatalf("expected Prepare to allocate the access list")
+	}
+	if !firstAccessList.ContainsAddress(sender) || !firstAccessList.ContainsAddress(dst) || !firstAccessList.ContainsAddress(precompile) {
+		t.Fatalf("expected Prepare to populate the warmed addresses")
+	}
+	if _, present := firstAccessList.Contains(dst, slot); !present {
+		t.Fatalf("expected Prepare to warm the configured storage slot")
+	}
+
+	tx.SetTransientState(sender, common.HexToHash("0x1"), common.HexToHash("0x2"))
+	if tx.transient == nil {
+		t.Fatalf("expected SetTransientState to allocate transient storage")
+	}
+	firstTransientPtr := reflect.ValueOf(tx.transient).Pointer()
+
+	tx.Prepare(rules, sender, common.Address{}, &dst, nil, nil)
+	if tx.accessList != firstAccessList {
+		t.Fatalf("expected Prepare to reuse the existing access list allocation")
+	}
+	if reflect.ValueOf(tx.transient).Pointer() != firstTransientPtr {
+		t.Fatalf("expected Prepare to reuse the existing transient storage allocation")
+	}
+	if got := tx.GetTransientState(sender, common.HexToHash("0x1")); got != (common.Hash{}) {
+		t.Fatalf("expected Prepare to clear transient storage, got %s", got)
 	}
 }
 

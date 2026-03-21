@@ -195,6 +195,11 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 	if err := driver.Execute(blockexecutor.WithWorkerID(context.Background(), 0), 0, 1); err != nil {
 		t.Fatalf("execute failed: %v", err)
 	}
+	if execution := driver.slots[0].data.Load(); execution == nil {
+		t.Fatalf("expected execution data to be recorded")
+	} else if execution.err != nil {
+		t.Fatalf("unexpected execution error: %v", execution.err)
+	}
 	result, err := driver.Commit(0)
 	if err != nil {
 		t.Fatalf("commit failed: %v", err)
@@ -214,6 +219,9 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 	}
 	if !statedb.GetBalance(receiver).IsZero() {
 		t.Fatalf("state should not be materialized before WriteBack")
+	}
+	if execution := driver.slots[0].data.Load(); execution != nil {
+		t.Fatalf("expected execution data slot to be cleared after commit")
 	}
 
 	if err := driver.blockState.WriteBack(true); err != nil {

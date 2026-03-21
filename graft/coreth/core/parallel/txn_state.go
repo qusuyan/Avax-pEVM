@@ -146,16 +146,13 @@ var _ vm.StateDB = (*TxnState)(nil)
 
 func NewTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) *TxnState {
 	return &TxnState{
-		base:       base,
-		txHash:     txHash,
-		txIndex:    txIndex,
-		workerID:   workerID,
-		nonce:      nonce,
-		writeSet:   NewTxWriteSet(),
-		readSet:    NewTxReadSet(),
-		preimage:   make(map[common.Hash][]byte),
-		transient:  state.NewTransientStorage(),
-		accessList: state.NewAccessList(),
+		base:     base,
+		txHash:   txHash,
+		txIndex:  txIndex,
+		workerID: workerID,
+		nonce:    nonce,
+		writeSet: NewTxWriteSet(),
+		readSet:  NewTxReadSet(),
 	}
 }
 
@@ -363,6 +360,7 @@ func (t *TxnState) GetTransientState(addr common.Address, key common.Hash) commo
 }
 
 func (t *TxnState) SetTransientState(addr common.Address, key, value common.Hash) {
+	t.ensureTransientStorage()
 	prev := t.transient.Get(addr, key)
 	if prev == value {
 		return
@@ -441,20 +439,28 @@ func (t *TxnState) Empty(addr common.Address) bool {
 
 // access list is per-transaction and not tracked in read/write sets.
 func (t *TxnState) AddressInAccessList(addr common.Address) bool {
+	if t.accessList == nil {
+		return false
+	}
 	return t.accessList.ContainsAddress(addr)
 }
 
 func (t *TxnState) SlotInAccessList(addr common.Address, slot common.Hash) (bool, bool) {
+	if t.accessList == nil {
+		return false, false
+	}
 	return t.accessList.Contains(addr, slot)
 }
 
 func (t *TxnState) AddAddressToAccessList(addr common.Address) {
+	t.ensureAccessList()
 	if t.accessList.AddAddress(addr) {
 		t.journal = append(t.journal, undoAccessListAddressAdd{addr: addr})
 	}
 }
 
 func (t *TxnState) AddSlotToAccessList(addr common.Address, slot common.Hash) {
+	t.ensureAccessList()
 	if addrAdded, slotAdded := t.accessList.AddSlot(addr, slot); addrAdded || slotAdded {
 		if addrAdded {
 			t.journal = append(t.journal, undoAccessListAddressAdd{addr: addr})
@@ -467,9 +473,8 @@ func (t *TxnState) AddSlotToAccessList(addr common.Address, slot common.Hash) {
 
 func (t *TxnState) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
 	if rules.IsBerlin {
-		// Clear out any leftover from previous executions
-		al := state.NewAccessList()
-		t.accessList = al
+		al := t.ensureAccessList()
+		al.Reset()
 
 		al.AddAddress(sender)
 		if dst != nil {
@@ -489,8 +494,7 @@ func (t *TxnState) Prepare(rules params.Rules, sender, coinbase common.Address, 
 			al.AddAddress(coinbase)
 		}
 	}
-	// Reset transient storage at the beginning of transaction execution
-	t.transient = state.NewTransientStorage()
+	t.resetTransientStorage()
 }
 
 func (t *TxnState) RevertToSnapshot(i int) {
@@ -521,6 +525,9 @@ func (t *TxnState) AddLog(log *types.Log) {
 }
 
 func (t *TxnState) AddPreimage(hash common.Hash, preimage []byte) {
+	if t.preimage == nil {
+		t.preimage = make(map[common.Hash][]byte)
+	}
 	if _, exists := t.preimage[hash]; exists {
 		return
 	}
@@ -605,6 +612,26 @@ func (t *TxnState) read(addr common.Address, key AccountFieldKey) (*StateObjectV
 	// Fallback to base state
 	value, err := t.readFromBase(addr, key)
 	return value, err
+}
+
+func (t *TxnState) ensureAccessList() *state.AccessList {
+	if t.accessList == nil {
+		t.accessList = state.NewAccessList()
+	}
+	return t.accessList
+}
+
+func (t *TxnState) ensureTransientStorage() {
+	if t.transient == nil {
+		t.transient = state.NewTransientStorage()
+	}
+}
+
+func (t *TxnState) resetTransientStorage() {
+	if t.transient == nil {
+		return
+	}
+	t.transient.Reset()
 }
 
 func (t *TxnState) write(addr common.Address, key AccountFieldKey, value StateObjectValue) {

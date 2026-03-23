@@ -78,8 +78,6 @@ func BenchmarkParallelEVM(b *testing.B) {
 	}
 
 	zipfSVals := []float64{0.0, 0.5, 0.8, 1.0}
-	numKeysVals := []int{1, 10, 100, 1000}
-	keysPerTxVals := []int{1, 5}
 	txPerBlock := []int{20, 60, 100}
 
 	file, err := os.Create("benchmark_results.csv")
@@ -97,46 +95,39 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"op", "zipf", "keys_per_account", "keys_per_txn", "txs_per_block", "num_workers", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
+	header := []string{"op", "zipf", "txs_per_block", "num_workers", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
 
 	for _, op := range operations {
 		for _, zs := range zipfSVals {
-			for _, nk := range numKeysVals {
-				for _, kpt := range keysPerTxVals {
-					// Skip configurations where keysPerTx > numKeys (no conflict
-					// spread possible; sampleKeys returns all keys anyway but the
-					// scenario is redundant).
-					if kpt > nk {
-						continue
-					}
-					for _, tpb := range txPerBlock {
-						baseCfg := Config{
-							NumContracts: 1000,
-							ZipfS:        zs,
-							NumKeys:      nk,
-							KeysPerTx:    kpt,
-							TxsPerBlock:  tpb,
-							NumBlocks:    200,
-							Operation:    op.op,
-							GasLimit:     defaultGasLimit,
-							StateScheme:  customrawdb.FirewoodScheme,
-						}
-						scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/keys_%d/keyspertx_%d/txperblock_%d",
-							op.name, zs, nk, kpt, tpb)
+			// Skip configurations where keysPerTx > numKeys (no conflict
+			// spread possible; sampleKeys returns all keys anyway but the
+			// scenario is redundant).
+			for _, tpb := range txPerBlock {
+				baseCfg := Config{
+					NumContracts: 10000,
+					ZipfS:        zs,
+					NumKeys:      1000,
+					KeysPerTx:    5,
+					TxsPerBlock:  tpb,
+					NumBlocks:    200,
+					Operation:    op.op,
+					GasLimit:     defaultGasLimit,
+					StateScheme:  customrawdb.FirewoodScheme,
+				}
+				scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/txperblock_%d",
+					op.name, zs, tpb)
 
-						for _, exec := range executors {
-							exec := exec
-							cfg := baseCfg
-							cfg.NumWorkers = exec.workers
+				for _, exec := range executors {
+					exec := exec
+					cfg := baseCfg
+					cfg.NumWorkers = exec.workers
 
-							b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
-								runBenchmark(b, cfg, op.name, writer)
-							})
-						}
-					}
+					b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
+						runBenchmark(b, cfg, op.name, writer)
+					})
 				}
 			}
 		}
@@ -217,8 +208,6 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	if err := writer.Write([]string{
 		opName,
 		strconv.FormatFloat(cfg.ZipfS, 'f', 1, 64),
-		strconv.Itoa(cfg.NumKeys),
-		strconv.Itoa(cfg.KeysPerTx),
 		strconv.Itoa(cfg.TxsPerBlock),
 		strconv.Itoa(cfg.NumWorkers),
 		strconv.FormatInt(latencyPerOp, 10),

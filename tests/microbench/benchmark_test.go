@@ -110,13 +110,10 @@ func BenchmarkParallelEVM(b *testing.B) {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
 
-	for _, op := range operations {
-		for _, zs := range zipfSVals {
-			for _, nk := range numKeys {
-				// Skip configurations where keysPerTx > numKeys (no conflict
-				// spread possible; sampleKeys returns all keys anyway but the
-				// scenario is redundant).
-				for _, tpb := range txPerBlock {
+	for _, nk := range numKeys {
+		for _, tpb := range txPerBlock {
+			for _, zs := range zipfSVals {
+				for _, op := range operations {
 					baseCfg := Config{
 						NumContracts: 10000,
 						ZipfS:        zs,

@@ -59,7 +59,7 @@ func (u undoWriteSetEntry) undo(t *TxnState) {
 		t.writeSet.Delete(u.addr, u.key)
 		return
 	}
-	t.writeSet.Set(u.addr, u.key, *u.prev)
+	t.writeSet.Set(u.addr, u.key, u.prev)
 }
 
 type undoCreateAccount struct {
@@ -83,7 +83,7 @@ func (u undoDestructAccount) undo(t *TxnState) {
 		t.writeSet.Delete(u.addr, BalanceKey())
 		return
 	}
-	t.writeSet.Set(u.addr, BalanceKey(), *u.prevBalance)
+	t.writeSet.Set(u.addr, BalanceKey(), u.prevBalance)
 }
 
 type undoLogAppend struct{}
@@ -145,14 +145,36 @@ func (u undoAccessListSlotAdd) undo(t *TxnState) {
 var _ vm.StateDB = (*TxnState)(nil)
 
 func NewTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) *TxnState {
-	return &TxnState{
-		base:     base,
-		txHash:   txHash,
-		txIndex:  txIndex,
-		workerID: workerID,
-		nonce:    nonce,
+	t := &TxnState{
 		writeSet: NewTxWriteSet(),
 		readSet:  NewTxReadSet(),
+	}
+	t.Reset(base, txHash, txIndex, workerID, nonce)
+	return t
+}
+
+func (t *TxnState) Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) {
+	t.base = base
+	t.txHash = txHash
+	t.txIndex = txIndex
+	t.workerID = workerID
+	t.nonce = nonce
+
+	t.writeSet.Reset()
+	t.readSet.Reset()
+	t.journal = t.journal[:0]
+	t.snapshots = t.snapshots[:0]
+	t.logs = t.logs[:0]
+
+	if t.preimage != nil {
+		clear(t.preimage)
+	}
+	t.refund = 0
+	t.refundPanic = ""
+
+	t.resetTransientStorage()
+	if t.accessList != nil {
+		t.accessList.Reset()
 	}
 }
 
@@ -214,7 +236,8 @@ func (t *TxnState) CreateAccount(addr common.Address) {
 }
 
 func (t *TxnState) SetBalance(addr common.Address, value *uint256.Int) {
-	t.write(addr, BalanceKey(), NewBalanceValue(value))
+	newVal := NewBalanceValue(value)
+	t.write(addr, BalanceKey(), &newVal)
 }
 
 func (t *TxnState) SubBalance(addr common.Address, amount *uint256.Int) {
@@ -239,7 +262,7 @@ func (t *TxnState) GetBalance(addr common.Address) *uint256.Int {
 	if value, err := t.getBalance(addr, false); err == nil {
 		return value
 	}
-	return uint256.NewInt(0)
+	return &DEFAULT_BALANCE
 }
 
 func (t *TxnState) getBalance(addr common.Address, createAccountIfNotExist bool) (*uint256.Int, error) {
@@ -261,11 +284,12 @@ func (t *TxnState) GetNonce(addr common.Address) uint64 {
 			return nonce
 		}
 	}
-	return 0
+	return DEFAULT_NONCE
 }
 
 func (t *TxnState) SetNonce(addr common.Address, nonce uint64) {
-	t.write(addr, NonceKey(), NewNonceValue(nonce))
+	newVal := NewNonceValue(nonce)
+	t.write(addr, NonceKey(), &newVal)
 }
 
 func (t *TxnState) GetCodeHash(addr common.Address) common.Hash {
@@ -274,7 +298,7 @@ func (t *TxnState) GetCodeHash(addr common.Address) common.Hash {
 			return codeHash
 		}
 	}
-	return common.Hash{}
+	return DEFAULT_CODE_HASH
 }
 
 func (t *TxnState) GetCode(addr common.Address) []byte {
@@ -283,13 +307,15 @@ func (t *TxnState) GetCode(addr common.Address) []byte {
 			return code
 		}
 	}
-	return nil
+	return DEFAULT_CODE
 }
 
 func (t *TxnState) SetCode(addr common.Address, code []byte) {
 	codeHash := crypto.Keccak256Hash(code)
-	t.write(addr, CodeKey(), NewCodeValue(code))
-	t.write(addr, CodeHashKey(), NewCodeHashValue(codeHash))
+	newCodeVal := NewCodeValue(code)
+	newCodeHashVal := NewCodeHashValue(codeHash)
+	t.write(addr, CodeKey(), &newCodeVal)
+	t.write(addr, CodeHashKey(), &newCodeHashVal)
 }
 
 func (t *TxnState) GetCodeSize(addr common.Address) int {
@@ -298,7 +324,7 @@ func (t *TxnState) GetCodeSize(addr common.Address) int {
 			return len(code)
 		}
 	}
-	return 0
+	return len(DEFAULT_CODE)
 }
 
 func (t *TxnState) AddRefund(gas uint64) {
@@ -329,13 +355,12 @@ func (t *TxnState) GetCommittedState(addr common.Address, state_key common.Hash,
 	// recorded in its read set; see TestTxnStateGetCommittedStateIgnoresVersionChange.
 	canonicalKey := state.TransformStateKey(addr, state_key, opt...)
 	value, _ := t.readFromBase(addr, StorageKey(canonicalKey))
-	if value == nil {
-		return common.Hash{}
+	if value != nil {
+		if storageValue, ok := value.Storage(); ok {
+			return storageValue
+		}
 	}
-	if storageValue, ok := value.Storage(); ok {
-		return storageValue
-	}
-	return common.Hash{}
+	return DEFAULT_STORAGE
 }
 
 func (t *TxnState) GetState(addr common.Address, key common.Hash, opt ...stateconf.StateDBStateOption) common.Hash {
@@ -346,12 +371,13 @@ func (t *TxnState) GetState(addr common.Address, key common.Hash, opt ...stateco
 			return storageValue
 		}
 	}
-	return common.Hash{}
+	return DEFAULT_STORAGE
 }
 
 func (t *TxnState) SetState(addr common.Address, key, value common.Hash, opt ...stateconf.StateDBStateOption) {
 	canonicalKey := state.TransformStateKey(addr, key, opt...)
-	t.write(addr, StorageKey(canonicalKey), NewStorageValue(value))
+	newVal := NewStorageValue(value)
+	t.write(addr, StorageKey(canonicalKey), &newVal)
 }
 
 // Transient state are local to transaction and not tracked in read/write sets.
@@ -401,17 +427,18 @@ func (t *TxnState) Exist(addr common.Address) bool {
 		// a self-destructed account is considered existing until the end of block execution - we should query BlockState if the account exists
 	}
 	// check read set
-	if cached, ok := t.readSet.GetCachedAccountExistence(addr); ok {
-		return cached
+	cached := t.readSet.GetExistsVersionCache(addr)
+	if *cached != nil {
+		return (*cached).Exists
 	}
 	// query block state - this will also record the existence and version in read set for future checks
-	exists, version, err := t.base.Exists(addr, t.workerID)
+	versionedExists, err := t.base.Exists(addr, t.workerID)
 	if err != nil {
-		return false
+		return DEFAULT_EXISTS
 	}
 	// record existence and version in read set for future checks to avoid hitting block state again
-	t.readSet.RecordAccountExistence(addr, exists, version)
-	return exists
+	*cached = versionedExists
+	return versionedExists.Exists
 }
 
 func (t *TxnState) Empty(addr common.Address) bool {
@@ -543,12 +570,13 @@ func (t *TxnState) GetLogs(hash common.Hash, blockNumber uint64, blockHash commo
 	if hash != t.txHash {
 		return nil
 	}
-	out := make([]*types.Log, len(t.logs))
-	for i, entry := range t.logs {
-		entryCopy := *entry
-		entryCopy.BlockNumber = blockNumber
-		entryCopy.BlockHash = blockHash
-		out[i] = &entryCopy
+	if len(t.logs) == 0 {
+		return nil
+	}
+	out := append(make([]*types.Log, 0, len(t.logs)), t.logs...)
+	for _, entry := range out {
+		entry.BlockNumber = blockNumber
+		entry.BlockHash = blockHash
 	}
 	return out
 }
@@ -575,11 +603,12 @@ func (t *TxnState) GetExtra(addr common.Address) *types.StateAccountExtra {
 			return extra
 		}
 	}
-	return nil
+	return DEFAULT_EXTRA
 }
 
 func (t *TxnState) SetExtra(addr common.Address, extra *types.StateAccountExtra) {
-	t.write(addr, ExtraKey(), NewExtraValue(extra))
+	newVal := NewExtraValue(extra)
+	t.write(addr, ExtraKey(), &newVal)
 }
 
 // For testing purposes - in the common case, BlockState will write changes back to database
@@ -591,14 +620,15 @@ func (t *TxnState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateco
 }
 
 func (t *TxnState) readFromBase(addr common.Address, key AccountFieldKey) (*StateObjectValue, error) {
-	if vv, ok := t.readSet.GetCachedObjectVersion(addr, key); ok {
-		return vv, nil
+	cache := t.readSet.GetObjectVersionCache(addr, key)
+	if *cache != nil {
+		return &(*cache).Value, nil
 	}
 	vv, err := t.base.Read(addr, key, t.workerID)
 	if err != nil {
 		return nil, err
 	}
-	t.readSet.RecordObjectVersion(addr, key, vv)
+	*cache = vv
 	return &vv.Value, nil
 }
 
@@ -606,8 +636,8 @@ func (t *TxnState) readFromBase(addr common.Address, key AccountFieldKey) (*Stat
 // For now we just keep the first read version so that it will fail the validation check
 func (t *TxnState) read(addr common.Address, key AccountFieldKey) (*StateObjectValue, error) {
 	// Check writeSet first
-	if value, ok := t.writeSet.Get(addr, key); ok {
-		return &value, nil
+	if value := t.writeSet.Get(addr, key); value != nil {
+		return value, nil
 	}
 	// Fallback to base state
 	value, err := t.readFromBase(addr, key)
@@ -634,7 +664,7 @@ func (t *TxnState) resetTransientStorage() {
 	t.transient.Reset()
 }
 
-func (t *TxnState) write(addr common.Address, key AccountFieldKey, value StateObjectValue) {
+func (t *TxnState) write(addr common.Address, key AccountFieldKey, value *StateObjectValue) {
 	if !t.Exist(addr) {
 		t.CreateAccount(addr)
 	}
@@ -666,11 +696,10 @@ func (t *TxnState) recordDestructAccountUndo(addr common.Address) {
 }
 
 func (t *TxnState) recordWriteUndo(addr common.Address, key AccountFieldKey) {
-	prev, ok := t.writeSet.Get(addr, key)
-	if !ok {
+	prev := t.writeSet.Get(addr, key)
+	if prev == nil {
 		t.journal = append(t.journal, undoWriteSetEntry{addr: addr, key: key})
 		return
 	}
-	prevCopy := cloneStateObjectValue(prev)
-	t.journal = append(t.journal, undoWriteSetEntry{addr: addr, key: key, prev: &prevCopy})
+	t.journal = append(t.journal, undoWriteSetEntry{addr: addr, key: key, prev: prev})
 }

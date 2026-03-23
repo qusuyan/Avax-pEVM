@@ -76,6 +76,8 @@ type stateProcessorBlockExecutorDriver struct {
 	remainingGas    atomic.Uint64
 
 	evmByWorker []*vm.EVM
+
+	txStatePool sync.Pool
 }
 
 func newStateProcessorBlockExecutorDriver(
@@ -110,6 +112,9 @@ func newStateProcessorBlockExecutorDriver(
 		slots:           make([]txExecutionSlot, len(txs)),
 		evmByWorker:     make([]*vm.EVM, normalizeWorkerCount(vmCfg.ParallelExecutionWorkers)),
 		initialGasLimit: header.GasLimit,
+	}
+	d.txStatePool.New = func() any {
+		return parallel.NewDeltaTxnState(blockState, common.Hash{}, 0, 0, 0)
 	}
 	d.initWorkerEVMs()
 	d.remainingGas.Store(header.GasLimit)
@@ -151,12 +156,18 @@ func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex
 		return err
 	}
 
-	txState := parallel.NewDeltaTxnState(d.blockState, tx.Hash(), txIndex, workerID, nonce)
+	if stale := slot.data.Swap(nil); stale != nil {
+		d.releaseExecutionData(stale)
+	}
+
+	txState := d.acquireTxnState()
+	txState.Reset(d.blockState, tx.Hash(), txIndex, workerID, nonce)
 
 	remainingGasSnapshot := d.remainingGas.Load()
 	gp := new(GasPool).AddGas(remainingGasSnapshot)
 	evm, err := d.acquireWorkerEVM(workerID)
 	if err != nil {
+		d.releaseTxnState(txState)
 		slot.state.Store(txSlotIdle)
 		return err
 	}
@@ -220,7 +231,7 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.
 		slot.data.Store(nil)
 		slot.state.Store(txSlotReady)
 		txErr := result.err
-		releaseTxExecutionData(result)
+		d.releaseExecutionData(result)
 		return &blockexecutor.TxResult{Err: txErr}, nil
 	}
 
@@ -238,7 +249,7 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.
 	}
 	if err := result.txState.CommitTxn(); err != nil {
 		slot.data.Store(nil)
-		releaseTxExecutionData(result)
+		d.releaseExecutionData(result)
 		slot.state.Store(txSlotReady)
 		return nil, err
 	}
@@ -247,7 +258,7 @@ func (d *stateProcessorBlockExecutorDriver) Commit(txIndex int) (*blockexecutor.
 	receipt.CumulativeGasUsed = d.initialGasLimit - remainingAfter
 	slot.data.Store(nil)
 	slot.state.Store(txSlotIdle)
-	releaseTxExecutionData(result)
+	d.releaseExecutionData(result)
 
 	return &blockexecutor.TxResult{Receipt: receipt}, nil
 }
@@ -307,6 +318,26 @@ func (d *stateProcessorBlockExecutorDriver) initWorkerEVMs() {
 	for i := range d.evmByWorker {
 		d.evmByWorker[i] = vm.NewEVM(d.blockCtx, vm.TxContext{}, placeholder, d.config, d.vmCfg)
 	}
+}
+
+func (d *stateProcessorBlockExecutorDriver) acquireTxnState() *parallel.DeltaTxnState {
+	return d.txStatePool.Get().(*parallel.DeltaTxnState)
+}
+
+func (d *stateProcessorBlockExecutorDriver) releaseTxnState(txState *parallel.DeltaTxnState) {
+	if txState == nil {
+		return
+	}
+	txState.Reset(nil, common.Hash{}, 0, 0, 0)
+	d.txStatePool.Put(txState)
+}
+
+func (d *stateProcessorBlockExecutorDriver) releaseExecutionData(data *txExecutionData) {
+	if data == nil {
+		return
+	}
+	d.releaseTxnState(data.txState)
+	releaseTxExecutionData(data)
 }
 
 func (d *stateProcessorBlockExecutorDriver) buildReceipt(txIndex int, result *txExecutionData) *types.Receipt {

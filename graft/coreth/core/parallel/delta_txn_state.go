@@ -21,10 +21,6 @@ func NewDeltaTxnState(base BlockState, txHash common.Hash, txIndex int, workerID
 	}
 }
 
-func (t *DeltaTxnState) SetBalance(addr common.Address, value *uint256.Int) {
-	t.write(addr, BalanceKey(), NewBalanceSetValue(value))
-}
-
 func (t *DeltaTxnState) AddBalance(addr common.Address, amount *uint256.Int) {
 	t.mergeBalanceDelta(addr, false, amount)
 }
@@ -35,34 +31,35 @@ func (t *DeltaTxnState) SubBalance(addr common.Address, amount *uint256.Int) {
 
 func (t *DeltaTxnState) GetBalance(addr common.Address) *uint256.Int {
 	key := BalanceKey()
-	if value, ok := t.writeSet.Get(addr, key); ok {
+	if value := t.writeSet.Get(addr, key); value != nil {
 		if write, ok := value.BalanceWrite(); ok {
 			switch write.Kind {
 			case BalanceWriteSet:
-				return cloneU256(&write.Set)
+				return &write.Set
 			case BalanceWriteDelta:
-				baseBalance := new(uint256.Int)
+				var baseBalance *uint256.Int
 				baseValue, err := t.readFromBase(addr, key)
 				if err != nil {
-					return uint256.NewInt(0)
+					return &DEFAULT_BALANCE
 				}
-				if balance, ok := baseValue.Balance(); ok {
-					baseBalance = balance
+				if baseValue.balance != nil && baseValue.balance.Kind == BalanceWriteSet {
+					baseBalance = &baseValue.balance.Set
 				}
 				resolved := resolveBalanceWrite(baseBalance, write)
-				t.writeSet.Set(addr, key, NewBalanceSetValue(resolved))
+				newBalance := NewBalanceSetValue(resolved)
+				t.writeSet.Set(addr, key, &newBalance)
 				return resolved
 			}
 		}
 	}
 	value, err := t.readFromBase(addr, key)
 	if err != nil {
-		return uint256.NewInt(0)
+		return &DEFAULT_BALANCE
 	}
 	if balance, ok := value.Balance(); ok {
 		return balance
 	}
-	return uint256.NewInt(0)
+	return &DEFAULT_BALANCE
 }
 
 // This function is copied from TxnState so that Empty will call GetBalance of DeltaTxnState
@@ -101,25 +98,25 @@ func (t *DeltaTxnState) mergeBalanceDelta(addr common.Address, negative bool, am
 		Kind: BalanceWriteDelta,
 		Delta: BalanceDelta{
 			Negative: negative,
-			Amount:   *cloneU256(amount),
+			Amount:   *amount,
 		},
 	}
-	if current, ok := t.writeSet.Get(addr, key); ok {
+	if current := t.writeSet.Get(addr, key); current != nil {
 		currentWrite, ok := current.BalanceWrite()
 		if !ok {
 			t.recordWriteUndo(addr, key)
-			t.writeSet.Set(addr, key, StateObjectValue{balance: incomingWrite})
+			t.writeSet.Set(addr, key, &StateObjectValue{balance: incomingWrite})
 			return
 		}
 		merged, keep := mergeBalanceWrites(currentWrite, incomingWrite)
 		t.recordWriteUndo(addr, key)
 		if keep {
-			t.writeSet.Set(addr, key, StateObjectValue{balance: merged})
+			t.writeSet.Set(addr, key, &StateObjectValue{balance: merged})
 		} else {
 			t.writeSet.Delete(addr, key)
 		}
 		return
 	}
 	t.recordWriteUndo(addr, key)
-	t.writeSet.Set(addr, key, StateObjectValue{balance: incomingWrite})
+	t.writeSet.Set(addr, key, &StateObjectValue{balance: incomingWrite})
 }

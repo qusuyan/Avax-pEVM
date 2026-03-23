@@ -136,6 +136,8 @@ var (
 	errCacheConfigNotSpecified = errors.New("must specify cache config")
 	errInvalidOldChain         = errors.New("invalid old chain")
 	errInvalidNewChain         = errors.New("invalid new chain")
+
+	reexecutionCounter = metrics.GetOrRegisterCounter("chain/block/reexec", nil)
 )
 
 const (
@@ -2231,7 +2233,7 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 	return nil
 }
 
-func ReportStats() (int64, int64, int64) {
+func ReportStats() (int64, int64, int64, int64) {
 	accountReadTime := accountReadTimer.Snapshot()
 	storageReadTime := storageReadTimer.Snapshot()
 	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
@@ -2254,7 +2256,8 @@ func ReportStats() (int64, int64, int64) {
 	validationTime := accountHashTime.Count() + storageHashTime.Count() + accountUpdateTime.Count() + storageUpdateTime.Count() + blockValidationTime.Count()
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
-	return execTime, validationTime, commitTime
+	reexecCount := reexecutionCounter.Snapshot().Count()
+	return execTime, validationTime, commitTime, reexecCount
 }
 
 func ClearStats() {
@@ -2275,4 +2278,6 @@ func ClearStats() {
 	snapshotCommitTimer.Clear()
 	triedbCommitTimer.Clear()
 	blockWriteTimer.Clear()
+
+	reexecutionCounter.Clear()
 }

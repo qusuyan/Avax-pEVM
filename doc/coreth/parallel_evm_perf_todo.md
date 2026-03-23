@@ -516,57 +516,147 @@ boundaries, especially for balances, preimages, and external read APIs.
 ### 6. Replace `sync.Map` with a reusable typed concurrent map abstraction
 
 Problem:
-`StateDBLastWriterBlockState` currently leans heavily on `sync.Map` for
-`objectStates`, `existsStates`, `writtenAccounts`, `accountCache`, and nested
-`accountStorageCache`. The current profiles suggest the issue is not only
-allocation rate, but also GC mark cost from scanning `sync.Map`'s pointer- and
-interface-heavy internal structure. Because `sync.Map` is used so broadly in the
-parallel state path, ad hoc replacements would be hard to compare or iterate on.
+`StateDBLastWriterBlockState` still uses `sync.Map` in six places, but those
+sites do not share one uniform access pattern:
+
+- `objectStates`: account-level canonical overlay entries, loaded often and
+  inserted once per touched account
+- `accountObjectStates.storage`: per-account storage-slot overlay, usually small
+  and insert-heavy in bursts
+- `writtenAccounts`: write-only-ish during parallel execution, then ranged once
+  during commit/preload
+- `accountCache`: load-once cache for account data with repeated reads
+- outer `accountStorageCache`: load-once per-account cache container
+- inner `accountStorageCache` slot map: small per-account slot cache with
+  repeated reads after first insert
+
+The current profiles suggest the issue is not only allocation rate, but also GC
+mark cost from scanning `sync.Map`'s pointer- and interface-heavy internal
+structure. A single replacement strategy is therefore likely suboptimal:
+
+- mutable canonical overlay state wants a concurrent map;
+- load-once caches want single-flight loading semantics so concurrent misses on
+  the same key do not trigger duplicate fetches;
+- tiny per-account maps want a plain `map` plus a small lock.
 
 Target:
-Introduce a reusable, typed, thread-safe map abstraction in `libevm/common`
-that is optimized for the actual parallel-EVM access pattern:
-many reads, low write concurrency, block-scoped lifetime, and hot-key reuse.
-Use that abstraction to replace the current `sync.Map` usage incrementally so
-its design can be tuned later without rewriting every call site again.
+Decide the right container for each remaining `sync.Map` field based on its
+actual concurrency pattern, then migrate incrementally:
+
+- use one reusable typed concurrent map for block-scoped, read-heavy,
+  insert-once account-indexed overlay maps;
+- use a typed loading-cache abstraction for account/state caches where one
+  goroutine should fill a missing entry and concurrent contenders should wait;
+- use small per-account `map + RWMutex` containers where the cardinality is low
+  and values are still updated through atomic pointers after insertion;
+- remove redundant side maps where the same information can be derived from an
+  existing canonical structure.
 
 Plan:
-1. Define the expected concurrency model for each current `sync.Map` field:
-   - `objectStates`: many readers, effectively one canonical writer
-   - `existsStates`: many readers, effectively one canonical writer
-   - `writtenAccounts`: append/check-only during block execution
-   - `accountCache`: many readers, load-once writes
-   - `accountStorageCache`: many readers, load-once writes, nested by account
-2. Design a first typed concurrent map in `libevm/common`, likely generic and
-   sharded with `RWMutex` rather than interface-boxed `sync.Map`.
-3. Keep the initial API intentionally narrow:
+1. Replace `objectStates` with a typed concurrent map keyed by address.
+   Rationale:
+   many goroutines may load the same account overlay concurrently;
+   insertion happens once per account;
+   stored values are pointers whose fields are updated atomically after lookup.
+   `sync.Map` is workable here, but it is not ideal because insertion is still
+   common and the interface-heavy runtime shape is likely paying unnecessary GC
+   and hash costs.
+2. Replace `accountObjectStates.storage` with a plain
+   `map[common.Hash]*atomic.Pointer[VersionedValue]` guarded by a per-account
+   `sync.RWMutex`.
+   Rationale:
+   slot maps are expected to stay small;
+   inserts happen in short bursts per account;
+   once a slot entry exists, value updates still happen through the atomic
+   pointer and should not require holding the map lock.
+   This is a poor fit for `sync.Map`, which is optimized for larger global maps
+   and exacts more overhead than a tiny locked map.
+3. [Completed] Remove `writtenAccounts` entirely if `objectStates` already fully captures
+   the canonical write set; otherwise replace it with a very small typed set.
+   Rationale:
+   writes happen during execution, but reads only happen during preload/commit;
+   `writtenAccounts` appears to duplicate information already represented by
+   account overlays.
+   First verify that preloading can safely range `objectStates` directly.
+4. Replace `accountCache` with a typed loading cache, not the same structure as
+   `objectStates`.
+   Rationale:
+   `getOrLoadAccountCache` currently allows duplicate concurrent fetches for the
+   same address and only deduplicates publication.
+   The better fit is a cache entry that supports:
+   loaded value,
+   in-flight load marker,
+   waiter coordination,
+   and sticky load result.
+   Default to `singleflight.Group` for the first implementation, since it is
+   the standard Go solution for coalescing concurrent cache misses on the same
+   key.
+   Keep per-entry `sync.OnceValues` or a small custom entry with a `ready`
+   channel as fallback options only if measurement shows `singleflight` is not
+   good enough.
+5. Replace the outer `accountStorageCache` with the same typed loading-cache
+   pattern keyed by address, storing per-account slot-cache containers.
+   Rationale:
+   this outer level has the same load-once account-indexed behavior as
+   `accountCache`, and should also avoid duplicate concurrent construction.
+   Use the same `singleflight`-based approach first.
+6. Replace the inner per-account storage-cache `sync.Map` with a small
+   `map[common.Hash]*atomic.Pointer[common.Hash]` plus per-account `RWMutex`.
+   Rationale:
+   like `accountObjectStates.storage`, the expected cardinality is small and
+   updates are insert-only at the map level.
+7. Build two reusable primitives in `libevm/common`, but keep both APIs
+   intentionally narrow:
+   one typed concurrent map for overlay state,
+   and one typed loading cache for load-once shared caches.
+8. The concurrent-map API should likely expose:
    `Load`, `Store`, `LoadOrStore`, `Delete`, `Range`, and optionally `Len`.
-4. Add focused benchmarks in the new common package that compare:
+9. The loading-cache API should likely expose something like:
+   `Get`,
+   `GetOrLoad`,
+   optional `Range`,
+   and possibly a way to inspect whether a value is already loaded.
+10. Add focused benchmarks in the common package that compare:
    `sync.Map`,
-   plain `map + RWMutex`,
-   and the new typed concurrent map
-   under representative read-heavy and write-light workloads.
-5. Swap the easiest `sync.Map` users in `StateDBLastWriterBlockState` first:
-   `writtenAccounts`,
-   `existsStates`,
-   and `accountCache`.
-6. Re-profile after the first swaps before changing `objectStates` or
-   `accountStorageCache`, since those carry more structural assumptions.
-7. If the first design still scans too much or contends too much, iterate on
-   the shared common abstraction instead of inventing another bespoke map in the
-   parallel package.
+   typed sharded map,
+   typed loading cache with coalesced misses,
+   and small `map + RWMutex`
+   under two representative workloads:
+   account-indexed read-heavy overlay access,
+   contended cache misses on the same key,
+   and tiny per-account insert/read bursts.
+11. Migrate in this order so measurement stays clean:
+   `objectStates`,
+   `accountCache`,
+   outer `accountStorageCache`,
+   remove/replace `writtenAccounts`,
+   then the two small per-account storage maps.
+12. Re-profile after the first two migrations separately:
+    first after `objectStates`,
+    then after `accountCache` / outer `accountStorageCache`,
+    since overlay-map changes and cache-coalescing changes answer different
+    performance questions.
+13. Only after those measurements, decide whether the inner per-account maps
+    should also gain per-slot single-flight behavior, or whether plain locked
+    maps are enough.
 
 File-by-file breakdown:
 - `libevm/common/`
-  - add a reusable typed concurrent map implementation and package-level
-    benchmarks
-  - expose only the minimal operations needed by the current callers
+  - add a reusable typed concurrent map implementation for overlay state
+  - add a reusable typed loading-cache implementation for coalesced cache fills
+  - add package-level benchmarks for both access patterns
 - `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
-  - replace the easiest `sync.Map` fields first with the new common map
-  - keep field-by-field rollout so perf and correctness regressions are easier
-    to localize
+  - replace `objectStates` with the typed concurrent map
+  - replace `accountCache` and outer `accountStorageCache` with the loading
+    cache abstraction
+  - convert per-account slot maps from `sync.Map` to small locked maps
+  - remove `writtenAccounts` if `objectStates` can serve the preload path
 - `graft/coreth/core/parallel/parallel_state_test.go`
-  - add regressions covering the new map-backed field access paths
+  - add regressions covering concurrent insert/load behavior for the new maps
+  - add regressions showing concurrent cache misses on the same key only trigger
+    one backing-state load
+  - add a regression that proves `writtenAccounts` can be removed safely if that
+    simplification is taken
 - `tests/microbench/benchmark_test.go`
   - use as the end-to-end benchmark for GC/mark-time comparison after each map
     migration step
@@ -591,18 +681,51 @@ func (m *ConcurrentMap[K, V]) Range(fn func(K, V) bool) { ... }
 ```
 
 ```go
+// libevm/common/loading_cache.go
+type LoadingCache[K comparable, V any] struct { ... }
+
+func (c *LoadingCache[K, V]) Get(key K) (V, bool) { ... }
+func (c *LoadingCache[K, V]) GetOrLoad(key K, load func() (V, error)) (V, error) { ... }
+```
+
+```go
 // graft/coreth/core/parallel/statedb_last_writer_block_state.go
 type StateDBLastWriterBlockState struct {
     // ...
-    writtenAccounts common.ConcurrentMap[common.Address, struct{}]
-    existsStates    common.ConcurrentMap[common.Address, *atomic.Pointer[ExistsState]]
+    objectStates        common.ConcurrentMap[common.Address, *accountObjectStates]
+    accountCache        common.LoadingCache[common.Address, *state.ParallelAccountCache]
+    accountStorageCache common.LoadingCache[common.Address, *accountStorageCache]
+}
+
+type accountObjectStates struct {
+    lifecycle atomic.Pointer[ExistsState]
+    balance   atomic.Pointer[VersionedValue]
+    nonce     atomic.Pointer[VersionedValue]
+    codeHash  atomic.Pointer[VersionedValue]
+    code      atomic.Pointer[VersionedValue]
+    extra     atomic.Pointer[VersionedValue]
+
+    storageMu sync.RWMutex
+    storage   map[common.Hash]*atomic.Pointer[VersionedValue]
+}
+
+type accountStorageCache struct {
+    mu   sync.RWMutex
+    slots map[common.Hash]*atomic.Pointer[common.Hash]
 }
 ```
 
 Risks / Notes:
-The goal is not to prematurely design a perfect universal map. The goal is to
-move away from `sync.Map`'s expensive generic runtime shape while keeping a
-single shared abstraction that can be reworked after measurement.
+The goal is not to force every `sync.Map` site through one abstraction. The
+goal is to move the large account-indexed overlay maps off `sync.Map`, give the
+true caches proper coalesced-load semantics, and keep the small per-account
+maps simple and cheap. The biggest design questions to answer before code
+changes are:
+
+- whether `writtenAccounts` is actually redundant now that `objectStates` is
+  already account-first;
+- whether `singleflight` performs well enough for the block-scoped caches, or
+  whether we need to fall back to `sync.OnceValues` or a custom entry type.
 
 ### 7. [Completed] Reshape `objectStates` to `Address -> (Object -> VersionedValue)`
 

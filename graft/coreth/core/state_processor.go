@@ -152,7 +152,7 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		return nil, nil, 0, err
 	}
 	executor := chooseBlockExecutor(execType, parallelCfg)
-	receipts, err = executor.Run(stdctx.Background(), driver)
+	result, err := executor.Run(stdctx.Background(), driver)
 	if err != nil {
 		if txErr, ok := err.(*blockexecutor.TxIndexedError); ok &&
 			txErr.Index >= 0 && txErr.Index < len(block.Transactions()) {
@@ -161,7 +161,9 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		}
 		return nil, nil, 0, err
 	}
-	for _, receipt := range receipts {
+	receipts = result.Receipts
+	reexecutionCounter.Inc(result.Reexec)
+	for _, receipt := range result.Receipts {
 		allLogs = append(allLogs, receipt.Logs...)
 	}
 	var usedGas uint64

@@ -12,8 +12,13 @@ const (
 	ExecutorTypeSequentialValidate = "sequential-validate"
 )
 
+type RunResult struct {
+	Receipts types.Receipts
+	Reexec   int64
+}
+
 type Executor interface {
-	Run(ctx context.Context, d Driver) (types.Receipts, error)
+	Run(ctx context.Context, d Driver) (RunResult, error)
 }
 
 type TxResult struct {

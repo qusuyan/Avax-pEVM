@@ -31,7 +31,7 @@ type validateAlwaysPassBlockState struct {
 	inner parallel.BlockState
 }
 
-func (b *validateWorkerRecordingBlockState) Exists(addr common.Address, workerID int) (bool, parallel.ObjectVersion, error) {
+func (b *validateWorkerRecordingBlockState) Exists(addr common.Address, workerID int) (*parallel.VersionedExistence, error) {
 	return b.inner.Exists(addr, workerID)
 }
 
@@ -68,7 +68,7 @@ func (b *validateWorkerRecordingBlockState) Commit(block uint64, deleteEmptyObje
 	return b.inner.Commit(block, deleteEmptyObjects, opts...)
 }
 
-func (b *validateAlwaysPassBlockState) Exists(addr common.Address, workerID int) (bool, parallel.ObjectVersion, error) {
+func (b *validateAlwaysPassBlockState) Exists(addr common.Address, workerID int) (*parallel.VersionedExistence, error) {
 	return b.inner.Exists(addr, workerID)
 }
 
@@ -475,6 +475,51 @@ func TestStateProcessorBlockExecutorDriverReusesEVMSequentialExecute(t *testing.
 	}
 	if driver.evmByWorker[0] != slotEVM {
 		t.Fatalf("expected worker 0 EVM pointer to be stable across executes")
+	}
+}
+
+func TestStateProcessorBlockExecutorDriverReusesTxnStateAcrossSequentialExecute(t *testing.T) {
+	key1, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	key2, _ := crypto.HexToECDSA("8a1f9a8f3f709e18e0ad2ef889ca7d57f7d2f1d7f181f7f4a45f4a3f8f8c1a21")
+	sender1 := crypto.PubkeyToAddress(key1.PublicKey)
+	sender2 := crypto.PubkeyToAddress(key2.PublicKey)
+	receiver := common.HexToAddress("0x4545454545454545454545454545454545454545")
+
+	alloc := types.GenesisAlloc{
+		sender1: {Balance: big.NewInt(9_000_000_000_000_000_000)},
+		sender2: {Balance: big.NewInt(9_000_000_000_000_000_000)},
+	}
+
+	cfg := *params.TestChainConfig
+	signer := types.MakeSigner(&cfg, big.NewInt(1), 1)
+	tx0 := makeSignedLegacyTx(t, key1, signer, 0, receiver, 21000)
+	tx1 := makeSignedLegacyTx(t, key2, signer, 0, receiver, 21000)
+
+	blockchain, driver, _ := newDriverTestSetup(t, 1_000_000, alloc, types.Transactions{tx0, tx1}, vm.Config{ParallelExecutionWorkers: 1})
+	defer blockchain.Stop()
+
+	ctx := blockexecutor.WithWorkerID(context.Background(), 0)
+	if err := driver.Execute(ctx, 0, 1); err != nil {
+		t.Fatalf("execute tx0 failed: %v", err)
+	}
+	firstExecution := driver.slots[0].data.Load()
+	if firstExecution == nil || firstExecution.txState == nil {
+		t.Fatalf("expected tx0 execution state to be recorded")
+	}
+	firstTxState := firstExecution.txState
+	if _, err := driver.Commit(0); err != nil {
+		t.Fatalf("commit tx0 failed: %v", err)
+	}
+
+	if err := driver.Execute(ctx, 1, 1); err != nil {
+		t.Fatalf("execute tx1 failed: %v", err)
+	}
+	secondExecution := driver.slots[1].data.Load()
+	if secondExecution == nil || secondExecution.txState == nil {
+		t.Fatalf("expected tx1 execution state to be recorded")
+	}
+	if secondExecution.txState != firstTxState {
+		t.Fatalf("expected TxnState instance to be reused across sequential executes")
 	}
 }
 

@@ -75,10 +75,11 @@ func TestSequentialValidateExecutorCommitOrder(t *testing.T) {
 	drv := newTestDriver(6, map[int]bool{})
 	ex := NewSequentialValidateExecutor(Config{Workers: 4})
 
-	receipts, err := ex.Run(context.Background(), drv)
+	result, err := ex.Run(context.Background(), drv)
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
+	receipts := result.Receipts
 	if len(receipts) != 6 {
 		t.Fatalf("unexpected receipt length: got %d want %d", len(receipts), 6)
 	}
@@ -96,10 +97,11 @@ func TestSequentialValidateExecutorDirectRerunOnValidationFailure(t *testing.T) 
 	drv := newTestDriver(5, map[int]bool{2: true})
 	ex := NewSequentialValidateExecutor(Config{Workers: 3})
 
-	receipts, err := ex.Run(context.Background(), drv)
+	result, err := ex.Run(context.Background(), drv)
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
+	receipts := result.Receipts
 	if len(receipts) != 5 {
 		t.Fatalf("unexpected receipt length: got %d want %d", len(receipts), 5)
 	}
@@ -164,10 +166,11 @@ func TestSequentialExecutorCommitOrder(t *testing.T) {
 	drv := newTestDriver(4, map[int]bool{})
 	ex := NewSequentialExecutor()
 
-	receipts, err := ex.Run(context.Background(), drv)
+	result, err := ex.Run(context.Background(), drv)
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
+	receipts := result.Receipts
 	if len(receipts) != 4 {
 		t.Fatalf("unexpected receipt length: got %d want %d", len(receipts), 4)
 	}

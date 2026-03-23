@@ -12,7 +12,7 @@ import (
 // BlockState is the canonical block-level state used by parallel execution.
 // It exposes versioned reads and deterministic write-set application.
 type BlockState interface {
-	Exists(addr common.Address, workerID int) (bool, ObjectVersion, error)
+	Exists(addr common.Address, workerID int) (*VersionedExistence, error)
 	Read(addr common.Address, key AccountFieldKey, workerID int) (*VersionedValue, error)
 	Logs() []*types.Log
 	ApplyWriteSet(txIndex int, version ObjectVersion, ws *TxWriteSet) error
@@ -34,12 +34,15 @@ func NewSequentialBlockState(base *state.StateDB) *SequentialBlockState {
 	return &SequentialBlockState{base: base}
 }
 
-func (b *SequentialBlockState) Exists(addr common.Address, _ int) (bool, ObjectVersion, error) {
+func (b *SequentialBlockState) Exists(addr common.Address, _ int) (*VersionedExistence, error) {
 	if b == nil || b.base == nil {
-		return false, ERROR_VERSION, nil
+		return nil, fmt.Errorf("nil base state")
 	}
 	exists := b.base.Exist(addr)
-	return exists, COMMITTED_VERSION, nil
+	return &VersionedExistence{
+		Exists:  exists,
+		Version: COMMITTED_VERSION,
+	}, nil
 }
 
 func (b *SequentialBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {

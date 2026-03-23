@@ -1,10 +1,12 @@
 package microbench
 
 import (
+	"encoding/csv"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"runtime/pprof"
+	"strconv"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
@@ -44,12 +46,12 @@ func TestMain(m *testing.M) {
 //	BenchmarkParallelEVM/{executor}/op_{op}/contracts_{c}/zipf_{z}/keys_{k}/keyspertx_{kpt}
 //
 // Sweep axes:
-//   - executor:     serial, parallel_w2, parallel_w4, parallel_w8
+//   - executor:     serial, parallel_w2, parallel_w4, parallel_w6, parallel_w8
 //   - operation:    write (WriteOnly), rw (ReadWrite)
-//   - numContracts: 1, 5, 20  (1=max conflict: all txs share one contract)
-//   - zipfS:        0.0, 1.0  (0=uniform; 1=skew toward contract 0)
-//   - numKeys:      1, 10     (keys available per contract)
-//   - keysPerTx:    1, 5      (keys accessed per transaction)
+//   - zipfS:        0.0, 0.5, 0.8, 1.0 (0=uniform; 1=skew toward contract 0)
+//   - numKeys:      1, 10, 100   		(keys available per contract)
+//   - keysPerTx:    1, 5      			(keys accessed per transaction)
+//   - txsPerBlock:  20, 60, 100		(transactions per block; higher = more opportunity for parallelism)
 //
 // Fixed: TxsPerBlock=20, NumBlocks=5.
 func BenchmarkParallelEVM(b *testing.B) {
@@ -62,6 +64,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		{"parallel_w1", 1},
 		{"parallel_w2", 2},
 		{"parallel_w4", 4},
+		{"parallel_w6", 6},
 		{"parallel_w8", 8},
 	}
 
@@ -74,32 +77,49 @@ func BenchmarkParallelEVM(b *testing.B) {
 		{"rw", ReadWrite},
 	}
 
-	zipfSVals := []float64{0.0, 1.0}
+	zipfSVals := []float64{0.0, 0.5, 0.8, 1.0}
 	numKeysVals := []int{1, 10, 100, 1000}
 	keysPerTxVals := []int{1, 5}
 	txPerBlock := []int{20, 60, 100}
+
+	file, err := os.Create("benchmark_results.csv")
+	if err != nil {
+		b.Fatalf("failed to create CSV file: %v", err)
+	}
+	writer := csv.NewWriter(file)
+	writer.Flush()
+	defer func() {
+		if err := writer.Error(); err != nil {
+			b.Fatalf("failed to flush CSV writer: %v", err)
+		}
+		if err := file.Close(); err != nil {
+			b.Fatalf("failed to close CSV file: %v", err)
+		}
+	}()
+
+	header := []string{"op", "zipf", "keys_per_account", "keys_per_txn", "txs_per_block", "num_workers", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
+	if err := writer.Write(header); err != nil {
+		b.Fatalf("failed to write CSV header: %v", err)
+	}
 
 	for _, op := range operations {
 		for _, zs := range zipfSVals {
 			for _, nk := range numKeysVals {
 				for _, kpt := range keysPerTxVals {
-					if kpt < nk {
+					// Skip configurations where keysPerTx > numKeys (no conflict
+					// spread possible; sampleKeys returns all keys anyway but the
+					// scenario is redundant).
+					if kpt > nk {
 						continue
 					}
 					for _, tpb := range txPerBlock {
-						// Skip configurations where keysPerTx > numKeys (no conflict
-						// spread possible; sampleKeys returns all keys anyway but the
-						// scenario is redundant).
-						if kpt > nk {
-							continue
-						}
 						baseCfg := Config{
 							NumContracts: 1000,
 							ZipfS:        zs,
 							NumKeys:      nk,
 							KeysPerTx:    kpt,
 							TxsPerBlock:  tpb,
-							NumBlocks:    100,
+							NumBlocks:    200,
 							Operation:    op.op,
 							GasLimit:     defaultGasLimit,
 							StateScheme:  customrawdb.FirewoodScheme,
@@ -113,7 +133,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 							cfg.NumWorkers = exec.workers
 
 							b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
-								runBenchmark(b, cfg)
+								runBenchmark(b, cfg, op.name, writer)
 							})
 						}
 					}
@@ -124,7 +144,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 }
 
 // runBenchmark is the inner loop for a single named scenario.
-func runBenchmark(b *testing.B, cfg Config) {
+func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	b.Helper()
 
 	// Fixed seed for reproducibility across runs and executor types.
@@ -136,6 +156,11 @@ func runBenchmark(b *testing.B, cfg Config) {
 	b.StopTimer()
 	// b.ReportAllocs()
 	b.ResetTimer()
+
+	var cumulativeExecTime int64
+	var cumulativeValidationTime int64
+	var cumulativeCommitTime int64
+	var cumulativeReexec int64
 
 	for i := 0; i < b.N; i++ {
 		db := rawdb.NewMemoryDatabase()
@@ -164,12 +189,47 @@ func runBenchmark(b *testing.B, cfg Config) {
 		}
 
 		b.StopTimer()
-		execTime, validationTime, commitTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
+		b.ReportMetric(float64(reexec), "reexec")
+		cumulativeExecTime += execTime
+		cumulativeValidationTime += validationTime
+		cumulativeCommitTime += commitTime
+		cumulativeReexec += reexec
 		chain.Stop()
 	}
+
+	latencyPerOp := int64(0)
+	execTime := float64(0)
+	validationTime := float64(0)
+	commitTime := float64(0)
+	reexecute := float64(0)
+	if b.N > 0 {
+		latencyPerOp = b.Elapsed().Nanoseconds() / int64(b.N)
+		execTime = float64(cumulativeExecTime) / float64(b.N)
+		validationTime = float64(cumulativeValidationTime) / float64(b.N)
+		commitTime = float64(cumulativeCommitTime) / float64(b.N)
+		reexecute = float64(cumulativeReexec) / float64(b.N)
+	}
+
+	if err := writer.Write([]string{
+		opName,
+		strconv.FormatFloat(cfg.ZipfS, 'f', 1, 64),
+		strconv.Itoa(cfg.NumKeys),
+		strconv.Itoa(cfg.KeysPerTx),
+		strconv.Itoa(cfg.TxsPerBlock),
+		strconv.Itoa(cfg.NumWorkers),
+		strconv.FormatInt(latencyPerOp, 10),
+		strconv.FormatFloat(execTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(validationTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(commitTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(reexecute, 'f', 2, 64),
+	}); err != nil {
+		b.Fatalf("failed to write CSV row: %v", err)
+	}
+	writer.Flush()
 }
 
 func BenchmarkProfileParallelEVM(b *testing.B) {
@@ -257,10 +317,11 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 		b.StopTimer()
 		pprof.StopCPUProfile()
-		execTime, validationTime, commitTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
+		b.ReportMetric(float64(reexec), "reexec")
 		chain.Stop()
 	}
 }

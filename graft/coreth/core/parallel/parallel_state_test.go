@@ -21,6 +21,10 @@ func testingErrorf(format string, args ...any) error {
 	return testingError(fmt.Sprintf(format, args...))
 }
 
+func testStateObjectValuePtr(v StateObjectValue) *StateObjectValue {
+	return &v
+}
+
 func TestCreateExisting(t *testing.T) {
 	txnHash0 := common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	txnHash1 := common.HexToHash("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -257,19 +261,21 @@ func TestValidateReadSetMatchesCurrentVersions(t *testing.T) {
 	key := StorageKey(slot)
 
 	readSet := NewTxReadSet()
-	exists, existsVersion, err := blockState.Exists(addr, 0)
+	versionedExists, err := blockState.Exists(addr, 0)
 	if err != nil {
 		t.Fatalf("failed to read existence: %v", err)
 	}
-	if exists {
+	if versionedExists.Exists {
 		t.Fatalf("expected test account to not exist initially")
 	}
-	readSet.RecordAccountExistence(addr, exists, existsVersion)
+	existsCache := readSet.GetExistsVersionCache(addr)
+	*existsCache = versionedExists
 	value, err := blockState.Read(addr, key, 0)
 	if err != nil {
 		t.Fatalf("failed to read object version: %v", err)
 	}
-	readSet.RecordObjectVersion(addr, key, value)
+	objectCache := readSet.GetObjectVersionCache(addr, key)
+	*objectCache = value
 
 	if !blockState.ValidateReadSet(readSet, 0) {
 		t.Fatalf("expected read-set validation to succeed for unchanged versions")
@@ -289,21 +295,25 @@ func TestValidateReadSetDetectsVersionMismatches(t *testing.T) {
 
 	// Build a read-set against the initial committed versions.
 	readSet := NewTxReadSet()
-	exists, existsVersion, err := blockState.Exists(addr, 0)
+	versionedExists, err := blockState.Exists(addr, 0)
 	if err != nil {
 		t.Fatalf("failed to read existence: %v", err)
 	}
-	readSet.RecordAccountExistence(addr, exists, existsVersion)
+	existsCache := readSet.GetExistsVersionCache(addr)
+	*existsCache = versionedExists
 	value, err := blockState.Read(addr, key, 0)
 	if err != nil {
 		t.Fatalf("failed to read object version: %v", err)
 	}
-	readSet.RecordObjectVersion(addr, key, value)
+	objectCache := readSet.GetObjectVersionCache(addr, key)
+	*objectCache = value
+
+	fmt.Printf("%v\n", readSet)
 
 	// Advance canonical versions via writes.
 	ws := NewTxWriteSet()
 	ws.CreateAccount(addr)
-	ws.Set(addr, key, NewStorageValue(common.HexToHash("0x1")))
+	ws.Set(addr, key, testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1"))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply write-set: %v", err)
 	}
@@ -337,7 +347,7 @@ func TestWriteBackPreloadAvoidsCanonicalAccountReload(t *testing.T) {
 	}
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceValue(uint256.NewInt(9)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceValue(uint256.NewInt(9))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
@@ -378,7 +388,7 @@ func TestWriteBackPreloadAvoidsCanonicalStorageReload(t *testing.T) {
 	}
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, StorageKey(slot), NewStorageValue(common.HexToHash("0x22")))
+	ws.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x22"))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
@@ -427,16 +437,17 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 			defer wg.Done()
 			readSet := NewTxReadSet()
 
-			exists, version, err := blockState.Exists(addr, workerID)
+			versionedExists, err := blockState.Exists(addr, workerID)
 			if err != nil {
 				errCh <- err
 				return
 			}
-			if !exists {
+			if !versionedExists.Exists {
 				errCh <- testingError("expected account to exist")
 				return
 			}
-			readSet.RecordAccountExistence(addr, exists, version)
+			existsCache := readSet.GetExistsVersionCache(addr)
+			*existsCache = versionedExists
 
 			balanceValue, err := blockState.Read(addr, BalanceKey(), workerID)
 			if err != nil {
@@ -448,7 +459,8 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 				errCh <- testingErrorf("unexpected balance: %v", balance)
 				return
 			}
-			readSet.RecordObjectVersion(addr, BalanceKey(), balanceValue)
+			cache := readSet.GetObjectVersionCache(addr, BalanceKey())
+			*cache = balanceValue
 
 			stateValue, err := blockState.Read(addr, StorageKey(slot), workerID)
 			if err != nil {
@@ -460,7 +472,8 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 				errCh <- testingErrorf("unexpected storage value: %x", storageValue)
 				return
 			}
-			readSet.RecordObjectVersion(addr, StorageKey(slot), stateValue)
+			objectCache := readSet.GetObjectVersionCache(addr, StorageKey(slot))
+			*objectCache = stateValue
 
 			if !blockState.ValidateReadSet(readSet, workerID) {
 				errCh <- testingError("expected read-set validation to succeed")
@@ -478,7 +491,9 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 	if cache, ok := blockState.loadAccountCache(addr); !ok || cache == nil || cache.Data == nil {
 		t.Fatal("expected shared account cache entry to be populated")
 	}
-	if cache := blockState.loadStorageCache(addr, slot); cache == nil || *cache != common.HexToHash("0x44") {
+	cachePtr := blockState.getOrCreateStoragePtr(addr, slot)
+	cache := cachePtr.Load()
+	if cache == nil || *cache != common.HexToHash("0x44") {
 		t.Fatalf("expected shared storage cache entry to be populated, got %v", cache)
 	}
 }
@@ -521,8 +536,8 @@ func TestConcurrentReadThenWriteBack(t *testing.T) {
 	wg.Wait()
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceValue(uint256.NewInt(34)))
-	ws.Set(addr, StorageKey(slot), NewStorageValue(common.HexToHash("0x66")))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceValue(uint256.NewInt(34))))
+	ws.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x66"))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
@@ -562,10 +577,10 @@ func TestStateDBLastWriterBlockStateRejectsInvalidWorkerID(t *testing.T) {
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
-	if _, _, err := blockState.Exists(addr, -1); err == nil || err.Error() != "worker ID -1 out of range [0,1)" {
+	if _, err := blockState.Exists(addr, -1); err == nil || err.Error() != "worker ID -1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)
 	}
-	if _, _, err := blockState.Exists(addr, 1); err == nil || err.Error() != "worker ID 1 out of range [0,1)" {
+	if _, err := blockState.Exists(addr, 1); err == nil || err.Error() != "worker ID 1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)
 	}
 }
@@ -605,12 +620,12 @@ func TestStateDBLastWriterBlockStateMergesBalanceDeltasInOverlay(t *testing.T) {
 	addr := common.HexToAddress("0x7777777777777777777777777777777777777777")
 
 	ws0 := NewTxWriteSet()
-	ws0.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(3)))
+	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(3))))
 	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
 		t.Fatalf("failed to apply first delta: %v", err)
 	}
 	ws1 := NewTxWriteSet()
-	ws1.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(4)))
+	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(4))))
 	if err := blockState.ApplyWriteSet(0, 2, ws1); err != nil {
 		t.Fatalf("failed to apply second delta: %v", err)
 	}
@@ -648,7 +663,7 @@ func TestStateDBLastWriterBlockStateReadResolvesDeltaToSet(t *testing.T) {
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply delta write-set: %v", err)
 	}
@@ -693,12 +708,12 @@ func TestStateDBLastWriterBlockStateWriteBackMaterializesBalanceDeltas(t *testin
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
 
 	wsInc := NewTxWriteSet()
-	wsInc.Set(addrInc, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(4)))
+	wsInc.Set(addrInc, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(4))))
 	if err := blockState.ApplyWriteSet(0, 1, wsInc); err != nil {
 		t.Fatalf("failed to apply increment delta: %v", err)
 	}
 	wsDec := NewTxWriteSet()
-	wsDec.Set(addrDec, BalanceKey(), NewBalanceDeltaValue(true, uint256.NewInt(3)))
+	wsDec.Set(addrDec, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(3))))
 	if err := blockState.ApplyWriteSet(1, 2, wsDec); err != nil {
 		t.Fatalf("failed to apply decrement delta: %v", err)
 	}
@@ -725,7 +740,7 @@ func TestStateDBLastWriterBlockStateExactOpposingDeltasDropCanonicalBalanceWrite
 	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
 
 	ws0 := NewTxWriteSet()
-	ws0.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
 		t.Fatalf("failed to apply first delta: %v", err)
 	}
@@ -734,7 +749,7 @@ func TestStateDBLastWriterBlockStateExactOpposingDeltasDropCanonicalBalanceWrite
 	}
 
 	ws1 := NewTxWriteSet()
-	ws1.Set(addr, BalanceKey(), NewBalanceDeltaValue(true, uint256.NewInt(5)))
+	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(5))))
 	if err := blockState.ApplyWriteSet(1, 2, ws1); err != nil {
 		t.Fatalf("failed to apply second delta: %v", err)
 	}
@@ -754,12 +769,12 @@ func TestStateDBLastWriterBlockStateDeltaThenSetSetDominates(t *testing.T) {
 	addr := common.HexToAddress("0xdddddddddddddddddddddddddddddddddddddddd")
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply delta: %v", err)
 	}
 	ws = NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceSetValue(uint256.NewInt(9)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(9))))
 	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
 		t.Fatalf("failed to apply set: %v", err)
 	}
@@ -783,12 +798,12 @@ func TestStateDBLastWriterBlockStateSetThenDeltaAppliesOnTop(t *testing.T) {
 	addr := common.HexToAddress("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceSetValue(uint256.NewInt(9)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(9))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply set: %v", err)
 	}
 	ws = NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
 		t.Fatalf("failed to apply delta: %v", err)
 	}
@@ -822,7 +837,7 @@ func TestStateDBLastWriterBlockStateDestructedAccountWithPendingDeltaEndsAtZero(
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	ws.DestructAccount(addr)
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply destructing delta write-set: %v", err)
@@ -859,7 +874,7 @@ func TestStateDBLastWriterBlockStateLaterDestructClearsPriorCanonicalDelta(t *te
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
 
 	ws0 := NewTxWriteSet()
-	ws0.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(5)))
+	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
 		t.Fatalf("failed to apply initial delta: %v", err)
 	}
@@ -941,12 +956,12 @@ func TestSequentialBlockStateApplyWriteSetMaterializesBalanceDeltas(t *testing.T
 	blockState := NewSequentialBlockState(statedb)
 
 	ws := NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceDeltaValue(false, uint256.NewInt(3)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(3))))
 	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
 		t.Fatalf("failed to apply sequential delta: %v", err)
 	}
 	ws = NewTxWriteSet()
-	ws.Set(addr, BalanceKey(), NewBalanceDeltaValue(true, uint256.NewInt(1)))
+	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(1))))
 	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
 		t.Fatalf("failed to apply sequential decrement delta: %v", err)
 	}

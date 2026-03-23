@@ -76,6 +76,24 @@ type StateObjectValue struct {
 	extra    *types.StateAccountExtra
 }
 
+var INITIAL_CODE_HASH = common.BytesToHash(types.EmptyCodeHash.Bytes())
+var INITIAL_STATE_OBJECT_VALUE = StateObjectValue{
+	balance:  &BalanceWrite{Kind: BalanceWriteSet, Set: uint256.Int{}},
+	nonce:    new(uint64),
+	codeHash: &INITIAL_CODE_HASH,
+	code:     nil,
+	storage:  &common.Hash{},
+	extra:    nil,
+}
+
+var DEFAULT_EXISTS = false
+var DEFAULT_BALANCE = uint256.Int{}
+var DEFAULT_NONCE uint64 = 0
+var DEFAULT_CODE_HASH = common.Hash{}
+var DEFAULT_CODE []byte = nil
+var DEFAULT_STORAGE = common.Hash{}
+var DEFAULT_EXTRA *types.StateAccountExtra = nil
+
 type ObjectVersion = uint64
 
 const COMMITTED_VERSION ObjectVersion = 0
@@ -99,7 +117,7 @@ func NewBalanceValue(value *uint256.Int) StateObjectValue {
 func NewBalanceSetValue(value *uint256.Int) StateObjectValue {
 	setValue := uint256.Int{}
 	if value != nil {
-		setValue = *cloneU256(value)
+		setValue = *value
 	}
 	return StateObjectValue{
 		balance: &BalanceWrite{
@@ -112,7 +130,7 @@ func NewBalanceSetValue(value *uint256.Int) StateObjectValue {
 func NewBalanceDeltaValue(negative bool, amount *uint256.Int) StateObjectValue {
 	deltaAmount := uint256.Int{}
 	if amount != nil {
-		deltaAmount = *cloneU256(amount)
+		deltaAmount = *amount
 	}
 	return StateObjectValue{
 		balance: &BalanceWrite{
@@ -147,25 +165,6 @@ func NewExtraValue(value *types.StateAccountExtra) StateObjectValue {
 	return StateObjectValue{extra: value}
 }
 
-func InitStateObjectValue(kind StateObjectKind) StateObjectValue {
-	switch kind {
-	case StateObjectBalance:
-		return NewBalanceSetValue(uint256.NewInt(0))
-	case StateObjectNonce:
-		return NewNonceValue(0)
-	case StateObjectCodeHash:
-		return NewCodeHashValue(common.BytesToHash(types.EmptyCodeHash.Bytes()))
-	case StateObjectCode:
-		return NewCodeValue(nil)
-	case StateObjectStorage:
-		return NewStorageValue(common.Hash{})
-	case StateObjectExtra:
-		return NewExtraValue(nil)
-	default:
-		return StateObjectValue{}
-	}
-}
-
 func (v StateObjectValue) Balance() (*uint256.Int, bool) {
 	if v.balance == nil {
 		return nil, false
@@ -173,14 +172,14 @@ func (v StateObjectValue) Balance() (*uint256.Int, bool) {
 	if v.balance.Kind != BalanceWriteSet {
 		return nil, false
 	}
-	return cloneU256(&v.balance.Set), true
+	return &v.balance.Set, true
 }
 
 func (v StateObjectValue) BalanceWrite() (*BalanceWrite, bool) {
 	if v.balance == nil {
 		return nil, false
 	}
-	return cloneBalanceWrite(v.balance), true
+	return v.balance, true
 }
 
 func (v StateObjectValue) ResolveBalance(base *uint256.Int) (*uint256.Int, bool) {
@@ -244,6 +243,11 @@ type TxWriteSet struct {
 	accounts map[common.Address]*AccountWriteSet
 }
 
+const (
+	initialTxWriteAccountCap = 8
+	initialTxReadAccountCap  = 8
+)
+
 type AccountWriteSet struct {
 	lifecycle AccountLifecycle
 	balance   *StateObjectValue
@@ -251,13 +255,24 @@ type AccountWriteSet struct {
 	codeHash  *StateObjectValue
 	code      *StateObjectValue
 	extra     *StateObjectValue
-	storage   map[common.Hash]StateObjectValue
+	storage   map[common.Hash]*StateObjectValue
 }
 
 func NewTxWriteSet() *TxWriteSet {
 	return &TxWriteSet{
-		accounts: make(map[common.Address]*AccountWriteSet),
+		accounts: make(map[common.Address]*AccountWriteSet, initialTxWriteAccountCap),
 	}
+}
+
+func (w *TxWriteSet) Reset() {
+	if w == nil {
+		return
+	}
+	if w.accounts == nil {
+		w.accounts = make(map[common.Address]*AccountWriteSet, initialTxWriteAccountCap)
+		return
+	}
+	clear(w.accounts)
 }
 
 func (w *TxWriteSet) getOrCreateAccount(addr common.Address) *AccountWriteSet {
@@ -287,68 +302,51 @@ func (a *AccountWriteSet) isEmpty() bool {
 		len(a.storage) == 0
 }
 
-func (a *AccountWriteSet) get(key AccountFieldKey) (StateObjectValue, bool) {
+func (a *AccountWriteSet) get(key AccountFieldKey) *StateObjectValue {
 	if a == nil {
-		return StateObjectValue{}, false
+		return nil
 	}
 	switch key.Kind {
 	case StateObjectBalance:
-		if a.balance == nil {
-			return StateObjectValue{}, false
-		}
-		return *a.balance, true
+		return a.balance
 	case StateObjectNonce:
-		if a.nonce == nil {
-			return StateObjectValue{}, false
-		}
-		return *a.nonce, true
+		return a.nonce
 	case StateObjectCodeHash:
-		if a.codeHash == nil {
-			return StateObjectValue{}, false
-		}
-		return *a.codeHash, true
+		return a.codeHash
 	case StateObjectCode:
-		if a.code == nil {
-			return StateObjectValue{}, false
-		}
-		return *a.code, true
+		return a.code
 	case StateObjectExtra:
-		if a.extra == nil {
-			return StateObjectValue{}, false
-		}
-		return *a.extra, true
+		return a.extra
 	case StateObjectStorage:
-		if a.storage == nil {
-			return StateObjectValue{}, false
+		if value, ok := a.storage[key.Slot]; ok {
+			return value
 		}
-		value, ok := a.storage[key.Slot]
-		return value, ok
+		return nil
 	default:
-		return StateObjectValue{}, false
+		return nil
 	}
 }
 
-func (a *AccountWriteSet) set(key AccountFieldKey, value StateObjectValue) {
+func (a *AccountWriteSet) set(key AccountFieldKey, value *StateObjectValue) {
 	if a == nil {
 		return
 	}
-	stored := value
 	switch key.Kind {
 	case StateObjectBalance:
-		a.balance = &stored
+		a.balance = value
 	case StateObjectNonce:
-		a.nonce = &stored
+		a.nonce = value
 	case StateObjectCodeHash:
-		a.codeHash = &stored
+		a.codeHash = value
 	case StateObjectCode:
-		a.code = &stored
+		a.code = value
 	case StateObjectExtra:
-		a.extra = &stored
+		a.extra = value
 	case StateObjectStorage:
 		if a.storage == nil {
-			a.storage = make(map[common.Hash]StateObjectValue)
+			a.storage = make(map[common.Hash]*StateObjectValue)
 		}
-		a.storage[key.Slot] = stored
+		a.storage[key.Slot] = value
 	}
 }
 
@@ -392,7 +390,8 @@ func (w *TxWriteSet) DestructAccount(addr common.Address) {
 	} else {
 		account.lifecycle = lifecycleDestructed
 	}
-	account.set(BalanceKey(), NewBalanceSetValue(&uint256.Int{}))
+	newBalance := NewBalanceSetValue(&uint256.Int{})
+	account.set(BalanceKey(), &newBalance)
 }
 
 func (w *TxWriteSet) DestructAccount6780(addr common.Address) bool {
@@ -420,7 +419,7 @@ func (w *TxWriteSet) SetLifecycle(addr common.Address, lifecycle AccountLifecycl
 	account.lifecycle = lifecycle
 }
 
-func (w *TxWriteSet) Set(addr common.Address, key AccountFieldKey, value StateObjectValue) {
+func (w *TxWriteSet) Set(addr common.Address, key AccountFieldKey, value *StateObjectValue) {
 	w.getOrCreateAccount(addr).set(key, value)
 }
 
@@ -435,24 +434,24 @@ func (w *TxWriteSet) Delete(addr common.Address, key AccountFieldKey) {
 	account.delete(key)
 }
 
-func (w *TxWriteSet) Get(addr common.Address, key AccountFieldKey) (StateObjectValue, bool) {
+func (w *TxWriteSet) Get(addr common.Address, key AccountFieldKey) *StateObjectValue {
 	if w == nil || w.accounts == nil {
-		return StateObjectValue{}, false
+		return nil
 	}
 	account, ok := w.accounts[addr]
 	if !ok {
-		return StateObjectValue{}, false
+		return nil
 	}
 	// If the key is in the write set, return the value
-	if value, ok := account.get(key); ok {
-		return value, true
+	if value := account.get(key); value != nil {
+		return value
 	}
 	// If the key is not in the write set but the account is created in this transaction, return the default value for that key.
 	if account.isCreated() && key.Kind != StateObjectBalance {
 		// For created accounts, if the key is not set in the write set, we return the default value for that key.
-		return InitStateObjectValue(key.Kind), true
+		return &INITIAL_STATE_OBJECT_VALUE
 	}
-	return StateObjectValue{}, false
+	return nil
 }
 
 func (w *TxWriteSet) getAccountWriteSet(addr common.Address) *AccountWriteSet {
@@ -494,7 +493,7 @@ type AccountReadSet struct {
 	codeHash *VersionedValue
 	code     *VersionedValue
 	extra    *VersionedValue
-	storage  map[common.Hash]VersionedValue
+	storage  map[common.Hash]**VersionedValue
 }
 
 func (a AccountReadSet) Range(fn func(key AccountFieldKey, value VersionedValue) bool) {
@@ -524,7 +523,7 @@ func (a AccountReadSet) Range(fn func(key AccountFieldKey, value VersionedValue)
 		}
 	}
 	for slot, value := range a.storage {
-		if !fn(StorageKey(slot), value) {
+		if !fn(StorageKey(slot), **value) {
 			return
 		}
 	}
@@ -575,143 +574,66 @@ func (a AccountReadSet) HasObject(key AccountFieldKey) bool {
 }
 
 type TxReadSet struct {
-	accounts map[common.Address]AccountReadSet
+	accounts map[common.Address]*AccountReadSet
 }
 
 func NewTxReadSet() *TxReadSet {
 	return &TxReadSet{
-		accounts: make(map[common.Address]AccountReadSet),
+		accounts: make(map[common.Address]*AccountReadSet, initialTxReadAccountCap),
 	}
 }
 
-func (r *TxReadSet) RecordAccountExistence(addr common.Address, exists bool, version ObjectVersion) {
-	existsEntry := &VersionedExistence{
-		Exists:  exists,
-		Version: version,
+func (r *TxReadSet) Reset() {
+	if r == nil {
+		return
 	}
+	if r.accounts == nil {
+		r.accounts = make(map[common.Address]*AccountReadSet, initialTxReadAccountCap)
+		return
+	}
+	clear(r.accounts)
+}
+
+func (r *TxReadSet) GetExistsVersionCache(addr common.Address) **VersionedExistence {
 	account, ok := r.accounts[addr]
 	if !ok {
-		account = AccountReadSet{
-			exists: existsEntry,
-		}
-		r.accounts[addr] = account
-	} else {
-		account.exists = existsEntry
+		account = &AccountReadSet{}
 		r.accounts[addr] = account
 	}
+	return &account.exists
 }
 
-func (r *TxReadSet) GetCachedAccountExistence(addr common.Address) (bool, bool) {
-	if account, ok := r.accounts[addr]; ok {
-		if account.exists != nil {
-			return account.exists.Exists, true
-		}
-	}
-	return false, false
-}
-
-// Insert the version for the given key and return the previous version if it exists and is different from the new version.
-func (r *TxReadSet) RecordObjectVersion(addr common.Address, key AccountFieldKey, vv *VersionedValue) {
+func (r *TxReadSet) GetObjectVersionCache(addr common.Address, key AccountFieldKey) **VersionedValue {
 	account, ok := r.accounts[addr]
 	if !ok {
-		account = AccountReadSet{}
+		account = &AccountReadSet{
+			storage: make(map[common.Hash]**VersionedValue),
+		}
+		r.accounts[addr] = account
 	}
-	stored := *vv
 	switch key.Kind {
 	case StateObjectBalance:
-		account.balance = &stored
+		return &account.balance
 	case StateObjectNonce:
-		account.nonce = &stored
+		return &account.nonce
 	case StateObjectCodeHash:
-		account.codeHash = &stored
+		return &account.codeHash
 	case StateObjectCode:
-		account.code = &stored
+		return &account.code
 	case StateObjectExtra:
-		account.extra = &stored
+		return &account.extra
 	case StateObjectStorage:
 		if account.storage == nil {
-			account.storage = make(map[common.Hash]VersionedValue)
+			account.storage = make(map[common.Hash]**VersionedValue)
 		}
-		account.storage[key.Slot] = stored
-	}
-	r.accounts[addr] = account
-}
-
-func (r *TxReadSet) GetCachedObjectVersion(addr common.Address, key AccountFieldKey) (*StateObjectValue, bool) {
-	if account, ok := r.accounts[addr]; ok {
-		switch key.Kind {
-		case StateObjectBalance:
-			if account.balance != nil {
-				return &account.balance.Value, true
-			}
-		case StateObjectNonce:
-			if account.nonce != nil {
-				return &account.nonce.Value, true
-			}
-		case StateObjectCodeHash:
-			if account.codeHash != nil {
-				return &account.codeHash.Value, true
-			}
-		case StateObjectCode:
-			if account.code != nil {
-				return &account.code.Value, true
-			}
-		case StateObjectExtra:
-			if account.extra != nil {
-				return &account.extra.Value, true
-			}
-		case StateObjectStorage:
-			if account.storage != nil {
-				if vv, ok := account.storage[key.Slot]; ok {
-					return &vv.Value, true
-				}
-			}
+		if _, exists := account.storage[key.Slot]; !exists {
+			new_entry := new(*VersionedValue)
+			account.storage[key.Slot] = new_entry
 		}
-	}
-	return nil, false
-}
-
-func cloneU256(value *uint256.Int) *uint256.Int {
-	if value == nil {
+		return account.storage[key.Slot]
+	default:
 		return nil
 	}
-	return new(uint256.Int).Set(value)
-}
-
-func cloneStateObjectValue(value StateObjectValue) StateObjectValue {
-	cloned := StateObjectValue{
-		balance: cloneBalanceWrite(value.balance),
-		code:    value.code,
-		extra:   value.extra,
-	}
-	if value.nonce != nil {
-		v := *value.nonce
-		cloned.nonce = &v
-	}
-	if value.codeHash != nil {
-		v := *value.codeHash
-		cloned.codeHash = &v
-	}
-	if value.storage != nil {
-		v := *value.storage
-		cloned.storage = &v
-	}
-	return cloned
-}
-
-func cloneBalanceWrite(value *BalanceWrite) *BalanceWrite {
-	if value == nil {
-		return nil
-	}
-	cloned := &BalanceWrite{
-		Kind: value.Kind,
-		Set:  value.Set,
-		Delta: BalanceDelta{
-			Negative: value.Delta.Negative,
-			Amount:   value.Delta.Amount,
-		},
-	}
-	return cloned
 }
 
 func resolveBalanceWrite(base *uint256.Int, write *BalanceWrite) *uint256.Int {
@@ -720,11 +642,11 @@ func resolveBalanceWrite(base *uint256.Int, write *BalanceWrite) *uint256.Int {
 	}
 	switch write.Kind {
 	case BalanceWriteSet:
-		return cloneU256(&write.Set)
+		return &write.Set
 	case BalanceWriteDelta:
-		resolved := cloneU256(base)
-		if resolved == nil {
-			resolved = new(uint256.Int)
+		resolved := new(uint256.Int)
+		if base != nil {
+			resolved.Set(base)
 		}
 		if write.Delta.Negative {
 			return resolved.Sub(resolved, &write.Delta.Amount)
@@ -737,10 +659,10 @@ func resolveBalanceWrite(base *uint256.Int, write *BalanceWrite) *uint256.Int {
 
 func mergeBalanceWrites(existing *BalanceWrite, incoming *BalanceWrite) (*BalanceWrite, bool) {
 	if incoming == nil {
-		return cloneBalanceWrite(existing), existing != nil
+		return existing, existing != nil
 	}
 	if existing == nil || incoming.Kind == BalanceWriteSet {
-		return cloneBalanceWrite(incoming), true
+		return incoming, true
 	}
 	if existing.Kind == BalanceWriteSet {
 		resolved := resolveBalanceWrite(&existing.Set, incoming)
@@ -758,9 +680,9 @@ func mergeBalanceWrites(existing *BalanceWrite, incoming *BalanceWrite) (*Balanc
 			},
 		}, true
 	}
-	left := cloneU256(&existing.Delta.Amount)
-	right := cloneU256(&incoming.Delta.Amount)
-	cmp := left.Cmp(right)
+	left := existing.Delta.Amount
+	right := incoming.Delta.Amount
+	cmp := left.Cmp(&right)
 	switch {
 	case cmp == 0:
 		return nil, false
@@ -769,7 +691,7 @@ func mergeBalanceWrites(existing *BalanceWrite, incoming *BalanceWrite) (*Balanc
 			Kind: BalanceWriteDelta,
 			Delta: BalanceDelta{
 				Negative: existing.Delta.Negative,
-				Amount:   *left.Sub(left, right),
+				Amount:   *new(uint256.Int).Sub(&left, &right),
 			},
 		}, true
 	default:
@@ -777,7 +699,7 @@ func mergeBalanceWrites(existing *BalanceWrite, incoming *BalanceWrite) (*Balanc
 			Kind: BalanceWriteDelta,
 			Delta: BalanceDelta{
 				Negative: incoming.Delta.Negative,
-				Amount:   *right.Sub(right, left),
+				Amount:   *new(uint256.Int).Sub(&right, &left),
 			},
 		}, true
 	}

@@ -40,8 +40,8 @@ type changingStorageBlockState struct {
 	slot      common.Hash
 }
 
-func (b *recordingBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return true, COMMITTED_VERSION, nil
+func (b *recordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
 func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
@@ -69,8 +69,8 @@ func (b *recordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOpt
 	return common.Hash{}, nil
 }
 
-func (b *balanceRecordingBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return true, COMMITTED_VERSION, nil
+func (b *balanceRecordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
 func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
@@ -97,8 +97,8 @@ func (b *balanceRecordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCo
 	return common.Hash{}, nil
 }
 
-func (b *changingStorageBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return true, COMMITTED_VERSION, nil
+func (b *changingStorageBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
 func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
@@ -128,8 +128,8 @@ func (b *changingStorageBlockState) Commit(uint64, bool, ...stateconf.StateDBCom
 	return common.Hash{}, nil
 }
 
-func (testBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return false, COMMITTED_VERSION, nil
+func (testBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: false, Version: COMMITTED_VERSION}, nil
 }
 
 func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
@@ -169,6 +169,14 @@ func (testBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (co
 	return common.Hash{}, nil
 }
 
+func requireWriteSetValue(t *testing.T, write *StateObjectValue, label string) *StateObjectValue {
+	t.Helper()
+	if write == nil {
+		t.Fatalf("expected %s to be present", label)
+	}
+	return write
+}
+
 func TestTxnStateReadOwnWrites(t *testing.T) {
 	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
@@ -199,10 +207,10 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 	if accountReads, ok := tx.readSet.accounts[addr]; ok && accountReads.ObjectCount() != 0 {
 		t.Fatalf("expected no base object reads when reading own writes, got %d", accountReads.ObjectCount())
 	}
-	if _, ok := tx.writeSet.Get(addr, StorageKey(slot)); !ok {
+	if tx.writeSet.Get(addr, StorageKey(slot)) == nil {
 		t.Fatalf("expected first storage slot write to be tracked in writeSet")
 	}
-	if _, ok := tx.writeSet.Get(addr, StorageKey(slot2)); !ok {
+	if tx.writeSet.Get(addr, StorageKey(slot2)) == nil {
 		t.Fatalf("expected second storage slot write to be tracked in writeSet")
 	}
 }
@@ -277,11 +285,11 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 		t.Fatalf("unexpected second committed state: %s", second)
 	}
 
-	recordedValue, ok := tx.ReadSet().GetCachedObjectVersion(addr, StorageKey(slot))
-	if !ok {
+	recordedValue := tx.ReadSet().GetObjectVersionCache(addr, StorageKey(slot))
+	if recordedValue == nil || *recordedValue == nil {
 		t.Fatalf("expected read set version to be recorded")
 	}
-	if storageValue, ok := recordedValue.Storage(); !ok || storageValue != common.HexToHash("0x1") {
+	if storageValue, ok := (*recordedValue).Value.Storage(); !ok || storageValue != common.HexToHash("0x1") {
 		t.Fatalf("expected original value to remain recorded, got %s", storageValue)
 	}
 }
@@ -329,18 +337,12 @@ func TestTxnStateStorageCanonicalization(t *testing.T) {
 
 	tx.SetState(addr, slot, value)
 
-	rawSlot, ok := tx.writeSet.Get(addr, StorageKey(slot))
-	if !ok {
-		t.Fatalf("SetState should create new account and overwrite all previous states")
-	}
+	rawSlot := requireWriteSetValue(t, tx.writeSet.Get(addr, StorageKey(slot)), "raw storage slot write")
 	if rawData, ok := rawSlot.Storage(); !ok || (rawData != common.Hash{}) {
 		t.Fatalf("SetState should create new account and overwrite all previous states, so the get should return a default storage value")
 	}
 
-	write, ok := tx.writeSet.Get(addr, StorageKey(transformedSlot))
-	if !ok {
-		t.Fatalf("expected transformed slot key to be present in writeset")
-	}
+	write := requireWriteSetValue(t, tx.writeSet.Get(addr, StorageKey(transformedSlot)), "transformed storage slot write")
 	if storedValue, ok := write.Storage(); !ok || storedValue != value {
 		t.Fatalf("unexpected stored value: %s", storedValue)
 	}
@@ -824,10 +826,7 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && accountReads.ObjectCount() != 0 {
 		t.Fatalf("expected no object version reads during AddBalance, got %d", accountReads.ObjectCount())
 	}
-	write, ok := tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "balance write")
 	bw, ok := write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected balance write after AddBalance: %#v", bw)
@@ -839,10 +838,7 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if base.readCount != 1 {
 		t.Fatalf("expected one base balance read after GetBalance, got %d", base.readCount)
 	}
-	write, ok = tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected normalized balance write to remain present")
-	}
+	write = requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "normalized balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(12)) != 0 {
 		t.Fatalf("expected normalized set balance 12, got %v", balance)
 	}
@@ -862,10 +858,7 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(7))
 	tx.SubBalance(addr, uint256.NewInt(2))
 
-	write, ok := tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected balance delta to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "merged balance delta")
 	bw, ok := write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected merged delta: %#v", bw)
@@ -873,20 +866,14 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 
 	snap := tx.Snapshot()
 	tx.SubBalance(addr, uint256.NewInt(9))
-	write, ok = tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected balance delta to remain present")
-	}
+	write = requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "updated balance delta")
 	bw, ok = write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || !bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(4)) != 0 {
 		t.Fatalf("unexpected opposite-sign merged delta: %#v", bw)
 	}
 
 	tx.RevertToSnapshot(snap)
-	write, ok = tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected reverted balance delta to be present")
-	}
+	write = requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "reverted balance delta")
 	bw, ok = write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected reverted merged delta: %#v", bw)
@@ -901,10 +888,7 @@ func TestDeltaTxnStateDestructOverwritesDeltaWithZeroSet(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SelfDestruct(addr)
 
-	write, ok := tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected destructed balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "destructed balance write")
 	if balance, ok := write.Balance(); !ok || !balance.IsZero() {
 		t.Fatalf("expected destruct to normalize balance to zero, got %v", balance)
 	}
@@ -929,10 +913,7 @@ func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 			t.Fatalf("expected no base balance version recorded for tx-local destructed account")
 		}
 	}
-	write, ok := tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected normalized local balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "normalized local balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("expected normalized destructed-account set balance 5, got %v", balance)
 	}
@@ -946,7 +927,7 @@ func TestDeltaTxnStateExactOpposingDeltasDropBalanceWrite(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SubBalance(addr, uint256.NewInt(5))
 
-	if _, ok := tx.WriteSet().Get(addr, BalanceKey()); ok {
+	if tx.WriteSet().Get(addr, BalanceKey()) != nil {
 		t.Fatal("expected exact opposing deltas to remove the balance write")
 	}
 	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && accountReads.ObjectCount() != 0 {
@@ -965,10 +946,7 @@ func TestDeltaTxnStateSetBalanceAfterDeltaCollapsesToAbsoluteSet(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SetBalance(addr, uint256.NewInt(42))
 
-	write, ok := tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "absolute set balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(42)) != 0 {
 		t.Fatalf("expected absolute set balance 42, got %v", balance)
 	}
@@ -982,10 +960,7 @@ func TestDeltaTxnStateDeltaAfterSetUpdatesAbsoluteSetInPlace(t *testing.T) {
 	tx.SetBalance(addr, uint256.NewInt(40))
 	tx.AddBalance(addr, uint256.NewInt(2))
 
-	write, ok := tx.WriteSet().Get(addr, BalanceKey())
-	if !ok {
-		t.Fatal("expected balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "updated absolute set balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(42)) != 0 {
 		t.Fatalf("expected in-place absolute set balance 42, got %v", balance)
 	}

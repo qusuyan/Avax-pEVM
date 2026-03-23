@@ -19,7 +19,7 @@ import (
 )
 
 type txExecutionData struct {
-	txState *parallel.DeltaTxnState
+	txState parallel.TxnState
 	err     error
 	gasUsed uint64
 	failed  bool
@@ -31,7 +31,7 @@ var txExecutionDataPool = sync.Pool{
 	},
 }
 
-func acquireTxExecutionData(txState *parallel.DeltaTxnState, gasUsed uint64, failed bool, err error) *txExecutionData {
+func acquireTxExecutionData(txState parallel.TxnState, gasUsed uint64, failed bool, err error) *txExecutionData {
 	data := txExecutionDataPool.Get().(*txExecutionData)
 	data.txState = txState
 	data.gasUsed = gasUsed
@@ -77,7 +77,8 @@ type stateProcessorBlockExecutorDriver struct {
 
 	evmByWorker []*vm.EVM
 
-	txStatePool sync.Pool
+	txStatePool    sync.Pool
+	txStateFactory parallel.TxnStateFactory
 }
 
 func newStateProcessorBlockExecutorDriver(
@@ -86,6 +87,7 @@ func newStateProcessorBlockExecutorDriver(
 	block *types.Block,
 	blockState parallel.BlockState,
 	vmCfg vm.Config,
+	txStateFactory parallel.TxnStateFactory,
 ) (*stateProcessorBlockExecutorDriver, error) {
 	header := block.Header()
 	signer := types.MakeSigner(config, header.Number, header.Time)
@@ -112,9 +114,13 @@ func newStateProcessorBlockExecutorDriver(
 		slots:           make([]txExecutionSlot, len(txs)),
 		evmByWorker:     make([]*vm.EVM, normalizeWorkerCount(vmCfg.ParallelExecutionWorkers)),
 		initialGasLimit: header.GasLimit,
+		txStateFactory:  txStateFactory,
+	}
+	if d.txStateFactory == nil {
+		d.txStateFactory = parallel.NewParallelDeltaTxnState
 	}
 	d.txStatePool.New = func() any {
-		return parallel.NewDeltaTxnState(blockState, common.Hash{}, 0, 0, 0)
+		return d.txStateFactory(blockState, common.Hash{}, 0, 0, 0)
 	}
 	d.initWorkerEVMs()
 	d.remainingGas.Store(header.GasLimit)
@@ -314,17 +320,17 @@ func normalizeWorkerCount(configured int) int {
 
 func (d *stateProcessorBlockExecutorDriver) initWorkerEVMs() {
 	// Use one lightweight placeholder tx-state to initialize worker-scoped EVMs.
-	placeholder := parallel.NewDeltaTxnState(d.blockState, common.Hash{}, 0, 0, 1)
+	placeholder := d.txStateFactory(d.blockState, common.Hash{}, 0, 0, 1)
 	for i := range d.evmByWorker {
 		d.evmByWorker[i] = vm.NewEVM(d.blockCtx, vm.TxContext{}, placeholder, d.config, d.vmCfg)
 	}
 }
 
-func (d *stateProcessorBlockExecutorDriver) acquireTxnState() *parallel.DeltaTxnState {
-	return d.txStatePool.Get().(*parallel.DeltaTxnState)
+func (d *stateProcessorBlockExecutorDriver) acquireTxnState() parallel.TxnState {
+	return d.txStatePool.Get().(parallel.TxnState)
 }
 
-func (d *stateProcessorBlockExecutorDriver) releaseTxnState(txState *parallel.DeltaTxnState) {
+func (d *stateProcessorBlockExecutorDriver) releaseTxnState(txState parallel.TxnState) {
 	if txState == nil {
 		return
 	}

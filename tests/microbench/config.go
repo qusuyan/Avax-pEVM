@@ -8,6 +8,10 @@ const defaultGasLimit = 300_000_000
 type OperationType int
 
 const (
+	// ReadOnly calls readSlots(keys): one cold SLOAD per key.
+	// Two txs conflict only when they read the same key of the same contract.
+	ReadOnly OperationType = iota
+
 	// WriteOnly calls writeSlots(keys, value): one cold SSTORE per key.
 	// Two txs conflict only when they write the same key of the same contract.
 	WriteOnly OperationType = iota
@@ -56,6 +60,9 @@ type Config struct {
 
 	// NumWorkers is the number of parallel execution workers (0 = serial).
 	NumWorkers int
+
+	// TxnStateType selects the type of speculative txn state used by parallel executors.
+	TxnStateType string
 
 	// StateScheme selects the trie storage backend. "" or SchemeHashDB uses
 	// the default Merkle-Patricia trie; SchemeFirewood uses Firewood.

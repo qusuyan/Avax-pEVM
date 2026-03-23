@@ -12,6 +12,8 @@ const (
 	ExecutorTypeSequentialValidate = "sequential-validate"
 )
 
+type Factory func(cfg Config) Executor
+
 type RunResult struct {
 	Receipts types.Receipts
 	Reexec   int64
@@ -37,6 +39,25 @@ type Driver interface {
 
 type Config struct {
 	Workers int
+}
+
+func NewSequentialExecutorFactory(Config) Executor {
+	return NewSequentialExecutor()
+}
+
+func NewSequentialValidateExecutorFactory(cfg Config) Executor {
+	return NewSequentialValidateExecutor(cfg)
+}
+
+func FactoryByType(executorType string) Factory {
+	switch executorType {
+	case ExecutorTypeSequentialValidate:
+		return NewSequentialValidateExecutorFactory
+	case ExecutorTypeSequential:
+		fallthrough
+	default:
+		return NewSequentialExecutorFactory
+	}
 }
 
 type TxIndexedError struct {

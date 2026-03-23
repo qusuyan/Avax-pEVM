@@ -12,6 +12,8 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/extstate"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	cparams "github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
 	"github.com/ava-labs/avalanchego/vms/evm/sync/customrawdb"
@@ -56,16 +58,22 @@ func TestMain(m *testing.M) {
 // Fixed: TxsPerBlock=20, NumBlocks=5.
 func BenchmarkParallelEVM(b *testing.B) {
 	type executorCase struct {
-		name    string
-		workers int // 0 = serial
+		name         string
+		workers      int    // 0 = serial
+		txnStateType string // only used for parallel executors; ignored otherwise
 	}
 	executors := []executorCase{
-		{"serial", 0},
-		{"parallel_w1", 1},
-		{"parallel_w2", 2},
-		{"parallel_w4", 4},
-		{"parallel_w6", 6},
-		{"parallel_w8", 8},
+		{"serial", 0, ""}, // serial execution with default (serial) txn state
+		{"parallel_w1_base", 1, parallel.TxnStateTypeBase},
+		{"parallel_w1_delta", 1, parallel.TxnStateTypeDelta},
+		{"parallel_w2_base", 2, parallel.TxnStateTypeBase},
+		{"parallel_w2_delta", 2, parallel.TxnStateTypeDelta},
+		{"parallel_w4_base", 4, parallel.TxnStateTypeBase},
+		{"parallel_w4_delta", 4, parallel.TxnStateTypeDelta},
+		{"parallel_w6_base", 6, parallel.TxnStateTypeBase},
+		{"parallel_w6_delta", 6, parallel.TxnStateTypeDelta},
+		{"parallel_w8_base", 8, parallel.TxnStateTypeBase},
+		{"parallel_w8_delta", 8, parallel.TxnStateTypeDelta},
 	}
 
 	type opCase struct {
@@ -73,12 +81,14 @@ func BenchmarkParallelEVM(b *testing.B) {
 		op   OperationType
 	}
 	operations := []opCase{
+		{"read", ReadOnly},
 		{"write", WriteOnly},
 		{"rw", ReadWrite},
 	}
 
-	zipfSVals := []float64{0.0, 0.5, 0.8, 1.0}
+	zipfSVals := []float64{0.0, 0.5, 1.0, 1.5, 2.0}
 	txPerBlock := []int{20, 60, 100}
+	numKeys := []int{1, 1000}
 
 	file, err := os.Create("benchmark_results.csv")
 	if err != nil {
@@ -95,39 +105,42 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"op", "zipf", "txs_per_block", "num_workers", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
+	header := []string{"op", "zipf", "num_keys", "txs_per_block", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
 
 	for _, op := range operations {
 		for _, zs := range zipfSVals {
-			// Skip configurations where keysPerTx > numKeys (no conflict
-			// spread possible; sampleKeys returns all keys anyway but the
-			// scenario is redundant).
-			for _, tpb := range txPerBlock {
-				baseCfg := Config{
-					NumContracts: 10000,
-					ZipfS:        zs,
-					NumKeys:      1000,
-					KeysPerTx:    5,
-					TxsPerBlock:  tpb,
-					NumBlocks:    200,
-					Operation:    op.op,
-					GasLimit:     defaultGasLimit,
-					StateScheme:  customrawdb.FirewoodScheme,
-				}
-				scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/txperblock_%d",
-					op.name, zs, tpb)
+			for _, nk := range numKeys {
+				// Skip configurations where keysPerTx > numKeys (no conflict
+				// spread possible; sampleKeys returns all keys anyway but the
+				// scenario is redundant).
+				for _, tpb := range txPerBlock {
+					baseCfg := Config{
+						NumContracts: 10000,
+						ZipfS:        zs,
+						NumKeys:      nk,
+						KeysPerTx:    5,
+						TxsPerBlock:  tpb,
+						NumBlocks:    200,
+						Operation:    op.op,
+						GasLimit:     defaultGasLimit,
+						StateScheme:  customrawdb.FirewoodScheme,
+					}
+					scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/numkeys_%d/txperblock_%d",
+						op.name, zs, nk, tpb)
 
-				for _, exec := range executors {
-					exec := exec
-					cfg := baseCfg
-					cfg.NumWorkers = exec.workers
+					for _, exec := range executors {
+						exec := exec
+						cfg := baseCfg
+						cfg.NumWorkers = exec.workers
+						cfg.TxnStateType = exec.txnStateType
 
-					b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
-						runBenchmark(b, cfg, op.name, writer)
-					})
+						b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
+							runBenchmark(b, cfg, op.name, writer)
+						})
+					}
 				}
 			}
 		}
@@ -208,8 +221,10 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	if err := writer.Write([]string{
 		opName,
 		strconv.FormatFloat(cfg.ZipfS, 'f', 1, 64),
+		strconv.Itoa(cfg.NumKeys),
 		strconv.Itoa(cfg.TxsPerBlock),
 		strconv.Itoa(cfg.NumWorkers),
+		cfg.TxnStateType,
 		strconv.FormatInt(latencyPerOp, 10),
 		strconv.FormatFloat(execTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(validationTime/1e6, 'f', 3, 64),
@@ -321,7 +336,8 @@ func buildVMConfig(cfg Config) vm.Config {
 		return vm.Config{} // default serial executor
 	}
 	return vm.Config{
-		ParallelExecutionType:    "sequential-validate",
+		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory),
 		ParallelExecutionWorkers: cfg.NumWorkers,
+		ParallelTxnStateType:     parallel.TxnStateFactoryByType(cfg.TxnStateType),
 	}
 }

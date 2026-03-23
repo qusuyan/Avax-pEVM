@@ -40,7 +40,7 @@ func TestCreateExisting(t *testing.T) {
 	state_key := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
 	state_value := common.HexToHash("0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")
 	// Txn 0 creates then destructs an account, then Txn 1 creates the same account - it should inherit the balance from Txn 0's creation
-	txnState0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	txnState0 := NewBaseTxnState(blockState, txnHash0, 0, 0, 1)
 	txnState0.CreateAccount(addr)
 	txnState0.SetBalance(addr, balance)
 	txnState0.SetState(addr, state_key, state_value)
@@ -48,7 +48,7 @@ func TestCreateExisting(t *testing.T) {
 		t.Fatalf("failed to commit txn 0: %v", err)
 	}
 
-	txnState1 := NewTxnState(blockState, txnHash1, 1, 0, 1)
+	txnState1 := NewBaseTxnState(blockState, txnHash1, 1, 0, 1)
 	txnState1.CreateAccount(addr)
 	if actual := txnState1.GetBalance(addr); actual.Cmp(balance) != 0 {
 		t.Fatalf("unexpected balance for recreated account: got %s, want %s", actual, balance)
@@ -76,7 +76,7 @@ func TestWriteToDestructedAccountShouldNotRecreate(t *testing.T) {
 	state_key := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
 	state_value := common.HexToHash("0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890")
 	// Txn 0 destructs an account then writes to it - the account should not be recreated and the write should be ignored
-	txnState0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	txnState0 := NewBaseTxnState(blockState, txnHash0, 0, 0, 1)
 	txnState0.CreateAccount(addr)
 	txnState0.SetBalance(addr, balance1)
 	txnState0.SelfDestruct(addr)
@@ -123,7 +123,7 @@ func TestWriteBackSkipsNonBalanceWritesForDestructedAccount(t *testing.T) {
 
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
 
-	tx0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	tx0 := NewBaseTxnState(blockState, txnHash0, 0, 0, 1)
 	tx0.SetCode(addr, code)
 	tx0.SetState(addr, slot, slotValue)
 	tx0.SetNonce(addr, 9)
@@ -131,7 +131,7 @@ func TestWriteBackSkipsNonBalanceWritesForDestructedAccount(t *testing.T) {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
-	tx1 := NewTxnState(blockState, txnHash1, 1, 0, 1)
+	tx1 := NewBaseTxnState(blockState, txnHash1, 1, 0, 1)
 	tx1.SelfDestruct(addr)
 	if err := tx1.CommitTxn(); err != nil {
 		t.Fatalf("failed to commit tx1: %v", err)
@@ -186,20 +186,20 @@ func TestRecreatedAccountReadsDoNotLeakBaselineState(t *testing.T) {
 	txnHashes := []common.Hash{txnHash0, txnHash1, txnHash2}
 	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1)
 
-	tx0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	tx0 := NewBaseTxnState(blockState, txnHash0, 0, 0, 1)
 	tx0.SelfDestruct(addr)
 	if err := tx0.CommitTxn(); err != nil {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
-	tx1 := NewTxnState(blockState, txnHash1, 1, 0, 1)
+	tx1 := NewBaseTxnState(blockState, txnHash1, 1, 0, 1)
 	tx1.CreateAccount(addr)
 	tx1.SetBalance(addr, uint256.NewInt(5))
 	if err := tx1.CommitTxn(); err != nil {
 		t.Fatalf("failed to commit tx1: %v", err)
 	}
 
-	tx2 := NewTxnState(blockState, txnHash2, 2, 0, 1)
+	tx2 := NewBaseTxnState(blockState, txnHash2, 2, 0, 1)
 	if got := tx2.GetNonce(addr); got != 0 {
 		t.Fatalf("unexpected nonce leaked from baseline: got %d want 0", got)
 	}
@@ -230,14 +230,14 @@ func TestValidateReadSetDetectsSpeculativeCreatedAccountReads(t *testing.T) {
 	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55}
 
 	// Simulate speculative execution of tx1 against an address that does not yet exist.
-	tx1 := NewTxnState(blockState, txnHash1, 1, 1, 1)
+	tx1 := NewBaseTxnState(blockState, txnHash1, 1, 1, 1)
 	tx1.CreateAccount(addr)
 	if got := tx1.GetCodeHash(addr); got != types.EmptyCodeHash {
 		t.Fatalf("unexpected speculative code hash: got %s want %s", got, types.EmptyCodeHash)
 	}
 
 	// Canonical tx0 then creates and populates the same address before tx1 validates.
-	tx0 := NewTxnState(blockState, txnHash0, 0, 0, 1)
+	tx0 := NewBaseTxnState(blockState, txnHash0, 0, 0, 1)
 	tx0.CreateAccount(addr)
 	tx0.SetCode(addr, code)
 	if err := tx0.CommitTxn(); err != nil {

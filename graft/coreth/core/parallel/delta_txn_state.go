@@ -5,19 +5,16 @@ import (
 
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
-	"github.com/ava-labs/libevm/core/vm"
 	"github.com/holiman/uint256"
 )
 
 type DeltaTxnState struct {
-	*TxnState
+	*BaseTxnState
 }
-
-var _ vm.StateDB = (*DeltaTxnState)(nil)
 
 func NewDeltaTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) *DeltaTxnState {
 	return &DeltaTxnState{
-		TxnState: NewTxnState(base, txHash, txIndex, workerID, nonce),
+		BaseTxnState: NewBaseTxnState(base, txHash, txIndex, workerID, nonce),
 	}
 }
 
@@ -120,3 +117,5 @@ func (t *DeltaTxnState) mergeBalanceDelta(addr common.Address, negative bool, am
 	t.recordWriteUndo(addr, key)
 	t.writeSet.Set(addr, key, &StateObjectValue{balance: incomingWrite})
 }
+
+var _ TxnState = (*DeltaTxnState)(nil)

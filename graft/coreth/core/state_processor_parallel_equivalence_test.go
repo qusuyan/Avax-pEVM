@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/upgrade"
 	"github.com/ava-labs/libevm/common"
@@ -104,7 +105,7 @@ func TestStateProcessorParallelExecutorEquivalenceMultiWorker(t *testing.T) {
 	}
 
 	baseline := runMixedOpsBlock(t, alloc, txs, senders, receivers, logContract, storeContract, vm.Config{
-		ParallelExecutionType: "sequential",
+		ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialExecutorFactory),
 	})
 	if baseline.LogCodeSize == 0 || baseline.StoreCodeSize == 0 {
 		t.Fatalf("expected predeployed contracts to keep non-zero code size")
@@ -126,7 +127,7 @@ func TestStateProcessorParallelExecutorEquivalenceMultiWorker(t *testing.T) {
 		t.Run("workers_"+big.NewInt(int64(workers)).String(), func(t *testing.T) {
 			for i := 0; i < 5; i++ {
 				got := runMixedOpsBlock(t, alloc, txs, senders, receivers, logContract, storeContract, vm.Config{
-					ParallelExecutionType:    "sequential-validate",
+					ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory),
 					ParallelExecutionWorkers: workers,
 				})
 				assertRunEquivalent(t, baseline, got)
@@ -143,8 +144,8 @@ func TestStateProcessorProcessFinalizesAcrossExecutionModes(t *testing.T) {
 		vmCfg vm.Config
 	}{
 		{name: "serial", vmCfg: vm.Config{}},
-		{name: "parallel-sequential", vmCfg: vm.Config{ParallelExecutionType: "sequential"}},
-		{name: "parallel-sequential-validate", vmCfg: vm.Config{ParallelExecutionType: "sequential-validate", ParallelExecutionWorkers: 2}},
+		{name: "parallel-sequential", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialExecutorFactory)}},
+		{name: "parallel-sequential-validate", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			finalizeCalls := 0

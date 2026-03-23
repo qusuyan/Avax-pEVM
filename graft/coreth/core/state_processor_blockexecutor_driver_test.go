@@ -121,6 +121,10 @@ func makeSignedLegacyTx(t *testing.T, key *ecdsa.PrivateKey, signer types.Signer
 }
 
 func newDriverTestSetup(t *testing.T, gasLimit uint64, alloc types.GenesisAlloc, txs types.Transactions, vmCfg vm.Config) (*BlockChain, *stateProcessorBlockExecutorDriver, *state.StateDB) {
+	return newDriverTestSetupWithTxnStateFactory(t, gasLimit, alloc, txs, vmCfg, parallel.NewParallelDeltaTxnState)
+}
+
+func newDriverTestSetupWithTxnStateFactory(t *testing.T, gasLimit uint64, alloc types.GenesisAlloc, txs types.Transactions, vmCfg vm.Config, txStateFactory parallel.TxnStateFactory) (*BlockChain, *stateProcessorBlockExecutorDriver, *state.StateDB) {
 	t.Helper()
 	cfg := *params.TestChainConfig
 	config := &cfg
@@ -164,7 +168,7 @@ func newDriverTestSetup(t *testing.T, gasLimit uint64, alloc types.GenesisAlloc,
 		workerCount = 1
 	}
 	blockState := parallel.NewStateDBLastWriterBlockState(statedb, txHashes, workerCount)
-	driver, err := newStateProcessorBlockExecutorDriver(config, blockchain, block, blockState, vmCfg)
+	driver, err := newStateProcessorBlockExecutorDriver(config, blockchain, block, blockState, vmCfg, txStateFactory)
 	if err != nil {
 		t.Fatalf("failed to create driver: %v", err)
 	}
@@ -178,7 +182,8 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 	receiver := common.HexToAddress("0x1111111111111111111111111111111111111111")
 
 	alloc := types.GenesisAlloc{
-		sender: {Balance: big.NewInt(9_000_000_000_000_000_000)},
+		sender:   {Balance: big.NewInt(9_000_000_000_000_000_000)},
+		receiver: {Balance: big.NewInt(5)},
 	}
 
 	cfg := *params.TestChainConfig
@@ -521,6 +526,42 @@ func TestStateProcessorBlockExecutorDriverReusesTxnStateAcrossSequentialExecute(
 	if secondExecution.txState != firstTxState {
 		t.Fatalf("expected TxnState instance to be reused across sequential executes")
 	}
+}
+
+func TestStateProcessorBlockExecutorDriverAcceptsPlainTxnState(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	receiver := sender
+
+	alloc := types.GenesisAlloc{
+		sender: {Balance: big.NewInt(9_000_000_000_000_000_000)},
+	}
+
+	cfg := *params.TestChainConfig
+	signer := types.MakeSigner(&cfg, big.NewInt(1), 1)
+	tx := makeSignedLegacyTx(t, key, signer, 0, receiver, 21000)
+
+	blockchain, driver, _ := newDriverTestSetupWithTxnStateFactory(t, 1_000_000, alloc, types.Transactions{tx}, vm.Config{ParallelExecutionWorkers: 1}, parallel.NewParallelTxnState)
+	defer blockchain.Stop()
+
+	if len(driver.evmByWorker) != 1 || driver.evmByWorker[0] == nil {
+		t.Fatalf("expected worker EVM to be initialized with plain TxnState placeholder")
+	}
+
+	txState := driver.acquireTxnState()
+	if txState == nil {
+		t.Fatalf("expected pooled txn state")
+	}
+	if _, ok := txState.(*parallel.BaseTxnState); !ok {
+		t.Fatalf("expected plain BaseTxnState from pool, got %T", txState)
+	}
+	driver.releaseTxnState(txState)
+
+	reused := driver.acquireTxnState()
+	if reused != txState {
+		t.Fatalf("expected plain TxnState instance to be reused from pool")
+	}
+	driver.releaseTxnState(reused)
 }
 
 func TestStateProcessorBlockExecutorDriverCreatesOneEVMPerWorker(t *testing.T) {

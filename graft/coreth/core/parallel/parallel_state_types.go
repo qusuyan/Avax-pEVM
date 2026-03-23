@@ -225,6 +225,15 @@ func (v StateObjectValue) Extra() (*types.StateAccountExtra, bool) {
 	return v.extra, true
 }
 
+func (v StateObjectValue) IsEmpty() bool {
+	return v.balance == nil &&
+		v.nonce == nil &&
+		v.codeHash == nil &&
+		v.code == nil &&
+		v.storage == nil &&
+		v.extra == nil
+}
+
 type AccountLifecycle uint8
 
 const (

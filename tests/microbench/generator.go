@@ -2,6 +2,7 @@ package microbench
 
 import (
 	"crypto/ecdsa"
+	"fmt"
 	"math"
 	"math/big"
 	"math/rand/v2"
@@ -269,7 +270,11 @@ func packCalldata(parsedABI abi.ABI, cfg Config, keyIDs []int) ([]byte, error) {
 	switch cfg.Operation {
 	case ReadWrite:
 		return parsedABI.Pack("incrementSlots", bigKeys, big.NewInt(1))
-	default: // WriteOnly
+	case ReadOnly:
+		return parsedABI.Pack("readSlots", bigKeys)
+	case WriteOnly: // WriteOnly
 		return parsedABI.Pack("writeSlots", bigKeys, big.NewInt(1))
+	default:
+		return nil, fmt.Errorf("invalid operation type: %d", cfg.Operation)
 	}
 }

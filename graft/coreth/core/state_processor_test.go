@@ -34,6 +34,8 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/params/extras"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customheader"
@@ -58,19 +60,85 @@ import (
 
 func u64(val uint64) *uint64 { return &val }
 
+func TestResolveParallelTxnStateFactory(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cfg   vm.Config
+		check func(t *testing.T, factory parallel.TxnStateFactory)
+	}{
+		{
+			name: "default-delta",
+			cfg:  vm.Config{},
+			check: func(t *testing.T, factory parallel.TxnStateFactory) {
+				t.Helper()
+				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.DeltaTxnState); !ok {
+					t.Fatalf("expected DeltaTxnState factory by default")
+				}
+			},
+		},
+		{
+			name: "explicit-delta",
+			cfg:  vm.Config{ParallelTxnStateType: parallel.TxnStateFactory(parallel.NewParallelDeltaTxnState)},
+			check: func(t *testing.T, factory parallel.TxnStateFactory) {
+				t.Helper()
+				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.DeltaTxnState); !ok {
+					t.Fatalf("expected DeltaTxnState factory for delta config")
+				}
+			},
+		},
+		{
+			name: "explicit-base",
+			cfg:  vm.Config{ParallelTxnStateType: parallel.TxnStateFactory(parallel.NewParallelTxnState)},
+			check: func(t *testing.T, factory parallel.TxnStateFactory) {
+				t.Helper()
+				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.BaseTxnState); !ok {
+					t.Fatalf("expected BaseTxnState factory for base config")
+				}
+			},
+		},
+		{
+			name: "invalid-falls-back-to-delta",
+			cfg:  vm.Config{ParallelTxnStateType: 123},
+			check: func(t *testing.T, factory parallel.TxnStateFactory) {
+				t.Helper()
+				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.DeltaTxnState); !ok {
+					t.Fatalf("expected DeltaTxnState fallback for invalid config")
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.check(t, resolveParallelTxnStateFactory(tc.cfg))
+		})
+	}
+}
+
+func TestResolveParallelExecutionFactory(t *testing.T) {
+	if got := resolveParallelExecutionFactory(vm.Config{}); got != nil {
+		t.Fatalf("expected nil executor factory by default")
+	}
+	if got := resolveParallelExecutionFactory(vm.Config{ParallelExecutionType: 123}); got != nil {
+		t.Fatalf("expected nil executor factory for invalid type")
+	}
+	factory := blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory)
+	if got := resolveParallelExecutionFactory(vm.Config{ParallelExecutionType: factory}); got == nil {
+		t.Fatalf("expected configured executor factory to be returned")
+	}
+}
+
 func TestStateProcessorErrors(t *testing.T) {
-	testStateProcessorErrors(t, "sequential")
+	testStateProcessorErrors(t, blockexecutor.NewSequentialExecutorFactory)
 }
 
 func TestStateProcessorErrorsParallel(t *testing.T) {
-	testStateProcessorErrors(t, "sequential-validate")
+	testStateProcessorErrors(t, blockexecutor.NewSequentialValidateExecutorFactory)
 }
 
 // TestStateProcessorErrors tests the output from the 'core' errors
 // as defined in core/error.go. These errors are generated when the
 // blockchain imports bad blocks, meaning blocks which have valid headers but
 // contain invalid transactions
-func testStateProcessorErrors(t *testing.T, executorType string) {
+func testStateProcessorErrors(t *testing.T, executorFactory blockexecutor.Factory) {
 	cpcfg := *params.TestChainConfig
 	config := &cpcfg
 	config.ShanghaiTime = u64(0)
@@ -138,7 +206,7 @@ func testStateProcessorErrors(t *testing.T, executorType string) {
 				GasLimit: cortina.GasLimit,
 			}
 			// FullFaker used to skip header verification that enforces no blobs.
-			blockchain, _  = NewBlockChain(db, DefaultCacheConfig, gspec, dummy.NewFullFaker(), vm.Config{ParallelExecutionType: executorType}, common.Hash{}, false)
+			blockchain, _  = NewBlockChain(db, DefaultCacheConfig, gspec, dummy.NewFullFaker(), vm.Config{ParallelExecutionType: executorFactory}, common.Hash{}, false)
 			tooBigInitCode = [ethparams.MaxInitCodeSize + 1]byte{}
 		)
 
@@ -304,7 +372,7 @@ func testStateProcessorErrors(t *testing.T, executorType string) {
 				},
 				GasLimit: ap1.GasLimit,
 			}
-			blockchain, _ = NewBlockChain(db, DefaultCacheConfig, gspec, dummy.NewCoinbaseFaker(), vm.Config{ParallelExecutionType: executorType}, common.Hash{}, false)
+			blockchain, _ = NewBlockChain(db, DefaultCacheConfig, gspec, dummy.NewCoinbaseFaker(), vm.Config{ParallelExecutionType: executorFactory}, common.Hash{}, false)
 		)
 		defer blockchain.Stop()
 		for i, tt := range []struct {
@@ -344,7 +412,7 @@ func testStateProcessorErrors(t *testing.T, executorType string) {
 				},
 				GasLimit: cortina.GasLimit,
 			}
-			blockchain, _ = NewBlockChain(db, DefaultCacheConfig, gspec, dummy.NewCoinbaseFaker(), vm.Config{ParallelExecutionType: executorType}, common.Hash{}, false)
+			blockchain, _ = NewBlockChain(db, DefaultCacheConfig, gspec, dummy.NewCoinbaseFaker(), vm.Config{ParallelExecutionType: executorFactory}, common.Hash{}, false)
 		)
 		defer blockchain.Stop()
 		for i, tt := range []struct {

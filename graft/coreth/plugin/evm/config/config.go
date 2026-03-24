@@ -52,11 +52,14 @@ type Config struct {
 	RPCTxFeeCap float64 `json:"rpc-tx-fee-cap"`
 
 	// Cache settings
-	TrieCleanCache            int `json:"trie-clean-cache"`            // Size of the trie clean cache (MB)
-	TrieDirtyCache            int `json:"trie-dirty-cache"`            // Size of the trie dirty cache (MB)
-	TrieDirtyCommitTarget     int `json:"trie-dirty-commit-target"`    // Memory limit to target in the dirty cache before performing a commit (MB)
-	TriePrefetcherParallelism int `json:"trie-prefetcher-parallelism"` // Max concurrent disk reads trie prefetcher should perform at once
-	SnapshotCache             int `json:"snapshot-cache"`              // Size of the snapshot disk layer clean cache (MB)
+	TrieCleanCache            int    `json:"trie-clean-cache"`            // Size of the trie clean cache (MB)
+	TrieDirtyCache            int    `json:"trie-dirty-cache"`            // Size of the trie dirty cache (MB)
+	TrieDirtyCommitTarget     int    `json:"trie-dirty-commit-target"`    // Memory limit to target in the dirty cache before performing a commit (MB)
+	TriePrefetcherParallelism int    `json:"trie-prefetcher-parallelism"` // Max concurrent disk reads trie prefetcher should perform at once
+	ParallelExecutionWorkers  int    `json:"parallel-execution-workers"`  // Worker count for parallel tx execution (0 means runtime default).
+	ParallelExecutionType     string `json:"parallel-execution-type"`     // Executor implementation to use in parallel mode.
+	ParallelTxnStateType      string `json:"parallel-txn-state-type"`     // TxnState implementation to use in parallel mode.
+	SnapshotCache             int    `json:"snapshot-cache"`              // Size of the snapshot disk layer clean cache (MB)
 
 	// Eth Settings
 	Preimages      bool `json:"preimages-enabled"`

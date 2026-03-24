@@ -144,7 +144,10 @@ func init() {
 	maps.Copy(labels, customLabels)
 
 	// Set the config from the predefined configs and add to custom labels for the job.
-	configBytesArg, err = resolvePredefinedConfig(configNameArg)
+	baseConfigMap := map[string]any{
+		"parallel-execution-workers": parallelWorkersArg,
+	}
+	configBytesArg, err = resolvePredefinedConfig(configNameArg, baseConfigMap)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid config name %q: %v. Valid options include %s.\n", configNameArg, err, predefinedConfigOptionsStr)
 		os.Exit(1)
@@ -155,9 +158,8 @@ func init() {
 	labels["runner"] = runnerTypeArg
 }
 
-func resolvePredefinedConfig(configName string) ([]byte, error) {
+func resolvePredefinedConfig(configName string, base map[string]any) ([]byte, error) {
 	parts := strings.Split(configName, "+")
-	merged := make(map[string]any)
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -171,9 +173,10 @@ func resolvePredefinedConfig(configName string) ([]byte, error) {
 		if err := json.Unmarshal([]byte(configStr), &fragment); err != nil {
 			return nil, fmt.Errorf("failed to decode preset %q: %w", part, err)
 		}
-		maps.Copy(merged, fragment)
+		maps.Copy(base, fragment)
 	}
-	configBytes, err := json.Marshal(merged)
+
+	configBytes, err := json.Marshal(base)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode merged config: %w", err)
 	}

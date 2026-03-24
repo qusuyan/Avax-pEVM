@@ -4,7 +4,7 @@ Last updated: 2026-03-11
 
 ## Location
 
-This note now lives under `doc/coreth/`. The related implementation is
+This note now lives under `doc/done/`. The related implementation is
 primarily in:
 
 - `graft/coreth/core/parallel/parallel_state_types.go`

@@ -1,13 +1,17 @@
 package parallel
 
 import (
+	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
+	"github.com/ava-labs/libevm/crypto"
 	"github.com/ava-labs/libevm/libevm/stateconf"
+	"github.com/ava-labs/libevm/params"
 	"github.com/holiman/uint256"
 )
 
@@ -21,7 +25,8 @@ func (transformTestHooks) TransformStateKey(_ common.Address, key common.Hash) c
 }
 
 type recordingBlockState struct {
-	lastReadKey StateObjectKey
+	lastReadAddr common.Address
+	lastReadKey  AccountFieldKey
 }
 
 type balanceRecordingBlockState struct {
@@ -35,16 +40,17 @@ type changingStorageBlockState struct {
 	slot      common.Hash
 }
 
-func (b *recordingBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return true, COMMITTED_VERSION, nil
+func (b *recordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *recordingBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+	b.lastReadAddr = addr
 	b.lastReadKey = key
 	if key.Kind == StateObjectStorage {
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x99")), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(key, 0)
+	return (&testBlockState{}).Read(addr, key, 0)
 }
 
 func (b *recordingBlockState) Logs() []*types.Log { return nil }
@@ -63,16 +69,16 @@ func (b *recordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOpt
 	return common.Hash{}, nil
 }
 
-func (b *balanceRecordingBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return true, COMMITTED_VERSION, nil
+func (b *balanceRecordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *balanceRecordingBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
 	if key.Kind == StateObjectBalance {
 		b.readCount++
 		return &VersionedValue{Value: NewBalanceSetValue(b.balance), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(key, 0)
+	return (&testBlockState{}).Read(addr, key, 0)
 }
 
 func (b *balanceRecordingBlockState) Logs() []*types.Log { return nil }
@@ -91,19 +97,19 @@ func (b *balanceRecordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCo
 	return common.Hash{}, nil
 }
 
-func (b *changingStorageBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return true, COMMITTED_VERSION, nil
+func (b *changingStorageBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *changingStorageBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
-	if key.Kind == StateObjectStorage && key.Address == b.addr && key.Slot == b.slot {
+func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+	if key.Kind == StateObjectStorage && addr == b.addr && key.Slot == b.slot {
 		b.readCount++
 		if b.readCount == 1 {
 			return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x1")), Version: COMMITTED_VERSION}, nil
 		}
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x2")), Version: 1}, nil
 	}
-	return (&testBlockState{}).Read(key, 0)
+	return (&testBlockState{}).Read(addr, key, 0)
 }
 
 func (b *changingStorageBlockState) Logs() []*types.Log { return nil }
@@ -122,11 +128,11 @@ func (b *changingStorageBlockState) Commit(uint64, bool, ...stateconf.StateDBCom
 	return common.Hash{}, nil
 }
 
-func (testBlockState) Exists(common.Address, int) (bool, ObjectVersion, error) {
-	return false, COMMITTED_VERSION, nil
+func (testBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+	return &VersionedExistence{Exists: false, Version: COMMITTED_VERSION}, nil
 }
 
-func (testBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{Value: NewBalanceValue(uint256.NewInt(0)), Version: COMMITTED_VERSION}, nil
@@ -163,8 +169,16 @@ func (testBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (co
 	return common.Hash{}, nil
 }
 
+func requireWriteSetValue(t *testing.T, write *StateObjectValue, label string) *StateObjectValue {
+	t.Helper()
+	if write == nil {
+		t.Fatalf("expected %s to be present", label)
+	}
+	return write
+}
+
 func TestTxnStateReadOwnWrites(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	slot2 := common.HexToHash("0x3")
@@ -190,14 +204,68 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 	if got := tx.GetCodeSize(addr); got != 2 {
 		t.Fatalf("unexpected code size: %d", got)
 	}
-	if len(tx.readSet.objectVersions) != 0 {
-		t.Fatalf("expected no base reads when reading own writes, got %d", len(tx.readSet.objectVersions))
+	if accountReads, ok := tx.readSet.accounts[addr]; ok && accountReads.ObjectCount() != 0 {
+		t.Fatalf("expected no base object reads when reading own writes, got %d", accountReads.ObjectCount())
 	}
-	if _, ok := tx.writeSet.Get(StorageKey(addr, slot)); !ok {
+	if tx.writeSet.Get(addr, StorageKey(slot)) == nil {
 		t.Fatalf("expected first storage slot write to be tracked in writeSet")
 	}
-	if _, ok := tx.writeSet.Get(StorageKey(addr, slot2)); !ok {
+	if tx.writeSet.Get(addr, StorageKey(slot2)) == nil {
 		t.Fatalf("expected second storage slot write to be tracked in writeSet")
+	}
+}
+
+func TestTxnStateLazilyAllocatesAndReusesPerTxContainers(t *testing.T) {
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	if tx.preimage != nil {
+		t.Fatalf("expected preimages to be allocated lazily")
+	}
+	if tx.accessList != nil {
+		t.Fatalf("expected access list to be allocated lazily")
+	}
+	if tx.transient != nil {
+		t.Fatalf("expected transient storage to be allocated lazily")
+	}
+
+	tx.AddPreimage(common.HexToHash("0x1"), []byte{0x1})
+	if tx.preimage == nil {
+		t.Fatalf("expected AddPreimage to allocate the preimage map")
+	}
+
+	rules := params.Rules{IsBerlin: true}
+	sender := common.HexToAddress("0x100")
+	dst := common.HexToAddress("0x200")
+	precompile := common.HexToAddress("0x300")
+	slot := common.HexToHash("0x400")
+	tx.Prepare(rules, sender, common.Address{}, &dst, []common.Address{precompile}, types.AccessList{
+		{Address: dst, StorageKeys: []common.Hash{slot}},
+	})
+	firstAccessList := tx.accessList
+	if firstAccessList == nil {
+		t.Fatalf("expected Prepare to allocate the access list")
+	}
+	if !firstAccessList.ContainsAddress(sender) || !firstAccessList.ContainsAddress(dst) || !firstAccessList.ContainsAddress(precompile) {
+		t.Fatalf("expected Prepare to populate the warmed addresses")
+	}
+	if _, present := firstAccessList.Contains(dst, slot); !present {
+		t.Fatalf("expected Prepare to warm the configured storage slot")
+	}
+
+	tx.SetTransientState(sender, common.HexToHash("0x1"), common.HexToHash("0x2"))
+	if tx.transient == nil {
+		t.Fatalf("expected SetTransientState to allocate transient storage")
+	}
+	firstTransientPtr := reflect.ValueOf(tx.transient).Pointer()
+
+	tx.Prepare(rules, sender, common.Address{}, &dst, nil, nil)
+	if tx.accessList != firstAccessList {
+		t.Fatalf("expected Prepare to reuse the existing access list allocation")
+	}
+	if reflect.ValueOf(tx.transient).Pointer() != firstTransientPtr {
+		t.Fatalf("expected Prepare to reuse the existing transient storage allocation")
+	}
+	if got := tx.GetTransientState(sender, common.HexToHash("0x1")); got != (common.Hash{}) {
+		t.Fatalf("expected Prepare to clear transient storage, got %s", got)
 	}
 }
 
@@ -205,35 +273,36 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	base := &changingStorageBlockState{addr: addr, slot: slot}
-	tx := NewTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
 
 	first := tx.GetCommittedState(addr, slot)
 	if first != common.HexToHash("0x1") {
 		t.Fatalf("unexpected first committed state: %s", first)
 	}
+	// committed value have changed but txn will ignore it and return the same value read the first time
 	second := tx.GetCommittedState(addr, slot)
-	if second != common.HexToHash("0x2") {
+	if second != common.HexToHash("0x1") {
 		t.Fatalf("unexpected second committed state: %s", second)
 	}
 
-	recordedVersion, ok := tx.ReadSet().objectVersions[StorageKey(addr, slot)]
-	if !ok {
+	recordedValue := tx.ReadSet().GetObjectVersionCache(addr, StorageKey(slot))
+	if recordedValue == nil || *recordedValue == nil {
 		t.Fatalf("expected read set version to be recorded")
 	}
-	if recordedVersion != COMMITTED_VERSION {
-		t.Fatalf("expected original version to remain recorded, got %d", recordedVersion)
+	if storageValue, ok := (*recordedValue).Value.Storage(); !ok || storageValue != common.HexToHash("0x1") {
+		t.Fatalf("expected original value to remain recorded, got %s", storageValue)
 	}
 }
 
 func TestTxnStateValidatePhase1AlwaysTrue(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1"), 1, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1"), 1, 0, 0)
 	if !tx.Validate() {
 		t.Fatalf("expected Validate() to return true in phase-1 direct wrapper")
 	}
 }
 
 func TestTxnStateLifecycleLastOpWins(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x2"), 3, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2"), 3, 0, 0)
 	addr := common.HexToAddress("0xdef")
 
 	tx.SelfDestruct(addr)
@@ -260,7 +329,7 @@ func TestTxnStateStorageCanonicalization(t *testing.T) {
 	defer state.TestOnlyClearRegisteredExtras()
 	state.RegisterExtras(transformTestHooks{})
 
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	value := common.HexToHash("0x55")
@@ -268,14 +337,12 @@ func TestTxnStateStorageCanonicalization(t *testing.T) {
 
 	tx.SetState(addr, slot, value)
 
-	if _, ok := tx.writeSet.Get(StorageKey(addr, slot)); ok {
-		t.Fatalf("expected raw slot key to not be present in writeset")
+	rawSlot := requireWriteSetValue(t, tx.writeSet.Get(addr, StorageKey(slot)), "raw storage slot write")
+	if rawData, ok := rawSlot.Storage(); !ok || (rawData != common.Hash{}) {
+		t.Fatalf("SetState should create new account and overwrite all previous states, so the get should return a default storage value")
 	}
 
-	write, ok := tx.writeSet.Entries()[StorageKey(addr, transformedSlot)]
-	if !ok {
-		t.Fatalf("expected transformed slot key to be present in writeset")
-	}
+	write := requireWriteSetValue(t, tx.writeSet.Get(addr, StorageKey(transformedSlot)), "transformed storage slot write")
 	if storedValue, ok := write.Storage(); !ok || storedValue != value {
 		t.Fatalf("unexpected stored value: %s", storedValue)
 	}
@@ -287,7 +354,7 @@ func TestTxnStateStorageReadUsesCanonicalizedKey(t *testing.T) {
 	state.RegisterExtras(transformTestHooks{})
 
 	base := &recordingBlockState{}
-	tx := NewTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	transformedSlot := state.TransformStateKey(addr, slot)
@@ -296,36 +363,36 @@ func TestTxnStateStorageReadUsesCanonicalizedKey(t *testing.T) {
 	if got != common.HexToHash("0x99") {
 		t.Fatalf("unexpected storage value: %s", got)
 	}
-	if base.lastReadKey != StorageKey(addr, transformedSlot) {
-		t.Fatalf("expected transformed key %v, got %v", StorageKey(addr, transformedSlot), base.lastReadKey)
+	if base.lastReadAddr != addr || base.lastReadKey != StorageKey(transformedSlot) {
+		t.Fatalf("expected transformed read (%v, %v), got (%v, %v)", addr, StorageKey(transformedSlot), base.lastReadAddr, base.lastReadKey)
 	}
 }
 
-func TestTxnStateSnapshotDirtyBitAndIndices(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+func TestTxnStateSnapshotIndices(t *testing.T) {
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 
-	if snap := tx.Snapshot(); snap != 0 {
-		t.Fatalf("expected empty snapshot index 0, got %d", snap)
+	if snap := tx.Snapshot(); snap != 1 {
+		t.Fatalf("expected first snapshot index 1, got %d", snap)
 	}
 
 	tx.SetBalance(addr, uint256.NewInt(1))
-	if snap := tx.Snapshot(); snap != 1 {
-		t.Fatalf("expected first dirty snapshot index 1, got %d", snap)
+	if snap := tx.Snapshot(); snap != 2 {
+		t.Fatalf("expected second snapshot index 2, got %d", snap)
 	}
 
-	if snap := tx.Snapshot(); snap != 1 {
-		t.Fatalf("expected unchanged snapshot index 1, got %d", snap)
+	if snap := tx.Snapshot(); snap != 3 {
+		t.Fatalf("expected third snapshot index 3, got %d", snap)
 	}
 
 	tx.SetNonce(addr, 2)
-	if snap := tx.Snapshot(); snap != 2 {
-		t.Fatalf("expected second dirty snapshot index 2, got %d", snap)
+	if snap := tx.Snapshot(); snap != 4 {
+		t.Fatalf("expected fourth snapshot index 4, got %d", snap)
 	}
 }
 
 func TestTxnStateRevertToSnapshotRestoresWriteSetAndTxnLocalData(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1111"), 7, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1111"), 7, 0, 0)
 	addr := common.HexToAddress("0xabcd")
 	slot := common.HexToHash("0x1")
 	log1 := &types.Log{Address: addr}
@@ -385,8 +452,203 @@ func TestTxnStateRevertToSnapshotRestoresWriteSetAndTxnLocalData(t *testing.T) {
 	}
 }
 
+func TestTxnStateRevertToSnapshotRestoresWritesRemovedByCreateAccount(t *testing.T) {
+	tx := NewBaseTxnState(&recordingBlockState{}, common.HexToHash("0x5555"), 6, 0, 0)
+	addr := common.HexToAddress("0xcafe")
+	slot := common.HexToHash("0x9")
+
+	tx.SetNonce(addr, 3)
+	tx.SetCode(addr, []byte{0x60, 0x00})
+	tx.SetState(addr, slot, common.HexToHash("0xaa"))
+
+	snap := tx.Snapshot()
+
+	tx.CreateAccount(addr)
+	tx.SetState(addr, slot, common.HexToHash("0xbb"))
+
+	tx.RevertToSnapshot(snap)
+
+	if got := tx.GetNonce(addr); got != 3 {
+		t.Fatalf("unexpected nonce after revert: %d", got)
+	}
+	if got := tx.GetCodeHash(addr); got != crypto.Keccak256Hash([]byte{0x60, 0x00}) {
+		t.Fatalf("unexpected code hash after revert: %s", got)
+	}
+	if got := tx.GetCodeSize(addr); got != 2 {
+		t.Fatalf("unexpected code size after revert: %d", got)
+	}
+	if got := tx.GetCode(addr); !bytes.Equal(got, []byte{0x60, 0x00}) {
+		t.Fatalf("unexpected code after revert: %x", got)
+	}
+	if got := tx.GetState(addr, slot); got != common.HexToHash("0xaa") {
+		t.Fatalf("unexpected storage after revert: %s", got)
+	}
+	if lifecycle, exists := tx.writeSet.Lifecycle(addr); exists && (lifecycle == lifecycleCreated || lifecycle == lifecycleCreatedAndDestructed) {
+		t.Fatalf("expected create-account lifecycle change to be reverted")
+	}
+}
+
+func TestTxnStateRevertToSnapshotRestoresPreviousCodeAndHash(t *testing.T) {
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x7778"), 8, 0, 0)
+	addr := common.HexToAddress("0xacdc")
+	code1 := []byte{0x60, 0x01}
+	code2 := []byte{0x60, 0x02, 0x60, 0x03}
+
+	tx.SetCode(addr, code1)
+	snap := tx.Snapshot()
+	tx.SetCode(addr, code2)
+
+	tx.RevertToSnapshot(snap)
+
+	if got := tx.GetCodeHash(addr); got != crypto.Keccak256Hash(code1) {
+		t.Fatalf("unexpected code hash after revert: %s", got)
+	}
+	if got := tx.GetCodeSize(addr); got != len(code1) {
+		t.Fatalf("unexpected code size after revert: %d", got)
+	}
+	if got := tx.GetCode(addr); !bytes.Equal(got, code1) {
+		t.Fatalf("unexpected code after revert: %x", got)
+	}
+}
+
+func TestTxnStateRevertToSnapshotRestoresBalanceOverwrittenBySelfDestruct(t *testing.T) {
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x6666"), 7, 0, 0)
+	addr := common.HexToAddress("0xbead")
+
+	tx.SetBalance(addr, uint256.NewInt(25))
+
+	snap := tx.Snapshot()
+
+	tx.SelfDestruct(addr)
+
+	tx.RevertToSnapshot(snap)
+
+	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(25)) != 0 {
+		t.Fatalf("unexpected balance after revert: %s", got)
+	}
+	if tx.HasSelfDestructed(addr) {
+		t.Fatalf("expected selfdestruct lifecycle change to be reverted")
+	}
+}
+
+func TestTxnStateUndoJournalNestedLifecycleSnapshots(t *testing.T) {
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x7777"), 8, 0, 0)
+	addr := common.HexToAddress("0xaaaa")
+	slot1 := common.HexToHash("0x1")
+	slot2 := common.HexToHash("0x2")
+
+	tx.SetNonce(addr, 3)
+	tx.SetCode(addr, []byte{0x60, 0x01})
+	tx.SetState(addr, slot1, common.HexToHash("0x11"))
+	tx.SetBalance(addr, uint256.NewInt(9))
+	snap1 := tx.Snapshot()
+
+	tx.CreateAccount(addr)
+	tx.SetState(addr, slot2, common.HexToHash("0x22"))
+	tx.AddLog(&types.Log{Address: addr})
+	snap2 := tx.Snapshot()
+
+	tx.SelfDestruct(addr)
+	tx.SetBalance(addr, uint256.NewInt(4))
+	tx.AddPreimage(common.HexToHash("0x44"), []byte{0x44})
+
+	tx.RevertToSnapshot(snap2)
+
+	if tx.HasSelfDestructed(addr) {
+		t.Fatalf("expected selfdestruct change to be reverted at inner snapshot")
+	}
+	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(9)) != 0 {
+		t.Fatalf("unexpected balance after inner revert: %s", got)
+	}
+	if got := tx.GetState(addr, slot2); got != common.HexToHash("0x22") {
+		t.Fatalf("unexpected slot2 after inner revert: %s", got)
+	}
+	if got := len(tx.GetLogs(tx.TxHash(), 1, common.HexToHash("0x1"))); got != 1 {
+		t.Fatalf("expected inner log to remain after inner revert, got %d", got)
+	}
+	if got := len(tx.Preimages()); got != 0 {
+		t.Fatalf("expected preimages added after inner snapshot to be reverted, got %d", got)
+	}
+
+	tx.RevertToSnapshot(snap1)
+
+	if lifecycle, exists := tx.writeSet.Lifecycle(addr); !exists || (lifecycle != lifecycleCreated && lifecycle != lifecycleCreatedAndDestructed) {
+		t.Fatalf("expected created lifecycle from pre-snapshot writes to remain after outer revert")
+	}
+	if got := tx.GetNonce(addr); got != 3 {
+		t.Fatalf("unexpected nonce after outer revert: %d", got)
+	}
+	if got := tx.GetCodeSize(addr); got != 2 {
+		t.Fatalf("unexpected code size after outer revert: %d", got)
+	}
+	if got := tx.GetState(addr, slot1); got != common.HexToHash("0x11") {
+		t.Fatalf("unexpected slot1 after outer revert: %s", got)
+	}
+	if got := tx.GetState(addr, slot2); got != (common.Hash{}) {
+		t.Fatalf("expected slot2 to be removed after outer revert, got %s", got)
+	}
+	if got := len(tx.GetLogs(tx.TxHash(), 1, common.HexToHash("0x1"))); got != 0 {
+		t.Fatalf("expected logs added after outer snapshot to be reverted, got %d", got)
+	}
+}
+
+func TestTxnStateUndoJournalRevertToZeroAfterMixedMutations(t *testing.T) {
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x8888"), 9, 0, 0)
+	addr := common.HexToAddress("0xbbbb")
+	slot := common.HexToHash("0x3")
+
+	tx.SetNonce(addr, 1)
+	tx.SetCode(addr, []byte{0x60, 0x02})
+	tx.SetState(addr, slot, common.HexToHash("0xaa"))
+	tx.AddBalance(addr, uint256.NewInt(5))
+	tx.AddAddressToAccessList(addr)
+	tx.AddSlotToAccessList(addr, slot)
+	tx.SetTransientState(addr, slot, common.HexToHash("0x55"))
+	tx.AddLog(&types.Log{Address: addr})
+	tx.AddPreimage(common.HexToHash("0x99"), []byte{0x99})
+	tx.CreateAccount(addr)
+	tx.SetState(addr, slot, common.HexToHash("0xbb"))
+	tx.SelfDestruct(addr)
+
+	tx.RevertToSnapshot(0)
+
+	if lifecycle, exists := tx.writeSet.Lifecycle(addr); exists && (lifecycle == lifecycleCreated || lifecycle == lifecycleCreatedAndDestructed) {
+		t.Fatalf("expected zero revert to clear lifecycle changes")
+	}
+	if tx.HasSelfDestructed(addr) {
+		t.Fatalf("expected zero revert to clear selfdestruct changes")
+	}
+	if got := tx.GetNonce(addr); got != 0 {
+		t.Fatalf("expected zero nonce after zero revert, got %d", got)
+	}
+	if got := tx.GetCodeSize(addr); got != 0 {
+		t.Fatalf("expected zero code size after zero revert, got %d", got)
+	}
+	if got := tx.GetState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("expected zero storage after zero revert, got %s", got)
+	}
+	if got := tx.GetBalance(addr); !got.IsZero() {
+		t.Fatalf("expected zero balance after zero revert, got %s", got)
+	}
+	if present := tx.AddressInAccessList(addr); present {
+		t.Fatalf("expected zero revert to clear access-list address")
+	}
+	if _, slotPresent := tx.SlotInAccessList(addr, slot); slotPresent {
+		t.Fatalf("expected zero revert to clear access-list slot")
+	}
+	if got := tx.GetTransientState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("expected zero revert to clear transient storage, got %s", got)
+	}
+	if got := len(tx.GetLogs(tx.TxHash(), 1, common.HexToHash("0x1"))); got != 0 {
+		t.Fatalf("expected zero revert to clear logs, got %d", got)
+	}
+	if got := len(tx.Preimages()); got != 0 {
+		t.Fatalf("expected zero revert to clear preimages, got %d", got)
+	}
+}
+
 func TestTxnStateRevertToZeroSnapshotResetsTrackedState(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x2222"), 3, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2222"), 3, 0, 0)
 	addr := common.HexToAddress("0x1234")
 	slot := common.HexToHash("0x7")
 
@@ -430,7 +692,7 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 	addr1 := common.HexToAddress("0xabc")
 	addr2 := common.HexToAddress("0xdef")
 
-	txn := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	txn := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	txn.AddAddressToAccessList(addr1)
 
 	snapshot1 := txn.Snapshot()
@@ -463,14 +725,14 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 	}
 
 	snapshot4 := txn.Snapshot()
-	if snapshot4 != 4 {
-		t.Fatalf("expected snapshot index 4 after reverting and snapshotting again, got %d", snapshot4)
+	if snapshot4 != 3 {
+		t.Fatalf("expected snapshot index 3 after reverting and snapshotting again, got %d", snapshot4)
 	}
 
 	txn.AddLog(&types.Log{})
 	snapshot5 := txn.Snapshot()
-	if snapshot5 != 5 {
-		t.Fatalf("expected snapshot index 5 after additional mutation, got %d", snapshot5)
+	if snapshot5 != 4 {
+		t.Fatalf("expected snapshot index 4 after additional mutation, got %d", snapshot5)
 	}
 
 	txn.RevertToSnapshot(snapshot4)
@@ -486,7 +748,7 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 }
 
 func TestTxnStateSubRefundDefersPanicUntilCommit(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x3333"), 4, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x3333"), 4, 0, 0)
 
 	tx.SubRefund(1)
 
@@ -512,7 +774,7 @@ func TestTxnStateSubRefundDefersPanicUntilCommit(t *testing.T) {
 }
 
 func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x4444"), 5, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x4444"), 5, 0, 0)
 
 	snap := tx.Snapshot()
 	tx.SubRefund(1)
@@ -531,7 +793,7 @@ func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
 }
 
 func TestTxnExistsCreatAfterDestruct(t *testing.T) {
-	tx := NewTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 
 	tx.CreateAccount(addr)
@@ -561,13 +823,10 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if base.readCount != 0 {
 		t.Fatalf("expected no base balance reads during AddBalance, got %d", base.readCount)
 	}
-	if len(tx.ReadSet().objectVersions) != 0 {
-		t.Fatalf("expected no object version reads during AddBalance, got %d", len(tx.ReadSet().objectVersions))
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && accountReads.ObjectCount() != 0 {
+		t.Fatalf("expected no object version reads during AddBalance, got %d", accountReads.ObjectCount())
 	}
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "balance write")
 	bw, ok := write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected balance write after AddBalance: %#v", bw)
@@ -579,10 +838,7 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	if base.readCount != 1 {
 		t.Fatalf("expected one base balance read after GetBalance, got %d", base.readCount)
 	}
-	write, ok = tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected normalized balance write to remain present")
-	}
+	write = requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "normalized balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(12)) != 0 {
 		t.Fatalf("expected normalized set balance 12, got %v", balance)
 	}
@@ -602,10 +858,7 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(7))
 	tx.SubBalance(addr, uint256.NewInt(2))
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected balance delta to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "merged balance delta")
 	bw, ok := write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected merged delta: %#v", bw)
@@ -613,20 +866,14 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 
 	snap := tx.Snapshot()
 	tx.SubBalance(addr, uint256.NewInt(9))
-	write, ok = tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected balance delta to remain present")
-	}
+	write = requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "updated balance delta")
 	bw, ok = write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || !bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(4)) != 0 {
 		t.Fatalf("unexpected opposite-sign merged delta: %#v", bw)
 	}
 
 	tx.RevertToSnapshot(snap)
-	write, ok = tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected reverted balance delta to be present")
-	}
+	write = requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "reverted balance delta")
 	bw, ok = write.BalanceWrite()
 	if !ok || bw.Kind != BalanceWriteDelta || bw.Delta.Negative || bw.Delta.Amount.Cmp(uint256.NewInt(5)) != 0 {
 		t.Fatalf("unexpected reverted merged delta: %#v", bw)
@@ -641,38 +888,34 @@ func TestDeltaTxnStateDestructOverwritesDeltaWithZeroSet(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SelfDestruct(addr)
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected destructed balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "destructed balance write")
 	if balance, ok := write.Balance(); !ok || !balance.IsZero() {
 		t.Fatalf("expected destruct to normalize balance to zero, got %v", balance)
 	}
 }
 
-func TestDeltaTxnStateCreatedAccountGetBalanceDoesNotReadBase(t *testing.T) {
+func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(99)}
 	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
 	addr := common.HexToAddress("0xabc")
 
-	tx.CreateAccount(addr)
-	tx.AddBalance(addr, uint256.NewInt(5))
+	tx.SelfDestruct(addr)
+	tx.AddBalance(addr, uint256.NewInt(5)) // will re-create the account with balance 5
 
 	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(5)) != 0 {
-		t.Fatalf("unexpected created-account balance: %s", got)
+		t.Fatalf("unexpected destructed-account balance: %s", got)
 	}
 	if base.readCount != 0 {
-		t.Fatalf("expected no base balance reads for tx-local created account, got %d", base.readCount)
+		t.Fatalf("expected no base balance reads for tx-local destructed account, got %d", base.readCount)
 	}
-	if _, exists := tx.ReadSet().objectVersions[BalanceKey(addr)]; exists {
-		t.Fatalf("expected no base balance version recorded for tx-local created account")
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok {
+		if accountReads.HasObject(BalanceKey()) {
+			t.Fatalf("expected no base balance version recorded for tx-local destructed account")
+		}
 	}
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected normalized local balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "normalized local balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(5)) != 0 {
-		t.Fatalf("expected normalized created-account set balance 5, got %v", balance)
+		t.Fatalf("expected normalized destructed-account set balance 5, got %v", balance)
 	}
 }
 
@@ -684,11 +927,11 @@ func TestDeltaTxnStateExactOpposingDeltasDropBalanceWrite(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SubBalance(addr, uint256.NewInt(5))
 
-	if _, ok := tx.WriteSet().Get(BalanceKey(addr)); ok {
+	if tx.WriteSet().Get(addr, BalanceKey()) != nil {
 		t.Fatal("expected exact opposing deltas to remove the balance write")
 	}
-	if got := len(tx.ReadSet().objectVersions); got != 0 {
-		t.Fatalf("expected no base balance read for exact opposing deltas, got %d", got)
+	if accountReads, ok := tx.ReadSet().accounts[addr]; ok && accountReads.ObjectCount() != 0 {
+		t.Fatalf("expected no base balance read for exact opposing deltas, got %d", accountReads.ObjectCount())
 	}
 	if base.readCount != 0 {
 		t.Fatalf("expected no base reads for exact opposing deltas, got %d", base.readCount)
@@ -703,10 +946,7 @@ func TestDeltaTxnStateSetBalanceAfterDeltaCollapsesToAbsoluteSet(t *testing.T) {
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SetBalance(addr, uint256.NewInt(42))
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "absolute set balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(42)) != 0 {
 		t.Fatalf("expected absolute set balance 42, got %v", balance)
 	}
@@ -720,10 +960,7 @@ func TestDeltaTxnStateDeltaAfterSetUpdatesAbsoluteSetInPlace(t *testing.T) {
 	tx.SetBalance(addr, uint256.NewInt(40))
 	tx.AddBalance(addr, uint256.NewInt(2))
 
-	write, ok := tx.WriteSet().Get(BalanceKey(addr))
-	if !ok {
-		t.Fatal("expected balance write to be present")
-	}
+	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "updated absolute set balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(42)) != 0 {
 		t.Fatalf("expected in-place absolute set balance 42, got %v", balance)
 	}

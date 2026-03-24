@@ -15,10 +15,10 @@ func NewSequentialExecutor() *SequentialExecutor {
 	return &SequentialExecutor{}
 }
 
-func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (types.Receipts, error) {
+func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, error) {
 	txCount := d.TxCount()
 	if txCount == 0 {
-		return nil, nil
+		return RunResult{}, nil
 	}
 
 	receipts := make(types.Receipts, txCount)
@@ -26,23 +26,23 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (types.Receipts,
 
 	for i := 0; i < txCount; i++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return RunResult{}, err
 		}
 
 		if err := d.Execute(workerCtx, i, 1); err != nil {
-			return nil, &TxIndexedError{Index: i, Err: err}
+			return RunResult{}, &TxIndexedError{Index: i, Err: err}
 		}
 		result, err := d.Commit(i)
 		if err != nil {
-			return nil, &TxIndexedError{Index: i, Err: err}
+			return RunResult{}, &TxIndexedError{Index: i, Err: err}
 		}
 		if result.Err != nil {
-			return nil, &TxIndexedError{Index: i, Err: result.Err}
+			return RunResult{}, &TxIndexedError{Index: i, Err: result.Err}
 		}
 		receipts[i] = result.Receipt
 	}
 
-	return receipts, nil
+	return RunResult{Receipts: receipts, Reexec: 0}, nil
 }
 
 var _ Executor = (*SequentialExecutor)(nil)

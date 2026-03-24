@@ -2,6 +2,19 @@
 
 Last updated: 2026-02-28
 
+## Location
+
+This note now lives under `doc/coreth/`. The main code paths it refers to
+are:
+
+- `libevm/core/state/parallel_reader.go`
+- `libevm/core/state/statedb.go`
+- `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
+- `graft/coreth/core/state_processor.go`
+- `graft/coreth/core/state_processor_blockexecutor_driver.go`
+
+Use those files as the current code map for the reader/cache/rehydration path.
+
 ## Current Status
 
 Implemented on this branch:

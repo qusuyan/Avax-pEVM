@@ -31,7 +31,6 @@ import (
 	stdctx "context"
 	"fmt"
 	"math/big"
-	"strings"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -93,11 +92,11 @@ func (p *StateProcessor) Process(block *types.Block, parent *types.Header, state
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		ProcessBeaconBlockRoot(*beaconRoot, vmenv, statedb)
 	}
-	execType := normalizedParallelExecutionType(cfg)
-	if execType == "" {
+	executorFactory := resolveParallelExecutionFactory(cfg)
+	if executorFactory == nil {
 		return p.processSerial(block, parent, statedb, cfg, vmenv, signer)
 	} else {
-		return p.processParallel(block, parent, statedb, cfg, execType)
+		return p.processParallel(block, parent, statedb, cfg, executorFactory)
 	}
 
 }
@@ -133,26 +132,33 @@ func (p *StateProcessor) processSerial(block *types.Block, parent *types.Header,
 	return receipts, allLogs, usedGas, nil
 }
 
-func (p *StateProcessor) processParallel(block *types.Block, parent *types.Header, statedb *state.StateDB, cfg vm.Config, execType string) (types.Receipts, []*types.Log, uint64, error) {
+func (p *StateProcessor) processParallel(block *types.Block, parent *types.Header, statedb *state.StateDB, cfg vm.Config, executorFactory blockexecutor.Factory) (types.Receipts, []*types.Log, uint64, error) {
 	var (
 		header   = block.Header()
 		allLogs  []*types.Log
 		receipts types.Receipts
 	)
 
-	parallelCfg := cfg
-	parallelCfg.ParallelExecutionWorkers = normalizeWorkerCount(cfg.ParallelExecutionWorkers)
 	txHashes := make([]common.Hash, len(block.Transactions()))
 	for i, tx := range block.Transactions() {
 		txHashes[i] = tx.Hash()
 	}
-	blockState := parallel.NewStateDBLastWriterBlockState(statedb, txHashes, parallelCfg.ParallelExecutionWorkers)
-	driver, err := newStateProcessorBlockExecutorDriver(p.config, p.bc, block, blockState, parallelCfg)
+	blockState := parallel.NewStateDBLastWriterBlockState(statedb, txHashes, cfg.ParallelExecutionWorkers)
+	driver, err := newStateProcessorBlockExecutorDriver(
+		p.config,
+		p.bc,
+		block,
+		blockState,
+		cfg,
+		resolveParallelTxnStateFactory(cfg),
+	)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	executor := chooseBlockExecutor(execType, parallelCfg)
-	receipts, err = executor.Run(stdctx.Background(), driver)
+	executor := executorFactory(blockexecutor.Config{
+		Workers: cfg.ParallelExecutionWorkers,
+	})
+	result, err := executor.Run(stdctx.Background(), driver)
 	if err != nil {
 		if txErr, ok := err.(*blockexecutor.TxIndexedError); ok &&
 			txErr.Index >= 0 && txErr.Index < len(block.Transactions()) {
@@ -161,7 +167,9 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		}
 		return nil, nil, 0, err
 	}
-	for _, receipt := range receipts {
+	receipts = result.Receipts
+	reexecutionCounter.Inc(result.Reexec)
+	for _, receipt := range result.Receipts {
 		allLogs = append(allLogs, receipt.Logs...)
 	}
 	var usedGas uint64
@@ -181,22 +189,18 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 	return receipts, allLogs, usedGas, nil
 }
 
-func normalizedParallelExecutionType(cfg vm.Config) string {
-	return strings.ToLower(strings.TrimSpace(cfg.ParallelExecutionType))
+func resolveParallelTxnStateFactory(cfg vm.Config) parallel.TxnStateFactory {
+	if factory, ok := cfg.ParallelTxnStateType.(parallel.TxnStateFactory); ok {
+		return factory
+	}
+	return nil
 }
 
-func chooseBlockExecutor(execType string, cfg vm.Config) blockexecutor.Executor {
-	switch execType {
-	case blockexecutor.ExecutorTypeSequential:
-		return blockexecutor.NewSequentialExecutor()
-	case blockexecutor.ExecutorTypeSequentialValidate:
-		return blockexecutor.NewSequentialValidateExecutor(blockexecutor.Config{
-			Workers: cfg.ParallelExecutionWorkers,
-		})
-	default:
-		// Keep behavior predictable on invalid config: fallback to sequential.
-		return blockexecutor.NewSequentialExecutor()
+func resolveParallelExecutionFactory(cfg vm.Config) blockexecutor.Factory {
+	if factory, ok := cfg.ParallelExecutionType.(blockexecutor.Factory); ok {
+		return factory
 	}
+	return nil
 }
 
 func applyTransaction(msg *Message, config *params.ChainConfig, gp *GasPool, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, usedGas *uint64, evm *vm.EVM) (*types.Receipt, error) {

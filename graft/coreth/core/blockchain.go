@@ -136,6 +136,8 @@ var (
 	errCacheConfigNotSpecified = errors.New("must specify cache config")
 	errInvalidOldChain         = errors.New("invalid old chain")
 	errInvalidNewChain         = errors.New("invalid new chain")
+
+	reexecutionCounter = metrics.GetOrRegisterCounter("chain/block/reexec", nil)
 )
 
 const (
@@ -1408,21 +1410,21 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 	vtime := time.Since(vstart)
 
 	// Update the metrics touched during block processing and validation
-	accountReadTimer.Inc(statedb.AccountReads.Milliseconds())                  // Account reads are complete(in processing)
-	storageReadTimer.Inc(statedb.StorageReads.Milliseconds())                  // Storage reads are complete(in processing)
-	snapshotAccountReadTimer.Inc(statedb.SnapshotAccountReads.Milliseconds())  // Account reads are complete(in processing)
-	snapshotStorageReadTimer.Inc(statedb.SnapshotStorageReads.Milliseconds())  // Storage reads are complete(in processing)
-	accountUpdateTimer.Inc(statedb.AccountUpdates.Milliseconds())              // Account updates are complete(in validation)
-	storageUpdateTimer.Inc(statedb.StorageUpdates.Milliseconds())              // Storage updates are complete(in validation)
-	accountHashTimer.Inc(statedb.AccountHashes.Milliseconds())                 // Account hashes are complete(in validation)
-	storageHashTimer.Inc(statedb.StorageHashes.Milliseconds())                 // Storage hashes are complete(in validation)
-	triehash := statedb.AccountHashes + statedb.StorageHashes                  // The time spent on tries hashing
-	trieUpdate := statedb.AccountUpdates + statedb.StorageUpdates              // The time spent on tries update
-	trieRead := statedb.SnapshotAccountReads + statedb.AccountReads            // The time spent on account read
-	trieRead += statedb.SnapshotStorageReads + statedb.StorageReads            // The time spent on storage read
-	blockExecutionTimer.Inc((ptime - trieRead).Milliseconds())                 // The time spent on EVM processing
-	blockValidationTimer.Inc((vtime - (triehash + trieUpdate)).Milliseconds()) // The time spent on block validation
-	blockTrieOpsTimer.Inc((triehash + trieUpdate + trieRead).Milliseconds())   // The time spent on trie operations
+	accountReadTimer.Inc(statedb.AccountReads.Nanoseconds())                  // Account reads are complete(in processing)
+	storageReadTimer.Inc(statedb.StorageReads.Nanoseconds())                  // Storage reads are complete(in processing)
+	snapshotAccountReadTimer.Inc(statedb.SnapshotAccountReads.Nanoseconds())  // Account reads are complete(in processing)
+	snapshotStorageReadTimer.Inc(statedb.SnapshotStorageReads.Nanoseconds())  // Storage reads are complete(in processing)
+	accountUpdateTimer.Inc(statedb.AccountUpdates.Nanoseconds())              // Account updates are complete(in validation)
+	storageUpdateTimer.Inc(statedb.StorageUpdates.Nanoseconds())              // Storage updates are complete(in validation)
+	accountHashTimer.Inc(statedb.AccountHashes.Nanoseconds())                 // Account hashes are complete(in validation)
+	storageHashTimer.Inc(statedb.StorageHashes.Nanoseconds())                 // Storage hashes are complete(in validation)
+	triehash := statedb.AccountHashes + statedb.StorageHashes                 // The time spent on tries hashing
+	trieUpdate := statedb.AccountUpdates + statedb.StorageUpdates             // The time spent on tries update
+	trieRead := statedb.SnapshotAccountReads + statedb.AccountReads           // The time spent on account read
+	trieRead += statedb.SnapshotStorageReads + statedb.StorageReads           // The time spent on storage read
+	blockExecutionTimer.Inc((ptime - trieRead).Nanoseconds())                 // The time spent on EVM processing
+	blockValidationTimer.Inc((vtime - (triehash + trieUpdate)).Nanoseconds()) // The time spent on block validation
+	blockTrieOpsTimer.Inc((triehash + trieUpdate + trieRead).Nanoseconds())   // The time spent on trie operations
 
 	// If [writes] are disabled, skip [writeBlockWithState] so that we do not write the block
 	// or the state trie to disk.
@@ -1440,12 +1442,12 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		return err
 	}
 	// Update the metrics touched during block commit
-	accountCommitTimer.Inc(statedb.AccountCommits.Milliseconds())   // Account commits are complete, we can mark them
-	storageCommitTimer.Inc(statedb.StorageCommits.Milliseconds())   // Storage commits are complete, we can mark them
-	snapshotCommitTimer.Inc(statedb.SnapshotCommits.Milliseconds()) // Snapshot commits are complete, we can mark them
-	triedbCommitTimer.Inc(statedb.TrieDBCommits.Milliseconds())     // Trie database commits are complete, we can mark them
-	blockWriteTimer.Inc((time.Since(wstart) - statedb.AccountCommits - statedb.StorageCommits - statedb.SnapshotCommits - statedb.TrieDBCommits).Milliseconds())
-	blockInsertTimer.Inc(time.Since(start).Milliseconds())
+	accountCommitTimer.Inc(statedb.AccountCommits.Nanoseconds())   // Account commits are complete, we can mark them
+	storageCommitTimer.Inc(statedb.StorageCommits.Nanoseconds())   // Storage commits are complete, we can mark them
+	snapshotCommitTimer.Inc(statedb.SnapshotCommits.Nanoseconds()) // Snapshot commits are complete, we can mark them
+	triedbCommitTimer.Inc(statedb.TrieDBCommits.Nanoseconds())     // Trie database commits are complete, we can mark them
+	blockWriteTimer.Inc((time.Since(wstart) - statedb.AccountCommits - statedb.StorageCommits - statedb.SnapshotCommits - statedb.TrieDBCommits).Nanoseconds())
+	blockInsertTimer.Inc(time.Since(start).Nanoseconds())
 
 	log.Debug("Inserted new block", "number", block.Number(), "hash", block.Hash(),
 		"parentHash", block.ParentHash(),
@@ -2229,4 +2231,53 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 		rawdb.WriteTxIndexTail(bc.db, newTail)
 	}
 	return nil
+}
+
+func ReportStats() (int64, int64, int64, int64) {
+	accountReadTime := accountReadTimer.Snapshot()
+	storageReadTime := storageReadTimer.Snapshot()
+	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
+	snapshotStorageReadTime := snapshotStorageReadTimer.Snapshot()
+	blockExecTime := blockExecutionTimer.Snapshot()
+
+	accountHashTime := accountHashTimer.Snapshot()
+	storageHashTime := storageHashTimer.Snapshot()
+	accountUpdateTime := accountUpdateTimer.Snapshot()
+	storageUpdateTime := storageUpdateTimer.Snapshot()
+	blockValidationTime := blockValidationTimer.Snapshot()
+
+	accountCommitTime := accountCommitTimer.Snapshot()
+	storageCommitTime := storageCommitTimer.Snapshot()
+	snapshotCommitTime := snapshotCommitTimer.Snapshot()
+	triedbCommitTime := triedbCommitTimer.Snapshot()
+	blockWriteTime := blockWriteTimer.Snapshot()
+
+	execTime := accountReadTime.Count() + storageReadTime.Count() + snapshotAccountReadTime.Count() + snapshotStorageReadTime.Count() + blockExecTime.Count()
+	validationTime := accountHashTime.Count() + storageHashTime.Count() + accountUpdateTime.Count() + storageUpdateTime.Count() + blockValidationTime.Count()
+	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
+
+	reexecCount := reexecutionCounter.Snapshot().Count()
+	return execTime, validationTime, commitTime, reexecCount
+}
+
+func ClearStats() {
+	accountReadTimer.Clear()
+	storageReadTimer.Clear()
+	snapshotAccountReadTimer.Clear()
+	snapshotStorageReadTimer.Clear()
+	blockExecutionTimer.Clear()
+
+	accountHashTimer.Clear()
+	storageHashTimer.Clear()
+	accountUpdateTimer.Clear()
+	storageUpdateTimer.Clear()
+	blockValidationTimer.Clear()
+
+	accountCommitTimer.Clear()
+	storageCommitTimer.Clear()
+	snapshotCommitTimer.Clear()
+	triedbCommitTimer.Clear()
+	blockWriteTimer.Clear()
+
+	reexecutionCounter.Clear()
 }

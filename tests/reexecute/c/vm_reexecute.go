@@ -43,6 +43,7 @@ var (
 	startBlockArg      uint64
 	endBlockArg        uint64
 	chanSizeArg        int
+	parallelWorkersArg int
 	executionTimeout   time.Duration
 	labelsArg          string
 
@@ -78,6 +79,23 @@ var (
 			"pruning-enabled": false,
 			"state-sync-enabled": false
 		}`,
+		"serial": `{}`,
+		"parallel-sequential-base": `{
+			"parallel-execution-type": "sequential",
+			"parallel-txn-state-type": "base"
+		}`,
+		"parallel-sequential-delta": `{
+			"parallel-execution-type": "sequential",
+			"parallel-txn-state-type": "delta"
+		}`,
+		"parallel-sequential-validate-base": `{
+			"parallel-execution-type": "sequential-validate",
+			"parallel-txn-state-type": "base"
+		}`,
+		"parallel-sequential-validate-delta": `{
+			"parallel-execution-type": "sequential-validate",
+			"parallel-txn-state-type": "delta"
+		}`,
 	}
 
 	configNameArg  string
@@ -95,6 +113,7 @@ func init() {
 	flag.Uint64Var(&startBlockArg, "start-block", 101, "Start block to begin execution (exclusive).")
 	flag.Uint64Var(&endBlockArg, "end-block", 200, "End block to end execution (inclusive).")
 	flag.IntVar(&chanSizeArg, "chan-size", 100, "Size of the channel to use for block processing.")
+	flag.IntVar(&parallelWorkersArg, "parallel-workers", 0, "Override the VM config's parallel-execution-workers value. Use 0 to keep the preset/default value.")
 	flag.DurationVar(&executionTimeout, "execution-timeout", 0, "Benchmark execution timeout. After this timeout has elapsed, terminate the benchmark without error. If 0, no timeout is applied.")
 
 	flag.StringVar(&pprofDirArg, "pprof-dir", "", "Directory to write cpu, mem, and lock profiles. Empty to disable.")
@@ -104,8 +123,9 @@ func init() {
 	flag.StringVar(&labelsArg, "labels", "", "Comma separated KV list of metric labels to attach to all exported metrics. Ex. \"owner=tim,runner=snoopy\"")
 
 	predefinedConfigKeys := slices.Collect(maps.Keys(predefinedConfigs))
+	slices.Sort(predefinedConfigKeys)
 	predefinedConfigOptionsStr := fmt.Sprintf("[%s]", strings.Join(predefinedConfigKeys, ", "))
-	flag.StringVar(&configNameArg, configKey, defaultConfigKey, fmt.Sprintf("Specifies the predefined config to use for the VM. Options include %s.", predefinedConfigOptionsStr))
+	flag.StringVar(&configNameArg, configKey, defaultConfigKey, fmt.Sprintf("Specifies the predefined config to use for the VM. Options include %s. Multiple presets can be composed with '+', for example firewood+parallel-sequential-validate-delta.", predefinedConfigOptionsStr))
 	flag.StringVar(&runnerTypeArg, "runner", "dev", "Type/label of the runner executing this test. Added as a metric label and to the benchmark name for grouping results.")
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")
@@ -124,16 +144,40 @@ func init() {
 	maps.Copy(labels, customLabels)
 
 	// Set the config from the predefined configs and add to custom labels for the job.
-	predefinedConfigStr, ok := predefinedConfigs[configNameArg]
-	if !ok {
-		fmt.Fprintf(os.Stderr, "invalid config name %q. Valid options include %s.\n", configNameArg, predefinedConfigOptionsStr)
+	configBytesArg, err = resolvePredefinedConfig(configNameArg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid config name %q: %v. Valid options include %s.\n", configNameArg, err, predefinedConfigOptionsStr)
 		os.Exit(1)
 	}
 	labels[configKey] = configNameArg
-	configBytesArg = []byte(predefinedConfigStr)
 
 	// Set the runner label on the metrics.
 	labels["runner"] = runnerTypeArg
+}
+
+func resolvePredefinedConfig(configName string) ([]byte, error) {
+	parts := strings.Split(configName, "+")
+	merged := make(map[string]any)
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("empty preset name")
+		}
+		configStr, ok := predefinedConfigs[part]
+		if !ok {
+			return nil, fmt.Errorf("unknown preset %q", part)
+		}
+		fragment := make(map[string]any)
+		if err := json.Unmarshal([]byte(configStr), &fragment); err != nil {
+			return nil, fmt.Errorf("failed to decode preset %q: %w", part, err)
+		}
+		maps.Copy(merged, fragment)
+	}
+	configBytes, err := json.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode merged config: %w", err)
+	}
+	return configBytes, nil
 }
 
 func main() {

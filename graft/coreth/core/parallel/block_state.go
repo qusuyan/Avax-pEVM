@@ -12,8 +12,8 @@ import (
 // BlockState is the canonical block-level state used by parallel execution.
 // It exposes versioned reads and deterministic write-set application.
 type BlockState interface {
-	Exists(addr common.Address, workerID int) (bool, ObjectVersion, error)
-	Read(key StateObjectKey, workerID int) (*VersionedValue, error)
+	Exists(addr common.Address, workerID int) (*VersionedExistence, error)
+	Read(addr common.Address, key AccountFieldKey, workerID int) (*VersionedValue, error)
 	Logs() []*types.Log
 	ApplyWriteSet(txIndex int, version ObjectVersion, ws *TxWriteSet) error
 	AddLogs(txIndex int, logs []*types.Log) error
@@ -34,47 +34,50 @@ func NewSequentialBlockState(base *state.StateDB) *SequentialBlockState {
 	return &SequentialBlockState{base: base}
 }
 
-func (b *SequentialBlockState) Exists(addr common.Address, _ int) (bool, ObjectVersion, error) {
+func (b *SequentialBlockState) Exists(addr common.Address, _ int) (*VersionedExistence, error) {
 	if b == nil || b.base == nil {
-		return false, ERROR_VERSION, nil
+		return nil, fmt.Errorf("nil base state")
 	}
 	exists := b.base.Exist(addr)
-	return exists, COMMITTED_VERSION, nil
+	return &VersionedExistence{
+		Exists:  exists,
+		Version: COMMITTED_VERSION,
+	}, nil
 }
 
-func (b *SequentialBlockState) Read(key StateObjectKey, _ int) (*VersionedValue, error) {
+func (b *SequentialBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
 	if b == nil || b.base == nil {
 		return nil, fmt.Errorf("nil base state")
 	}
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{
-			Value:   NewBalanceValue(b.base.GetBalance(key.Address)),
+			Value:   NewBalanceValue(b.base.GetBalance(addr)),
 			Version: COMMITTED_VERSION,
 		}, nil
 	case StateObjectNonce:
 		return &VersionedValue{
-			Value:   NewNonceValue(b.base.GetNonce(key.Address)),
+			Value:   NewNonceValue(b.base.GetNonce(addr)),
 			Version: COMMITTED_VERSION,
 		}, nil
 	case StateObjectCodeHash:
 		return &VersionedValue{
-			Value:   NewCodeHashValue(b.base.GetCodeHash(key.Address)),
+			Value:   NewCodeHashValue(b.base.GetCodeHash(addr)),
 			Version: COMMITTED_VERSION,
 		}, nil
 	case StateObjectCode:
 		return &VersionedValue{
-			Value:   NewCodeValue(b.base.GetCode(key.Address)),
+			Value:   NewCodeValue(b.base.GetCode(addr)),
 			Version: COMMITTED_VERSION,
 		}, nil
 	case StateObjectStorage:
 		return &VersionedValue{
-			Value:   NewStorageValue(b.base.GetState(key.Address, key.Slot, stateconf.SkipStateKeyTransformation())),
+			Value:   NewStorageValue(b.base.GetState(addr, key.Slot, stateconf.SkipStateKeyTransformation())),
 			Version: COMMITTED_VERSION,
 		}, nil
 	case StateObjectExtra:
 		return &VersionedValue{
-			Value:   NewExtraValue(b.base.GetExtra(key.Address)),
+			Value:   NewExtraValue(b.base.GetExtra(addr)),
 			Version: 0,
 		}, nil
 	default:
@@ -91,47 +94,53 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 		return nil
 	}
 
-	for addr, lifecycle := range ws.accountLifecycleChanges {
-		if lifecycle == lifecycleCreated {
+	ws.Range(func(addr common.Address, writes *AccountWriteSet) {
+		switch writes.lifecycle {
+		case lifecycleCreated:
 			b.base.CreateAccount(addr)
-		} else if lifecycle == lifecycleDestructed || lifecycle == lifecycleCreatedAndDestructed {
+		case lifecycleDestructed, lifecycleCreatedAndDestructed:
 			b.base.SelfDestruct(addr)
 		}
-	}
 
-	for key, write := range ws.Entries() {
-		switch key.Kind {
-		case StateObjectBalance:
-			if balanceWrite, ok := write.BalanceWrite(); ok {
+		if writes.balance != nil {
+			if balanceWrite, ok := writes.balance.BalanceWrite(); ok {
 				switch balanceWrite.Kind {
 				case BalanceWriteSet:
-					b.base.SetBalance(key.Address, &balanceWrite.Set)
+					b.base.SetBalance(addr, &balanceWrite.Set)
 				case BalanceWriteDelta:
 					if balanceWrite.Delta.Negative {
-						b.base.SubBalance(key.Address, &balanceWrite.Delta.Amount)
+						b.base.SubBalance(addr, &balanceWrite.Delta.Amount)
 					} else {
-						b.base.AddBalance(key.Address, &balanceWrite.Delta.Amount)
+						b.base.AddBalance(addr, &balanceWrite.Delta.Amount)
 					}
 				}
 			}
-		case StateObjectNonce:
-			if nonce, ok := write.Nonce(); ok {
-				b.base.SetNonce(key.Address, nonce)
-			}
-		case StateObjectCode:
-			if code, ok := write.Code(); ok {
-				b.base.SetCode(key.Address, code)
-			}
-		case StateObjectStorage:
-			if storageValue, ok := write.Storage(); ok {
-				b.base.SetState(key.Address, key.Slot, storageValue, stateconf.SkipStateKeyTransformation())
-			}
-		case StateObjectExtra:
-			if extra, ok := write.Extra(); ok {
-				b.base.SetExtra(key.Address, extra)
+		}
+
+		if writes.nonce != nil {
+			if nonce, ok := writes.nonce.Nonce(); ok {
+				b.base.SetNonce(addr, nonce)
 			}
 		}
-	}
+
+		if writes.code != nil {
+			if code, ok := writes.code.Code(); ok {
+				b.base.SetCode(addr, code)
+			}
+		}
+
+		for slot, storageWrite := range writes.storage {
+			if storageValue, ok := storageWrite.Storage(); ok {
+				b.base.SetState(addr, slot, storageValue, stateconf.SkipStateKeyTransformation())
+			}
+		}
+
+		if writes.extra != nil {
+			if extra, ok := writes.extra.Extra(); ok {
+				b.base.SetExtra(addr, extra)
+			}
+		}
+	})
 	return nil
 }
 

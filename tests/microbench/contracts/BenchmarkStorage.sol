@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: BSD 3-Clause
+pragma solidity ^0.8.21;
+
+/**
+ * @dev BenchmarkStorage is a microbenchmark contract for evaluating parallel
+ * transaction execution.
+ *
+ * It provides three storage access patterns with tunable slot IDs so the Go
+ * benchmark harness can control which storage cells each transaction touches
+ * and thereby set a precise conflict rate between concurrent transactions.
+ *
+ * Slot layout: `_slots` is a mapping(uint256 => uint256) at storage position 0.
+ * The EVM storage key for logical slot k is keccak256(abi.encode(k, uint256(0))).
+ * Two transactions conflict when they access the same logical slot ID.
+ */
+contract BenchmarkStorage {
+    mapping(uint256 => uint256) private _slots;
+
+    /**
+     * @dev Write `value` to each slot in `slotIds`.
+     *      Pure SSTORE per slot — produces write-write conflicts when multiple
+     *      transactions target the same slot ID. Under last-writer-wins semantics
+     *      this does not cause parallel retries, but does stress the write-set
+     *      merge path.
+     *
+     * Minimum gas: 21_000 + numSlots * 22_100  (cold SSTORE to zero → non-zero)
+     */
+    function writeSlots(uint256[] calldata slotIds, uint256 value) external {
+        for (uint256 i = 0; i < slotIds.length; i++) {
+            _slots[slotIds[i]] = value;
+        }
+    }
+
+    /**
+     * @dev Add `delta` to each slot in `slotIds` (SLOAD then SSTORE).
+     *      Produces true read-write conflicts: a transaction that reads a slot
+     *      will fail parallel read-set validation if another transaction commits
+     *      a write to the same slot first, causing a retry.
+     *
+     * Minimum gas: 21_000 + numSlots * (2_100 + 22_100)  (cold SLOAD + cold SSTORE)
+     */
+    function incrementSlots(uint256[] calldata slotIds, uint256 delta) external {
+        for (uint256 i = 0; i < slotIds.length; i++) {
+            _slots[slotIds[i]] += delta;
+        }
+    }
+
+    /**
+     * @dev Return the sum of slot values for `slotIds`. Read-only.
+     *      Useful for pure-read benchmarks and verifying slot state.
+     *
+     * Minimum gas: 21_000 + numSlots * 2_100  (cold SLOAD)
+     */
+    function readSlots(uint256[] calldata slotIds) external view returns (uint256 sum) {
+        for (uint256 i = 0; i < slotIds.length; i++) {
+            sum += _slots[slotIds[i]];
+        }
+    }
+}

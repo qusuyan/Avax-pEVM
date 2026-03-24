@@ -31,10 +31,10 @@ func NewSequentialValidateExecutor(cfg Config) *SequentialValidateExecutor {
 	}
 }
 
-func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.Receipts, error) {
+func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResult, error) {
 	txCount := d.TxCount()
 	if txCount == 0 {
-		return nil, nil
+		return RunResult{}, nil
 	}
 	workers := e.cfg.Workers
 	if workers <= 0 {
@@ -47,6 +47,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 		runErr               atomic.Pointer[error]
 		stop                 atomic.Bool
 		wg                   sync.WaitGroup
+		reexecCnt            atomic.Int64
 	)
 	slots := make([]atomic.Uint32, txCount)
 	receipts := make(types.Receipts, txCount)
@@ -96,6 +97,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 					}
 					receipts[committed] = result.Receipt
 				} else {
+					reexecCnt.Add(1)
 					if err := d.Execute(workerCtx, committed, 2); err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
@@ -125,8 +127,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 				runtime.Gosched()
 				continue
 			}
-			err := d.Execute(workerCtx, i, 1)
-			if err != nil {
+			if err := d.Execute(workerCtx, i, 1); err != nil {
 				storeErr(&TxIndexedError{Index: i, Err: err})
 				return
 			}
@@ -141,12 +142,12 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (types.R
 	wg.Wait()
 
 	if err := runErr.Load(); err != nil {
-		return nil, *err
+		return RunResult{}, *err
 	}
 	if got := int(nextValidateToCommit.Load()); got != txCount {
-		return nil, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", got, txCount)
+		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", got, txCount)
 	}
-	return receipts, nil
+	return RunResult{Receipts: receipts, Reexec: reexecCnt.Load()}, nil
 }
 
 var _ Executor = (*SequentialValidateExecutor)(nil)

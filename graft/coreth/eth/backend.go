@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"runtime"
 	"sync"
 	"time"
 
@@ -39,6 +40,8 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/txpool"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/txpool/legacypool"
 	"github.com/ava-labs/avalanchego/graft/coreth/eth/ethconfig"
@@ -212,11 +215,16 @@ func New(
 		chainDataDir = ctx.ChainDataDir
 	}
 
+	if config.ParallelExecutionWorkers <= 0 {
+		config.ParallelExecutionWorkers = runtime.GOMAXPROCS(0)
+	}
+
 	var (
 		vmConfig = vm.Config{
 			EnablePreimageRecording:  config.EnablePreimageRecording,
 			ParallelExecutionWorkers: config.ParallelExecutionWorkers,
-			ParallelExecutionType:    config.ParallelExecutionType,
+			ParallelExecutionType:    blockexecutor.FactoryByType(config.ParallelExecutionType),
+			ParallelTxnStateType:     parallel.TxnStateFactoryByType(config.ParallelTxnStateType),
 		}
 		cacheConfig = &core.CacheConfig{
 			TrieCleanLimit:                  config.TrieCleanCache,

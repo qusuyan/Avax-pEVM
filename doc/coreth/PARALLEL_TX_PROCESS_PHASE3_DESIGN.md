@@ -2,6 +2,19 @@
 
 Last updated: 2026-02-26
 
+## Location
+
+This note now lives under `doc/coreth/`. The code it describes is mainly
+in:
+
+- `graft/coreth/core/state_processor.go`
+- `graft/coreth/core/state_processor_blockexecutor_driver.go`
+- `graft/coreth/core/parallel/blockexecutor/`
+- `graft/coreth/core/parallel/statedb_last_writer_block_state.go`
+
+Use those files as the current implementation map when comparing this phase
+design against the branch state.
+
 ## Goal
 
 Implement true parallel transaction execution in `state_processor` while preserving deterministic, serial-equivalent block output.
@@ -26,7 +39,7 @@ The first concrete Phase 3 design is:
    - first try validation for `nextValidateToCommit` if execution result is available and not claimed.
    - otherwise claim next execution index.
 5. On validation failure at tx `i`:
-   - re-execute tx `i` immediately by the same worker against the latest canonical image.
+   - re-execute tx `i` immediately by the same worker against the latest canonical image, while reusing transaction-local memory space where possible to avoid compounding GC pressure on repeated reruns.
    - commit rerun result directly (no re-enqueue, no attempt counter, no second validate).
 6. Determinism rule:
    - canonical state is mutated only on sequential validation/commit path for `nextValidateToCommit`.

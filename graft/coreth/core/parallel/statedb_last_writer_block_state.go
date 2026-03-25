@@ -134,9 +134,6 @@ type StateDBLastWriterBlockState struct {
 	// Side-effect tracking by tx index.
 	logsByTx      []atomic.Pointer[txLogs]
 	preimagesByTx []atomic.Pointer[txPreimages]
-
-	// for account prefetching
-	addressesToPrefetch [][]byte
 }
 
 func NewStateDBLastWriterBlockState(statedb *state.StateDB, txHashs []common.Hash, workerCount int) *StateDBLastWriterBlockState {
@@ -561,16 +558,10 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 		return nil
 	}
 
-	// if b.addressesToPrefetch == nil || cap(b.addressesToPrefetch) < len(ws.accounts) {
-	// 	// reserve new space for address prefetching
-	// 	b.addressesToPrefetch = make([][]byte, len(ws.accounts))
-	// } else {
-	// 	// just clear the original space
-	// 	clear(b.addressesToPrefetch)
-	// }
+	addressesToPrefetch := make([][]byte, len(ws.accounts))
 
 	ws.Range(func(addr common.Address, writes *AccountWriteSet) {
-		// b.addressesToPrefetch = append(b.addressesToPrefetch, addr[:])
+		addressesToPrefetch = append(addressesToPrefetch, addr[:])
 
 		switch writes.lifecycle {
 		case lifecycleCreated:
@@ -618,7 +609,7 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 		}
 	})
 
-	// b.statedb.Prefetch(b.addressesToPrefetch)
+	b.statedb.Prefetch(addressesToPrefetch)
 
 	return nil
 }
@@ -815,7 +806,7 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 	}
 
 	b.statedb.SetError(b.dbErr)
-	b.statedb.FinaliseHelper(deleteEmptyObjects, true)
+	b.statedb.FinaliseHelper(deleteEmptyObjects, false)
 	return nil
 }
 

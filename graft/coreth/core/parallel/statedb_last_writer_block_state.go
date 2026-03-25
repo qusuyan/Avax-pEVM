@@ -83,6 +83,18 @@ type txPreimages struct {
 	entries map[common.Hash][]byte
 }
 
+type accountCacheEntry struct {
+	ready chan struct{}
+	value *state.ParallelAccountCache
+	err   error
+}
+
+type storageCacheEntry struct {
+	ready chan struct{}
+	value *common.Hash
+	err   error
+}
+
 var txLogsPool = sync.Pool{
 	New: func() any {
 		return new(txLogs)
@@ -114,8 +126,8 @@ type StateDBLastWriterBlockState struct {
 	// objects share one container and account recreation can reset state locally.
 	objectStates sync.Map // map[common.Address]*accountObjectStates
 	// Account and storage caches are used to avoid redundant loads from StateDB for commonly accessed accounts
-	accountCache        sync.Map // map[common.Address]*atomic.Pointer[state.ParallelAccountCache]
-	accountStorageCache sync.Map // map[common.Address]*sync.Map(slot -> *atomic.Pointer[common.Hash])
+	accountCache        sync.Map // map[common.Address]*accountCacheEntry
+	accountStorageCache sync.Map // map[common.Address]*sync.Map(slot -> *storageCacheEntry)
 
 	readers []*state.ParallelReader
 
@@ -280,17 +292,18 @@ func (b *StateDBLastWriterBlockState) loadAccountCache(addr common.Address) (*st
 	if !ok {
 		return nil, false
 	}
-	ptr := value.(*atomic.Pointer[state.ParallelAccountCache])
-	return ptr.Load(), true
+	entry := value.(*accountCacheEntry)
+	<-entry.ready
+	return entry.value, true
 }
 
-func (b *StateDBLastWriterBlockState) getOrCreateAccountCachePtr(addr common.Address) *atomic.Pointer[state.ParallelAccountCache] {
-	if ptr, ok := b.accountCache.Load(addr); ok {
-		return ptr.(*atomic.Pointer[state.ParallelAccountCache])
+func (b *StateDBLastWriterBlockState) getOrCreateAccountCacheEntry(addr common.Address) (*accountCacheEntry, bool) {
+	if entry, ok := b.accountCache.Load(addr); ok {
+		return entry.(*accountCacheEntry), true
 	}
-	created := &atomic.Pointer[state.ParallelAccountCache]{}
-	ptr, _ := b.accountCache.LoadOrStore(addr, created)
-	return ptr.(*atomic.Pointer[state.ParallelAccountCache])
+	created := &accountCacheEntry{ready: make(chan struct{})}
+	entry, loaded := b.accountCache.LoadOrStore(addr, created)
+	return entry.(*accountCacheEntry), loaded
 }
 
 func (b *StateDBLastWriterBlockState) getOrCreateAccountStorageCache(addr common.Address) *sync.Map {
@@ -302,92 +315,109 @@ func (b *StateDBLastWriterBlockState) getOrCreateAccountStorageCache(addr common
 	return cache.(*sync.Map)
 }
 
-func (b *StateDBLastWriterBlockState) getOrCreateStoragePtr(addr common.Address, slot common.Hash) *atomic.Pointer[common.Hash] {
-	storage := b.getOrCreateAccountStorageCache(addr)
-	if ptr, ok := storage.Load(slot); ok {
-		return ptr.(*atomic.Pointer[common.Hash])
+func (b *StateDBLastWriterBlockState) loadStorageCache(addr common.Address, slot common.Hash) (*common.Hash, bool) {
+	cache, ok := b.accountStorageCache.Load(addr)
+	if !ok {
+		return nil, false
 	}
-	created := &atomic.Pointer[common.Hash]{}
-	ptr, _ := storage.LoadOrStore(slot, created)
-	return ptr.(*atomic.Pointer[common.Hash])
+	storage := cache.(*sync.Map)
+	entry, ok := storage.Load(slot)
+	if !ok {
+		return nil, false
+	}
+	cacheEntry := entry.(*storageCacheEntry)
+	<-cacheEntry.ready
+	return cacheEntry.value, true
+}
+
+func (b *StateDBLastWriterBlockState) getOrCreateStorageEntry(addr common.Address, slot common.Hash) (*storageCacheEntry, bool) {
+	storage := b.getOrCreateAccountStorageCache(addr)
+	if entry, ok := storage.Load(slot); ok {
+		return entry.(*storageCacheEntry), true
+	}
+	created := &storageCacheEntry{ready: make(chan struct{})}
+	entry, loaded := storage.LoadOrStore(slot, created)
+	return entry.(*storageCacheEntry), loaded
 }
 
 func (b *StateDBLastWriterBlockState) getOrLoadAccountCache(addr common.Address, workerID int) (*state.ParallelAccountCache, error) {
-	cachePtr := b.getOrCreateAccountCachePtr(addr)
-	if cache := cachePtr.Load(); cache != nil {
-		return cache, nil
+	reader, err := b.stateReaderForWorker(workerID)
+	if err != nil {
+		return nil, err
+	}
+	entry, loaded := b.getOrCreateAccountCacheEntry(addr)
+	if loaded {
+		<-entry.ready
+		return entry.value, entry.err
+	}
+	cache, err := reader.GetAccount(addr)
+	entry.value = cache
+	entry.err = err
+	close(entry.ready)
+	return cache, err
+}
+
+func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot common.Hash, workerID int) (*common.Hash, error) {
+	if value, ok := b.loadStorageCache(addr, slot); ok {
+		return value, nil
 	}
 	reader, err := b.stateReaderForWorker(workerID)
 	if err != nil {
 		return nil, err
 	}
-	cache, err := reader.GetAccount(addr)
-	if err != nil {
-		return nil, err
-	}
-	cachePtr.CompareAndSwap(nil, cache)
-	return cache, nil
-}
-
-func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot common.Hash, workerID int) (common.Hash, error) {
-	cachePtr := b.getOrCreateStoragePtr(addr, slot)
-	if cache := cachePtr.Load(); cache != nil {
-		return *cache, nil
+	entry, loaded := b.getOrCreateStorageEntry(addr, slot)
+	if loaded {
+		<-entry.ready
+		return entry.value, entry.err
 	}
 	account, err := b.getOrLoadAccountCache(addr, workerID)
 	if err != nil {
-		return common.Hash{}, err
+		entry.err = err
+		close(entry.ready)
+		return nil, err
 	}
 	if account == nil || account.Data == nil {
-		return common.Hash{}, nil
-	}
-	reader, err := b.stateReaderForWorker(workerID)
-	if err != nil {
-		return common.Hash{}, err
+		close(entry.ready)
+		return nil, nil
 	}
 	value, err := reader.GetState(addr, account.Data.Root, slot)
 	if err != nil {
-		return common.Hash{}, err
+		entry.err = err
+		close(entry.ready)
+		return nil, err
 	}
-	valueCopy := value
-	cachePtr.CompareAndSwap(nil, &valueCopy)
+	entry.value = value
+	close(entry.ready)
 	return value, nil
 }
 
 // ========================== Functions for Cache Preload Helpers ============================
 
-func (b *StateDBLastWriterBlockState) buildPreloadAccountCache(addr common.Address) *state.ParallelAccountCache {
-	cache, ok := b.loadAccountCache(addr)
-	if !ok || cache == nil || cache.Data == nil {
-		return nil
-	}
-	if value, ok := b.accountStorageCache.Load(addr); ok {
-		value.(*sync.Map).Range(func(k, v any) bool {
-			slot := k.(common.Hash)
-			ptr := v.(*atomic.Pointer[common.Hash])
-			storageValue := ptr.Load()
-			if storageValue == nil {
+func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
+	var load_err error
+	b.objectStates.Range(func(addrRaw, writesRaw any) bool {
+		addr := addrRaw.(common.Address)
+		writes := writesRaw.(*accountObjectStates)
+		cache, ok := b.loadAccountCache(addr)
+		if !ok || cache == nil || cache.Data == nil {
+			return true // continue to the next account if cache is not present
+		}
+		writes.storage.Range(func(keyRaw, _ any) bool {
+			slotKey := keyRaw.(common.Hash)
+			storageCache, ok := b.loadStorageCache(addr, slotKey)
+			if !ok || storageCache == nil {
+				// continue to the next slot if the storage slot is not in cache
 				return true
 			}
 			if cache.Storage == nil {
 				cache.Storage = make(map[common.Hash]common.Hash)
 			}
-			cache.Storage[slot] = *storageValue
+			cache.Storage[slotKey] = *storageCache
 			return true
 		})
-	}
-	return cache
-}
-
-func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
-	var load_err error
-	b.objectStates.Range(func(k, _ any) bool {
-		addr := k.(common.Address)
-		if cache := b.buildPreloadAccountCache(addr); cache != nil {
-			if err := b.statedb.PreloadParallelAccount(cache); err != nil {
-				load_err = err
-				return false
-			}
+		if err := b.statedb.PreloadParallelAccount(cache); err != nil {
+			load_err = err
+			return false
 		}
 		return true
 	})
@@ -490,7 +520,11 @@ func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountField
 		if err != nil {
 			return nil, err
 		}
-		return &VersionedValue{Value: NewStorageValue(value), Version: COMMITTED_VERSION}, nil
+		checkedValue := common.Hash{}
+		if value != nil {
+			checkedValue = *value // return the actual value if the storage slot exists
+		}
+		return &VersionedValue{Value: NewStorageValue(checkedValue), Version: COMMITTED_VERSION}, nil
 	case StateObjectExtra:
 		return &VersionedValue{Value: NewExtraValue(cache.Data.Extra), Version: COMMITTED_VERSION}, nil
 	default:
@@ -527,16 +561,16 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 		return nil
 	}
 
-	if b.addressesToPrefetch == nil || cap(b.addressesToPrefetch) < len(ws.accounts) {
-		// reserve new space for address prefetching
-		b.addressesToPrefetch = make([][]byte, len(ws.accounts))
-	} else {
-		// just clear the original space
-		clear(b.addressesToPrefetch)
-	}
+	// if b.addressesToPrefetch == nil || cap(b.addressesToPrefetch) < len(ws.accounts) {
+	// 	// reserve new space for address prefetching
+	// 	b.addressesToPrefetch = make([][]byte, len(ws.accounts))
+	// } else {
+	// 	// just clear the original space
+	// 	clear(b.addressesToPrefetch)
+	// }
 
 	ws.Range(func(addr common.Address, writes *AccountWriteSet) {
-		b.addressesToPrefetch = append(b.addressesToPrefetch, addr[:])
+		// b.addressesToPrefetch = append(b.addressesToPrefetch, addr[:])
 
 		switch writes.lifecycle {
 		case lifecycleCreated:
@@ -584,7 +618,7 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 		}
 	})
 
-	b.statedb.Prefetch(b.addressesToPrefetch)
+	// b.statedb.Prefetch(b.addressesToPrefetch)
 
 	return nil
 }
@@ -781,7 +815,7 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 	}
 
 	b.statedb.SetError(b.dbErr)
-	b.statedb.FinaliseHelper(deleteEmptyObjects, false)
+	b.statedb.FinaliseHelper(deleteEmptyObjects, true)
 	return nil
 }
 

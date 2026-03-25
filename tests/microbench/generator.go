@@ -238,27 +238,14 @@ func (z *zipfSampler) sample(rng *rand.Rand) int {
 	return i
 }
 
-// sampleKeys draws count distinct keys uniformly at random from [0, numKeys).
-// If count >= numKeys all keys are returned in shuffled order.
+// sampleKeys draws count keys uniformly at random from [0, numKeys),
+// sampling with replacement.
 func sampleKeys(rng *rand.Rand, numKeys, count int) []int {
-	if count >= numKeys {
-		keys := make([]int, numKeys)
-		for i := range keys {
-			keys[i] = i
-		}
-		rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-		return keys
+	keys := make([]int, count)
+	for i := range keys {
+		keys[i] = rng.IntN(numKeys)
 	}
-	// Partial Fisher-Yates: draw count items without replacement.
-	pool := make([]int, numKeys)
-	for i := range pool {
-		pool[i] = i
-	}
-	for i := 0; i < count; i++ {
-		j := i + rng.IntN(numKeys-i)
-		pool[i], pool[j] = pool[j], pool[i]
-	}
-	return pool[:count]
+	return keys
 }
 
 // packCalldata ABI-encodes the call for the configured operation.

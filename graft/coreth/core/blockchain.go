@@ -34,7 +34,10 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,7 +182,114 @@ const (
 	// trieCleanCacheStatsNamespace is the namespace to surface stats from the trie
 	// clean cache's underlying fastcache.
 	trieCleanCacheStatsNamespace = "hashdb/memcache/clean/fastcache"
+
+	blockTimingLogFileEnv   = "CORETH_PER_BLOCK_TIMING_LOG_FILE"
+	blockTimingLogAppendEnv = "CORETH_PER_BLOCK_TIMING_LOG_APPEND"
 )
+
+type blockTimingLogger struct {
+	mu   sync.Mutex
+	file *os.File
+}
+
+func newBlockTimingLoggerFromEnv() *blockTimingLogger {
+	path := strings.TrimSpace(os.Getenv(blockTimingLogFileEnv))
+	if path == "" {
+		return nil
+	}
+
+	appendMode := false
+	if raw, ok := os.LookupEnv(blockTimingLogAppendEnv); ok {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			log.Error("Invalid per-block timing append setting, defaulting to false", "env", blockTimingLogAppendEnv, "value", raw, "err", err)
+		} else {
+			appendMode = parsed
+		}
+	}
+
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Error("Failed to create per-block timing log directory", "path", path, "err", err)
+			return nil
+		}
+	}
+
+	flags := os.O_CREATE | os.O_WRONLY
+	if appendMode {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+
+	file, err := os.OpenFile(path, flags, 0o644)
+	if err != nil {
+		log.Error("Failed to open per-block timing log file", "path", path, "err", err)
+		return nil
+	}
+
+	logger := &blockTimingLogger{file: file}
+	shouldWriteHeader := true
+	if appendMode {
+		if info, err := file.Stat(); err != nil {
+			log.Error("Failed to stat per-block timing log file", "path", path, "err", err)
+		} else {
+			shouldWriteHeader = info.Size() == 0
+		}
+	}
+	if shouldWriteHeader {
+		if _, err := fmt.Fprintln(file, "block_number,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes"); err != nil {
+			log.Error("Failed to write per-block timing log header", "path", path, "err", err)
+			if closeErr := file.Close(); closeErr != nil {
+				log.Error("Failed to close per-block timing log file after header write failure", "path", path, "err", closeErr)
+			}
+			return nil
+		}
+	}
+	log.Info("Output logged to %s\n", path)
+	return logger
+}
+
+func (l *blockTimingLogger) Close() error {
+	if l == nil {
+		return nil
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.file == nil {
+		return nil
+	}
+	err := l.file.Close()
+	l.file = nil
+	return err
+}
+
+func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration, validationTime time.Duration, commitTime time.Duration, reexecutes int64) {
+	if l == nil || block == nil {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.file == nil {
+		return
+	}
+
+	if _, err := fmt.Fprintf(
+		l.file,
+		"%d,%d,%d,%d,%d\n",
+		block.NumberU64(),
+		execTime.Nanoseconds(),
+		validationTime.Nanoseconds(),
+		commitTime.Nanoseconds(),
+		reexecutes,
+	); err != nil {
+		log.Error("Failed to write per-block timing log entry", "block", block.NumberU64(), "hash", block.Hash(), "err", err)
+	}
+}
 
 // CacheConfig contains the configuration values for the trie database
 // and state snapshot these are resident in a blockchain.
@@ -382,6 +492,8 @@ type BlockChain struct {
 
 	// [txIndexTailLock] is used to synchronize the updating of the tx index tail.
 	txIndexTailLock sync.Mutex
+
+	blockTimingLogger *blockTimingLogger
 }
 
 // NewBlockChain returns a fully initialised block chain using information
@@ -431,6 +543,7 @@ func NewBlockChain(
 		acceptorQueue:     make(chan *types.Block, cacheConfig.AcceptorQueueLimit),
 		quit:              make(chan struct{}),
 		acceptedLogsCache: NewFIFOCache[common.Hash, [][]*types.Log](cacheConfig.AcceptedCacheSize),
+		blockTimingLogger: newBlockTimingLoggerFromEnv(),
 	}
 	bc.stateCache = extstate.NewDatabaseWithNodeDB(bc.db, bc.triedb)
 	bc.validator = NewBlockValidator(chainConfig, bc, engine)
@@ -1020,6 +1133,9 @@ func (bc *BlockChain) Stop() {
 	if err := bc.triedb.Close(); err != nil {
 		log.Error("Failed to close trie database", "err", err)
 	}
+	if err := bc.blockTimingLogger.Close(); err != nil {
+		log.Error("Failed to close per-block timing log file", "err", err)
+	}
 	log.Info("Blockchain stopped")
 }
 
@@ -1391,6 +1507,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 
 	// Process block using the parent state as reference point
 	pstart := time.Now()
+	reexecStart := reexecutionCounter.Snapshot().Count()
 	receipts, logs, usedGas, err := bc.processor.Process(block, parent, statedb, bc.vmConfig)
 	if serr := statedb.Error(); serr != nil {
 		log.Error("statedb error encountered", "err", serr, "number", block.Number(), "hash", block.Hash())
@@ -1400,6 +1517,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		return err
 	}
 	ptime := time.Since(pstart)
+	reexecCount := reexecutionCounter.Snapshot().Count() - reexecStart
 
 	// Validate the state using the default validator
 	vstart := time.Now()
@@ -1430,6 +1548,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 	// or the state trie to disk.
 	// Note: in pruning mode, this prevents us from generating a reference to the state root.
 	if !writes {
+		bc.blockTimingLogger.LogBlock(block, ptime, vtime, 0, reexecCount)
 		return nil
 	}
 
@@ -1442,12 +1561,14 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		return err
 	}
 	// Update the metrics touched during block commit
+	commitTime := time.Since(wstart)
 	accountCommitTimer.Inc(statedb.AccountCommits.Nanoseconds())   // Account commits are complete, we can mark them
 	storageCommitTimer.Inc(statedb.StorageCommits.Nanoseconds())   // Storage commits are complete, we can mark them
 	snapshotCommitTimer.Inc(statedb.SnapshotCommits.Nanoseconds()) // Snapshot commits are complete, we can mark them
 	triedbCommitTimer.Inc(statedb.TrieDBCommits.Nanoseconds())     // Trie database commits are complete, we can mark them
-	blockWriteTimer.Inc((time.Since(wstart) - statedb.AccountCommits - statedb.StorageCommits - statedb.SnapshotCommits - statedb.TrieDBCommits).Nanoseconds())
+	blockWriteTimer.Inc((commitTime - statedb.AccountCommits - statedb.StorageCommits - statedb.SnapshotCommits - statedb.TrieDBCommits).Nanoseconds())
 	blockInsertTimer.Inc(time.Since(start).Nanoseconds())
+	bc.blockTimingLogger.LogBlock(block, ptime, vtime, commitTime, reexecCount)
 
 	log.Debug("Inserted new block", "number", block.Number(), "hash", block.Hash(),
 		"parentHash", block.ParentHash(),

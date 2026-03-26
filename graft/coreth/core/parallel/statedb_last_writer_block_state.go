@@ -258,11 +258,12 @@ func (b *StateDBLastWriterBlockState) storeMergedBalanceLWW(addr common.Address,
 			currWrite, ok := curr.Value.BalanceWrite()
 			if ok {
 				merged, keep := mergeBalanceWrites(currWrite, incomingWrite)
-				if keep {
-					next = &VersionedValue{
-						Value:   StateObjectValue{balance: merged},
-						Version: version,
-					}
+				if !keep {
+					merged = &BalanceWrite{Kind: BalanceWriteDelta, Delta: BalanceDelta{Amount: uint256.Int{}}}
+				}
+				next = &VersionedValue{
+					Value:   StateObjectValue{balance: merged},
+					Version: version,
 				}
 			} else {
 				next = &VersionedValue{Value: incoming, Version: version}
@@ -469,27 +470,30 @@ func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountField
 	// removed during ApplyWriteSet for the creation lifecycle. If there is an entry here we know it happens
 	// after the account creation.
 	if entry := b.loadObjectState(addr, key); entry != nil {
-		if balanceWrite, ok := entry.Value.BalanceWrite(); key.Kind == StateObjectBalance && ok {
-			// We got a balanceWrite entry, need to resolve it before returning.
-			cache, err := b.getOrLoadAccountCache(addr, workerID)
-			if err != nil {
-				return nil, err
+		if key.Kind == StateObjectBalance {
+			if balanceWrite, ok := entry.Value.BalanceWrite(); ok {
+				if balanceWrite.Kind == BalanceWriteDelta {
+					// We got a balanceWrite entry, need to resolve it before returning.
+					cache, err := b.getOrLoadAccountCache(addr, workerID)
+					if err != nil {
+						return nil, err
+					}
+					var baseBalance *uint256.Int
+					if cache != nil && cache.Data != nil && cache.Data.Balance != nil {
+						baseBalance = cache.Data.Balance
+					}
+					resolved := resolveBalanceWrite(baseBalance, balanceWrite)
+					resolvedEntry := &VersionedValue{
+						Value:   NewBalanceSetValue(resolved),
+						Version: entry.Version,
+					}
+					ptr := b.getOrCreateObjectPtr(addr, key)
+					ptr.CompareAndSwap(entry, resolvedEntry)
+					return resolvedEntry, nil
+				}
 			}
-			var baseBalance *uint256.Int
-			if cache != nil && cache.Data != nil && cache.Data.Balance != nil {
-				baseBalance = cache.Data.Balance
-			}
-			resolved := resolveBalanceWrite(baseBalance, balanceWrite)
-			resolvedEntry := &VersionedValue{
-				Value:   NewBalanceSetValue(resolved),
-				Version: entry.Version,
-			}
-			ptr := b.getOrCreateObjectPtr(addr, key)
-			ptr.CompareAndSwap(entry, resolvedEntry)
-			return resolvedEntry, nil
-		} else {
-			return entry, nil
 		}
+		return entry, nil
 	}
 
 	// Reading from StateDB - this will first check if the account is in cache.

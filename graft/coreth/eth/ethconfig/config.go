@@ -63,8 +63,6 @@ func NewDefaultConfig() Config {
 		TrieDirtyCache:            256,
 		TrieDirtyCommitTarget:     20,
 		TriePrefetcherParallelism: 16,
-		ParallelExecutionWorkers:  0,
-		ParallelExecutionType:     "sequential",
 		SnapshotCache:             256,
 		AcceptedCacheSize:         32,
 		Miner:                     miner.Config{},

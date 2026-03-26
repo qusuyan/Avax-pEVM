@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ava-labs/libevm/core/types"
 )
@@ -47,10 +48,13 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 		runErr               atomic.Pointer[error]
 		stop                 atomic.Bool
 		wg                   sync.WaitGroup
-		reexecCnt            atomic.Int64
 	)
+
 	slots := make([]atomic.Uint32, txCount)
 	receipts := make(types.Receipts, txCount)
+	firstExecutionTimes := make([]time.Duration, txCount)
+	reexecutionTimes := make([]time.Duration, txCount)
+	reexecCounts := make([]int64, txCount)
 
 	storeErr := func(err error) {
 		if err == nil {
@@ -97,11 +101,14 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 					}
 					receipts[committed] = result.Receipt
 				} else {
-					reexecCnt.Add(1)
+					start := time.Now()
 					if err := d.Execute(workerCtx, committed, 2); err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
 					}
+					duration := time.Since(start)
+					reexecutionTimes[committed] = duration
+					reexecCounts[committed] = 1
 					result, err := d.Commit(committed)
 					if err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
@@ -127,10 +134,13 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 				runtime.Gosched()
 				continue
 			}
+			start := time.Now()
 			if err := d.Execute(workerCtx, i, 1); err != nil {
 				storeErr(&TxIndexedError{Index: i, Err: err})
 				return
 			}
+			duration := time.Since(start)
+			firstExecutionTimes[i] = duration
 			slots[i].Store(slotReady)
 		}
 	}
@@ -147,7 +157,12 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 	if got := int(nextValidateToCommit.Load()); got != txCount {
 		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", got, txCount)
 	}
-	return RunResult{Receipts: receipts, Reexec: reexecCnt.Load()}, nil
+	return RunResult{
+		Receipts:            receipts,
+		FirstExecutionTimes: firstExecutionTimes,
+		ReexecutionTimes:    reexecutionTimes,
+		ReexecCounts:        reexecCounts,
+	}, nil
 }
 
 var _ Executor = (*SequentialValidateExecutor)(nil)

@@ -2,6 +2,7 @@ package blockexecutor
 
 import (
 	"context"
+	"time"
 
 	"github.com/ava-labs/libevm/core/types"
 )
@@ -23,15 +24,18 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, erro
 
 	receipts := make(types.Receipts, txCount)
 	workerCtx := WithWorkerID(ctx, 0)
+	firstExecutionTimes := make([]time.Duration, txCount)
 
 	for i := 0; i < txCount; i++ {
 		if err := ctx.Err(); err != nil {
 			return RunResult{}, err
 		}
 
+		start := time.Now()
 		if err := d.Execute(workerCtx, i, 1); err != nil {
 			return RunResult{}, &TxIndexedError{Index: i, Err: err}
 		}
+		firstExecutionTimes[i] = time.Since(start)
 		result, err := d.Commit(i)
 		if err != nil {
 			return RunResult{}, &TxIndexedError{Index: i, Err: err}
@@ -42,7 +46,12 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, erro
 		receipts[i] = result.Receipt
 	}
 
-	return RunResult{Receipts: receipts, Reexec: 0}, nil
+	return RunResult{
+		Receipts:            receipts,
+		FirstExecutionTimes: firstExecutionTimes,
+		ReexecutionTimes:    make([]time.Duration, txCount),
+		ReexecCounts:        make([]int64, txCount),
+	}, nil
 }
 
 var _ Executor = (*SequentialExecutor)(nil)

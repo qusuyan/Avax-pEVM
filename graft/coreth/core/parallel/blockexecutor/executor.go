@@ -3,6 +3,7 @@ package blockexecutor
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ava-labs/libevm/core/types"
 )
@@ -15,8 +16,10 @@ const (
 type Factory func(cfg Config) Executor
 
 type RunResult struct {
-	Receipts types.Receipts
-	Reexec   int64
+	Receipts            types.Receipts
+	FirstExecutionTimes []time.Duration
+	ReexecutionTimes    []time.Duration
+	ReexecCounts        []int64
 }
 
 type Executor interface {

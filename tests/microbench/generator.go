@@ -201,8 +201,15 @@ func (s *Setup) NewCacheConfig(iterIdx int) *core.CacheConfig {
 		return core.DefaultCacheConfig
 	}
 	cc := core.DefaultCacheConfigWithScheme(customrawdb.FirewoodScheme)
-	cc.ChainDataDir = s.TempBase + "/" + strconv.Itoa(iterIdx)
+	cc.ChainDataDir = s.ChainDataDir(iterIdx)
 	return cc
+}
+
+func (s *Setup) ChainDataDir(iterIdx int) string {
+	if s.StateScheme != customrawdb.FirewoodScheme {
+		return ""
+	}
+	return s.TempBase + "/" + strconv.Itoa(iterIdx)
 }
 
 // zipfSampler samples indices from a Zipf-Mandelbrot distribution over [0, n).

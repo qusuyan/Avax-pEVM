@@ -2,9 +2,12 @@ package microbench
 
 import (
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
@@ -23,6 +26,28 @@ import (
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/log"
 )
+
+const (
+	microbenchScenarioEnv  = "PEVM_MICROBENCH_SCENARIO"
+	microbenchScenarioCSV  = "PEVM_MICROBENCH_SCENARIO_CSV"
+)
+
+type executorCase struct {
+	name         string
+	workers      int
+	txnStateType string
+}
+
+type opCase struct {
+	name string
+	op   OperationType
+}
+
+type benchmarkScenario struct {
+	Name   string
+	OpName string
+	Config Config
+}
 
 // TestMain registers all libevm/coreth extras before any test or benchmark runs.
 // Keep in sync with graft/coreth/core/main_test.go.
@@ -58,39 +83,12 @@ func TestMain(m *testing.M) {
 //
 // Fixed: TxsPerBlock=20, NumBlocks=5.
 func BenchmarkParallelEVM(b *testing.B) {
-	type executorCase struct {
-		name         string
-		workers      int    // 0 = serial
-		txnStateType string // only used for parallel executors; ignored otherwise
-	}
-	executors := []executorCase{
-		{"serial", 0, ""}, // serial execution with default (serial) txn state
-		{"parallel_w1_base", 1, parallel.TxnStateTypeBase},
-		{"parallel_w1_delta", 1, parallel.TxnStateTypeDelta},
-		{"parallel_w2_base", 2, parallel.TxnStateTypeBase},
-		{"parallel_w2_delta", 2, parallel.TxnStateTypeDelta},
-		{"parallel_w4_base", 4, parallel.TxnStateTypeBase},
-		{"parallel_w4_delta", 4, parallel.TxnStateTypeDelta},
-		{"parallel_w6_base", 6, parallel.TxnStateTypeBase},
-		{"parallel_w6_delta", 6, parallel.TxnStateTypeDelta},
-		{"parallel_w8_base", 8, parallel.TxnStateTypeBase},
-		{"parallel_w8_delta", 8, parallel.TxnStateTypeDelta},
+	if encoded := os.Getenv(microbenchScenarioEnv); encoded != "" {
+		runSingleScenarioBenchmark(b, encoded)
+		return
 	}
 
-	type opCase struct {
-		name string
-		op   OperationType
-	}
-	operations := []opCase{
-		{"read", ReadOnly},
-		{"write", WriteOnly},
-		{"rw", ReadWrite},
-	}
-
-	zipfSVals := []float64{0.0, 0.5, 1.0, 1.5, 2.0}
-	txPerBlock := []int{20, 60, 100, 200, 300}
-	numKeys := []int{1, 1000}
-
+	scenarios := buildBenchmarkScenarios()
 	file, err := os.Create("benchmark_results.csv")
 	if err != nil {
 		b.Fatalf("failed to create CSV file: %v", err)
@@ -111,6 +109,41 @@ func BenchmarkParallelEVM(b *testing.B) {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
 
+	for _, scenario := range scenarios {
+		scenario := scenario
+		b.Run(scenario.Name, func(b *testing.B) {
+			runBenchmarkInSubprocess(b, scenario, writer)
+		})
+	}
+}
+
+func buildBenchmarkScenarios() []benchmarkScenario {
+	executors := []executorCase{
+		{"serial", 0, ""}, // serial execution with default (serial) txn state
+		{"parallel_w1_base", 1, parallel.TxnStateTypeBase},
+		{"parallel_w1_delta", 1, parallel.TxnStateTypeDelta},
+		{"parallel_w2_base", 2, parallel.TxnStateTypeBase},
+		{"parallel_w2_delta", 2, parallel.TxnStateTypeDelta},
+		{"parallel_w4_base", 4, parallel.TxnStateTypeBase},
+		{"parallel_w4_delta", 4, parallel.TxnStateTypeDelta},
+		{"parallel_w6_base", 6, parallel.TxnStateTypeBase},
+		{"parallel_w6_delta", 6, parallel.TxnStateTypeDelta},
+		{"parallel_w8_base", 8, parallel.TxnStateTypeBase},
+		{"parallel_w8_delta", 8, parallel.TxnStateTypeDelta},
+	}
+
+	operations := []opCase{
+		{"read", ReadOnly},
+		{"write", WriteOnly},
+		{"rw", ReadWrite},
+	}
+
+	zipfSVals := []float64{0.0, 0.5, 1.0, 1.5, 2.0}
+	txPerBlock := []int{20, 60, 100, 200, 300}
+	numKeys := []int{1, 1000}
+
+	scenarios := make([]benchmarkScenario, 0, len(numKeys)*len(txPerBlock)*len(zipfSVals)*len(operations)*len(executors))
+
 	for _, nk := range numKeys {
 		for _, tpb := range txPerBlock {
 			for _, zs := range zipfSVals {
@@ -130,19 +163,139 @@ func BenchmarkParallelEVM(b *testing.B) {
 						nk, tpb, zs, op.name)
 
 					for _, exec := range executors {
-						exec := exec
 						cfg := baseCfg
 						cfg.NumWorkers = exec.workers
 						cfg.TxnStateType = exec.txnStateType
-
-						b.Run(exec.name+"/"+scenarioName, func(b *testing.B) {
-							runBenchmark(b, cfg, op.name, writer)
+						scenarios = append(scenarios, benchmarkScenario{
+							Name:   exec.name + "/" + scenarioName,
+							OpName: op.name,
+							Config: cfg,
 						})
 					}
 				}
 			}
 		}
 	}
+
+	return scenarios
+}
+
+func runSingleScenarioBenchmark(b *testing.B, encoded string) {
+	var scenario benchmarkScenario
+	if err := json.Unmarshal([]byte(encoded), &scenario); err != nil {
+		b.Fatalf("failed to decode %s: %v", microbenchScenarioEnv, err)
+	}
+
+	csvPath := os.Getenv(microbenchScenarioCSV)
+	if csvPath == "" {
+		b.Fatalf("%s must be set in subprocess mode", microbenchScenarioCSV)
+	}
+
+	file, err := os.Create(csvPath)
+	if err != nil {
+		b.Fatalf("failed to create scenario CSV %q: %v", csvPath, err)
+	}
+	writer := csv.NewWriter(file)
+	defer func() {
+		writer.Flush()
+		if err := writer.Error(); err != nil {
+			b.Fatalf("failed to flush scenario CSV %q: %v", csvPath, err)
+		}
+		if err := file.Close(); err != nil {
+			b.Fatalf("failed to close scenario CSV %q: %v", csvPath, err)
+		}
+	}()
+
+	runBenchmark(b, scenario.Config, scenario.OpName, writer)
+}
+
+func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *csv.Writer) {
+	b.Helper()
+
+	encoded, err := json.Marshal(scenario)
+	if err != nil {
+		b.Fatalf("failed to encode scenario %q: %v", scenario.Name, err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		b.Fatalf("failed to resolve test binary path: %v", err)
+	}
+
+	rowPath := filepath.Join(b.TempDir(), "scenario.csv")
+	args := []string{"-test.run=^$", "-test.bench=^BenchmarkParallelEVM$"}
+	args = append(args, forwardedBenchmarkArgs()...)
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = mustGetwd(b)
+	cmd.Env = append(os.Environ(),
+		microbenchScenarioEnv+"="+string(encoded),
+		microbenchScenarioCSV+"="+rowPath,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		b.Fatalf("subprocess benchmark failed for %q: %v\n%s", scenario.Name, err, output)
+	}
+
+	row, err := readSingleCSVRow(rowPath)
+	if err != nil {
+		b.Fatalf("failed to read scenario CSV for %q: %v\n%s", scenario.Name, err, output)
+	}
+	if err := writer.Write(row); err != nil {
+		b.Fatalf("failed to append scenario CSV row for %q: %v", scenario.Name, err)
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		b.Fatalf("failed to flush combined CSV after %q: %v", scenario.Name, err)
+	}
+}
+
+func forwardedBenchmarkArgs() []string {
+	forwarded := make([]string, 0, len(os.Args))
+	for _, arg := range os.Args[1:] {
+		switch {
+		case arg == "-test.run" || arg == "-test.bench":
+			continue
+		case hasTestFlagPrefix(arg, "-test.run="), hasTestFlagPrefix(arg, "-test.bench="):
+			continue
+		case hasTestFlagPrefix(arg, "-test.benchtime="),
+			hasTestFlagPrefix(arg, "-test.count="),
+			hasTestFlagPrefix(arg, "-test.timeout="),
+			hasTestFlagPrefix(arg, "-test.cpu="),
+			hasTestFlagPrefix(arg, "-test.parallel="),
+			hasTestFlagPrefix(arg, "-test.v="):
+			forwarded = append(forwarded, arg)
+		}
+	}
+	return forwarded
+}
+
+func hasTestFlagPrefix(arg, prefix string) bool {
+	return len(arg) >= len(prefix) && arg[:len(prefix)] == prefix
+}
+
+func mustGetwd(tb testing.TB) string {
+	tb.Helper()
+
+	wd, err := os.Getwd()
+	if err != nil {
+		tb.Fatalf("failed to get working directory: %v", err)
+	}
+	return wd
+}
+
+func readSingleCSVRow(path string) ([]string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	reader := csv.NewReader(file)
+	row, err := reader.Read()
+	if err != nil {
+		return nil, err
+	}
+	return row, nil
 }
 
 // runBenchmark is the inner loop for a single named scenario.
@@ -167,6 +320,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	var cumulativeReexec int64
 
 	for i := 0; i < b.N; i++ {
+		chainDataDir := setup.ChainDataDir(i)
 		db := rawdb.NewMemoryDatabase()
 		chain, err := core.NewBlockChain(
 			db, setup.NewCacheConfig(i), setup.Gspec,
@@ -179,6 +333,11 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		// Insert deploy block outside the timer; this commits contract state.
 		if _, err := chain.InsertChain(setup.DeployBlocks); err != nil {
 			chain.Stop()
+			if chainDataDir != "" {
+				if removeErr := os.RemoveAll(chainDataDir); removeErr != nil {
+					b.Fatalf("RemoveAll chain data dir iter %d: %v", i, removeErr)
+				}
+			}
 			b.Fatalf("InsertChain deploy iter %d: %v", i, err)
 		}
 
@@ -189,6 +348,11 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		if _, err := chain.InsertChain(setup.BenchmarkBlocks); err != nil {
 			b.StopTimer()
 			chain.Stop()
+			if chainDataDir != "" {
+				if removeErr := os.RemoveAll(chainDataDir); removeErr != nil {
+					b.Fatalf("RemoveAll chain data dir iter %d: %v", i, removeErr)
+				}
+			}
 			b.Fatalf("InsertChain benchmark iter %d: %v", i, err)
 		}
 
@@ -203,6 +367,11 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		cumulativeCommitTime += commitTime
 		cumulativeReexec += reexec
 		chain.Stop()
+		if chainDataDir != "" {
+			if err := os.RemoveAll(chainDataDir); err != nil {
+				b.Fatalf("RemoveAll chain data dir iter %d: %v", i, err)
+			}
+		}
 	}
 
 	latencyPerOp := int64(0)
@@ -338,6 +507,7 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 	defer f.Close()
 
 	for i := 0; i < b.N; i++ {
+		chainDataDir := setup.ChainDataDir(i)
 		db := rawdb.NewMemoryDatabase()
 		chain, err := core.NewBlockChain(
 			db, setup.NewCacheConfig(i), setup.Gspec,
@@ -350,6 +520,11 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 		// Insert deploy block outside the timer; this commits contract state.
 		if _, err := chain.InsertChain(setup.DeployBlocks); err != nil {
 			chain.Stop()
+			if chainDataDir != "" {
+				if removeErr := os.RemoveAll(chainDataDir); removeErr != nil {
+					b.Fatalf("RemoveAll chain data dir iter %d: %v", i, removeErr)
+				}
+			}
 			b.Fatalf("InsertChain deploy iter %d: %v", i, err)
 		}
 
@@ -366,6 +541,11 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 			b.StopTimer()
 			pprof.StopCPUProfile()
 			chain.Stop()
+			if chainDataDir != "" {
+				if removeErr := os.RemoveAll(chainDataDir); removeErr != nil {
+					b.Fatalf("RemoveAll chain data dir iter %d: %v", i, removeErr)
+				}
+			}
 			b.Fatalf("InsertChain benchmark iter %d: %v", i, err)
 		}
 
@@ -377,6 +557,11 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		b.ReportMetric(float64(reexec), "reexec")
 		chain.Stop()
+		if chainDataDir != "" {
+			if err := os.RemoveAll(chainDataDir); err != nil {
+				b.Fatalf("RemoveAll chain data dir iter %d: %v", i, err)
+			}
+		}
 	}
 }
 

@@ -88,7 +88,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 	}
 
 	zipfSVals := []float64{0.0, 0.5, 1.0, 1.5, 2.0}
-	txPerBlock := []int{20, 60, 100}
+	txPerBlock := []int{20, 60, 100, 200, 300}
 	numKeys := []int{1, 1000}
 
 	file, err := os.Create("benchmark_results.csv")

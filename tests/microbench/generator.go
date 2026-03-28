@@ -128,7 +128,7 @@ func NewSetup(b *testing.B, cfg Config, rng *rand.Rand) *Setup {
 	// Block layout (blockIdx in the generator callback):
 	//   0            → deploy block: one contract creation per deployer
 	//   1..NumBlocks → benchmark block bIdx=blockIdx-1
-	contractDeployPerBlock := 10
+	contractDeployPerBlock := 30
 	numContractBlocks := (cfg.NumContracts + contractDeployPerBlock - 1) / contractDeployPerBlock
 	_, blocks, _, genErr := core.GenerateChainWithGenesis(gspec, engine, numContractBlocks+cfg.NumBlocks, 10,
 		func(blockIdx int, bg *core.BlockGen) {

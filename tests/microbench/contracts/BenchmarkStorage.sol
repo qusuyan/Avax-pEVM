@@ -25,7 +25,10 @@ contract BenchmarkStorage {
      *
      * Minimum gas: 21_000 + numSlots * 22_100  (cold SSTORE to zero → non-zero)
      */
-    function writeSlots(uint256[] calldata slotIds, uint256 value) external {
+    function writeSlots(
+        uint256[] calldata slotIds,
+        uint256 value
+    ) external payable {
         for (uint256 i = 0; i < slotIds.length; i++) {
             _slots[slotIds[i]] = value;
         }
@@ -39,7 +42,10 @@ contract BenchmarkStorage {
      *
      * Minimum gas: 21_000 + numSlots * (2_100 + 22_100)  (cold SLOAD + cold SSTORE)
      */
-    function incrementSlots(uint256[] calldata slotIds, uint256 delta) external {
+    function incrementSlots(
+        uint256[] calldata slotIds,
+        uint256 delta
+    ) external payable {
         for (uint256 i = 0; i < slotIds.length; i++) {
             _slots[slotIds[i]] += delta;
         }
@@ -51,7 +57,9 @@ contract BenchmarkStorage {
      *
      * Minimum gas: 21_000 + numSlots * 2_100  (cold SLOAD)
      */
-    function readSlots(uint256[] calldata slotIds) external view returns (uint256 sum) {
+    function readSlots(
+        uint256[] calldata slotIds
+    ) external payable returns (uint256 sum) {
         for (uint256 i = 0; i < slotIds.length; i++) {
             sum += _slots[slotIds[i]];
         }

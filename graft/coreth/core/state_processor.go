@@ -31,6 +31,7 @@ import (
 	stdctx "context"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -116,7 +117,11 @@ func (p *StateProcessor) processSerial(block *types.Block, parent *types.Header,
 			return nil, nil, 0, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
 		statedb.SetTxContext(tx.Hash(), i)
+		start := time.Now()
 		receipt, err := applyTransaction(msg, p.config, gp, statedb, header.Number, block.Hash(), tx, &usedGas, vmenv)
+		execTime := time.Since(start)
+		txFirstExecutionTimer.Inc(execTime.Nanoseconds())
+		txFistExecFinishTimer.Inc(execTime.Nanoseconds())
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
@@ -168,9 +173,14 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		return nil, nil, 0, err
 	}
 	receipts = result.Receipts
-	reexecutionCounter.Inc(result.Reexec)
 	for _, receipt := range result.Receipts {
 		allLogs = append(allLogs, receipt.Logs...)
+	}
+	txFistExecFinishTimer.Inc(result.FirstExecFinish.Nanoseconds())
+	for i := range result.FirstExecutionTimes {
+		txFirstExecutionTimer.Inc(result.FirstExecutionTimes[i].Nanoseconds())
+		txReexecutionTimer.Inc(result.ReexecutionTimes[i].Nanoseconds())
+		txReexecutionCounter.Inc(result.ReexecCounts[i])
 	}
 	var usedGas uint64
 	if len(receipts) > 0 {

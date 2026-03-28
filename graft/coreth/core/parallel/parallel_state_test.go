@@ -491,8 +491,10 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 	if cache, ok := blockState.loadAccountCache(addr); !ok || cache == nil || cache.Data == nil {
 		t.Fatal("expected shared account cache entry to be populated")
 	}
-	cachePtr := blockState.getOrCreateStoragePtr(addr, slot)
-	cache := cachePtr.Load()
+	cache, ok := blockState.loadStorageCache(addr, slot)
+	if !ok {
+		t.Fatal("expected shared storage cache entry to be populated")
+	}
 	if cache == nil || *cache != common.HexToHash("0x44") {
 		t.Fatalf("expected shared storage cache entry to be populated, got %v", cache)
 	}

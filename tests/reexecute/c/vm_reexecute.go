@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strconv"
 	"strings"
@@ -105,6 +106,31 @@ var (
 	benchmarkOutputFileArg string
 )
 
+const cpuProfileFileEnv = "CORETH_CPU_PPROF_FILE"
+
+func startCPUProfileFromEnv() (*os.File, error) {
+	path := strings.TrimSpace(os.Getenv(cpuProfileFileEnv))
+	if path == "" {
+		return nil, nil
+	}
+
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("create CPU profile directory: %w", err)
+		}
+	}
+
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open CPU profile file: %w", err)
+	}
+	if err := pprof.StartCPUProfile(file); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("start CPU profile: %w", err)
+	}
+	return file, nil
+}
+
 func init() {
 	evm.RegisterAllLibEVMExtras()
 
@@ -144,10 +170,7 @@ func init() {
 	maps.Copy(labels, customLabels)
 
 	// Set the config from the predefined configs and add to custom labels for the job.
-	baseConfigMap := map[string]any{
-		"parallel-execution-workers": parallelWorkersArg,
-	}
-	configBytesArg, err = resolvePredefinedConfig(configNameArg, baseConfigMap)
+	configBytesArg, err = resolvePredefinedConfig(configNameArg, map[string]any{"parallel-execution-workers": parallelWorkersArg})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid config name %q: %v. Valid options include %s.\n", configNameArg, err, predefinedConfigOptionsStr)
 		os.Exit(1)
@@ -158,7 +181,7 @@ func init() {
 	labels["runner"] = runnerTypeArg
 }
 
-func resolvePredefinedConfig(configName string, base map[string]any) ([]byte, error) {
+func resolvePredefinedConfig(configName string, baseConfig map[string]any) ([]byte, error) {
 	parts := strings.Split(configName, "+")
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
@@ -173,10 +196,9 @@ func resolvePredefinedConfig(configName string, base map[string]any) ([]byte, er
 		if err := json.Unmarshal([]byte(configStr), &fragment); err != nil {
 			return nil, fmt.Errorf("failed to decode preset %q: %w", part, err)
 		}
-		maps.Copy(base, fragment)
+		maps.Copy(baseConfig, fragment)
 	}
-
-	configBytes, err := json.Marshal(base)
+	configBytes, err := json.Marshal(baseConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode merged config: %w", err)
 	}
@@ -402,6 +424,19 @@ func (e *vmExecutor) execute(ctx context.Context, blockBytes []byte) error {
 }
 
 func (e *vmExecutor) executeSequence(ctx context.Context, blkChan <-chan reexecute.BlockResult) error {
+	cpuProfile, err := startCPUProfileFromEnv()
+	if err != nil {
+		return fmt.Errorf("failed to start env CPU profile: %w", err)
+	}
+	if cpuProfile != nil {
+		defer func() {
+			pprof.StopCPUProfile()
+			if err := cpuProfile.Close(); err != nil {
+				e.config.Log.Error("failed to close env CPU profile", zap.Error(err))
+			}
+		}()
+	}
+
 	blkID, err := e.vm.LastAccepted(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get last accepted block: %w", err)

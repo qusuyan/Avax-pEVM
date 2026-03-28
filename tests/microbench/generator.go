@@ -128,7 +128,7 @@ func NewSetup(b *testing.B, cfg Config, rng *rand.Rand) *Setup {
 	// Block layout (blockIdx in the generator callback):
 	//   0            → deploy block: one contract creation per deployer
 	//   1..NumBlocks → benchmark block bIdx=blockIdx-1
-	contractDeployPerBlock := 10
+	contractDeployPerBlock := 30
 	numContractBlocks := (cfg.NumContracts + contractDeployPerBlock - 1) / contractDeployPerBlock
 	_, blocks, _, genErr := core.GenerateChainWithGenesis(gspec, engine, numContractBlocks+cfg.NumBlocks, 10,
 		func(blockIdx int, bg *core.BlockGen) {
@@ -213,52 +213,40 @@ type zipfSampler struct {
 
 // newZipfSampler builds the sampler for the given exponent s and size n.
 func newZipfSampler(s float64, n int) *zipfSampler {
-	weights := make([]float64, n)
-	total := 0.0
-	for i := range weights {
-		weights[i] = math.Pow(1.0/float64(i+1), s)
-		total += weights[i]
-	}
 	cdf := make([]float64, n)
-	acc := 0.0
-	for i, w := range weights {
-		acc += w / total
-		cdf[i] = acc
+
+	c := 0.0
+	for k := 0; k < n; k++ {
+		c += 1 / math.Pow(float64(k+1), s)
+		cdf[k] = c
 	}
-	cdf[n-1] = 1.0 // guard against floating-point rounding
-	return &zipfSampler{cdf: cdf}
+
+	for k := 0; k < n; k++ {
+		cdf[k] /= c
+	}
+
+	return &zipfSampler{
+		cdf: cdf,
+	}
 }
 
 // sample draws one index from [0, n) according to the Zipf distribution.
 func (z *zipfSampler) sample(rng *rand.Rand) int {
-	i := sort.SearchFloat64s(z.cdf, rng.Float64())
-	if i >= len(z.cdf) {
-		i = len(z.cdf) - 1
-	}
-	return i
+	p := rng.Float64()
+	idx := sort.Search(len(z.cdf), func(i int) bool {
+		return z.cdf[i] >= p
+	})
+	return idx
 }
 
-// sampleKeys draws count distinct keys uniformly at random from [0, numKeys).
-// If count >= numKeys all keys are returned in shuffled order.
+// sampleKeys draws count keys uniformly at random from [0, numKeys),
+// sampling with replacement.
 func sampleKeys(rng *rand.Rand, numKeys, count int) []int {
-	if count >= numKeys {
-		keys := make([]int, numKeys)
-		for i := range keys {
-			keys[i] = i
-		}
-		rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-		return keys
+	keys := make([]int, count)
+	for i := range keys {
+		keys[i] = rng.IntN(numKeys)
 	}
-	// Partial Fisher-Yates: draw count items without replacement.
-	pool := make([]int, numKeys)
-	for i := range pool {
-		pool[i] = i
-	}
-	for i := 0; i < count; i++ {
-		j := i + rng.IntN(numKeys-i)
-		pool[i], pool[j] = pool[j], pool[i]
-	}
-	return pool[:count]
+	return keys
 }
 
 // packCalldata ABI-encodes the call for the configured operation.
@@ -268,12 +256,12 @@ func packCalldata(parsedABI abi.ABI, cfg Config, keyIDs []int) ([]byte, error) {
 		bigKeys[i] = big.NewInt(int64(k))
 	}
 	switch cfg.Operation {
-	case ReadWrite:
-		return parsedABI.Pack("incrementSlots", bigKeys, big.NewInt(1))
 	case ReadOnly:
 		return parsedABI.Pack("readSlots", bigKeys)
 	case WriteOnly: // WriteOnly
 		return parsedABI.Pack("writeSlots", bigKeys, big.NewInt(1))
+	case ReadWrite:
+		return parsedABI.Pack("incrementSlots", bigKeys, big.NewInt(1))
 	default:
 		return nil, fmt.Errorf("invalid operation type: %d", cfg.Operation)
 	}

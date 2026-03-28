@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"runtime/pprof"
 	"strconv"
 	"testing"
@@ -87,7 +88,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 	}
 
 	zipfSVals := []float64{0.0, 0.5, 1.0, 1.5, 2.0}
-	txPerBlock := []int{20, 60, 100}
+	txPerBlock := []int{20, 60, 100, 200, 300}
 	numKeys := []int{1, 1000}
 
 	file, err := os.Create("benchmark_results.csv")
@@ -105,7 +106,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"op", "zipf", "num_keys", "txs_per_block", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
+	header := []string{"num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
@@ -125,8 +126,8 @@ func BenchmarkParallelEVM(b *testing.B) {
 						GasLimit:     defaultGasLimit,
 						StateScheme:  customrawdb.FirewoodScheme,
 					}
-					scenarioName := fmt.Sprintf("op_%s/zipf_%.1f/numkeys_%d/txperblock_%d",
-						op.name, zs, nk, tpb)
+					scenarioName := fmt.Sprintf("numkeys_%d/txperblock_%d/zipf_%.1f/op_%s",
+						nk, tpb, zs, op.name)
 
 					for _, exec := range executors {
 						exec := exec
@@ -147,6 +148,8 @@ func BenchmarkParallelEVM(b *testing.B) {
 // runBenchmark is the inner loop for a single named scenario.
 func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	b.Helper()
+	// restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(cfg.NumWorkers)
+	// defer restoreGOMAXPROCS()
 
 	// Fixed seed for reproducibility across runs and executor types.
 	rng := rand.New(rand.NewPCG(42, 0))
@@ -216,10 +219,10 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	}
 
 	if err := writer.Write([]string{
-		opName,
-		strconv.FormatFloat(cfg.ZipfS, 'f', 1, 64),
 		strconv.Itoa(cfg.NumKeys),
 		strconv.Itoa(cfg.TxsPerBlock),
+		strconv.FormatFloat(cfg.ZipfS, 'f', 1, 64),
+		opName,
 		strconv.Itoa(cfg.NumWorkers),
 		cfg.TxnStateType,
 		strconv.FormatInt(latencyPerOp, 10),
@@ -235,13 +238,14 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 
 func BenchmarkProfileParallelEVM(b *testing.B) {
 	baseCfg := Config{
-		NumContracts: 1000,
+		NumContracts: 10000,
 		ZipfS:        0.0,
 		NumKeys:      1,
-		KeysPerTx:    1,
+		KeysPerTx:    5,
 		TxsPerBlock:  100,
-		NumBlocks:    5000,
-		Operation:    WriteOnly,
+		NumBlocks:    200,
+		Operation:    ReadOnly,
+		TxnStateType: parallel.TxnStateTypeDelta,
 		GasLimit:     defaultGasLimit,
 		StateScheme:  customrawdb.FirewoodScheme,
 	}
@@ -259,16 +263,65 @@ func BenchmarkProfileParallelEVM(b *testing.B) {
 		profileBenchmark(b, setup, vmCfg, "serial.prof")
 	})
 
-	fmt.Printf("Starting Parallel workload")
-
-	b.Run("parallel_w1", func(b *testing.B) {
+	b.Run("parallel_w1_proc32", func(b *testing.B) {
 		// Run parallel with 1 worker
 		cfg := baseCfg
 		cfg.NumWorkers = 1           // serial execution for profiling baseline
 		setup.TempBase = b.TempDir() // use new directory for new experiment
 		vmCfg := buildVMConfig(cfg)
-		profileBenchmark(b, setup, vmCfg, "parallel_w1.prof")
+		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(32)
+		defer restoreGOMAXPROCS()
+		profileBenchmark(b, setup, vmCfg, "parallel_w1_proc32.prof")
 	})
+
+	b.Run("parallel_w1_proc2", func(b *testing.B) {
+		// Run parallel with 1 worker
+		cfg := baseCfg
+		cfg.NumWorkers = 1           // serial execution for profiling baseline
+		setup.TempBase = b.TempDir() // use new directory for new experiment
+		vmCfg := buildVMConfig(cfg)
+		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(2)
+		defer restoreGOMAXPROCS()
+		profileBenchmark(b, setup, vmCfg, "parallel_w1_proc2.prof")
+	})
+
+	b.Run("parallel_w2_proc32", func(b *testing.B) {
+		// Run parallel with 2 workers
+		cfg := baseCfg
+		cfg.NumWorkers = 2           // serial execution for profiling baseline
+		setup.TempBase = b.TempDir() // use new directory for new experiment
+		vmCfg := buildVMConfig(cfg)
+		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(32)
+		defer restoreGOMAXPROCS()
+		profileBenchmark(b, setup, vmCfg, "parallel_w2_proc32.prof")
+	})
+
+	b.Run("parallel_w2_proc2", func(b *testing.B) {
+		// Run parallel with 2 workers
+		cfg := baseCfg
+		cfg.NumWorkers = 2           // serial execution for profiling baseline
+		setup.TempBase = b.TempDir() // use new directory for new experiment
+		vmCfg := buildVMConfig(cfg)
+		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(2)
+		defer restoreGOMAXPROCS()
+		profileBenchmark(b, setup, vmCfg, "parallel_w2_proc2.prof")
+	})
+}
+
+func setBenchmarkGOMAXPROCS(numWorkers int) func() {
+	target := 1
+	if numWorkers > 0 {
+		target = numWorkers
+	}
+	if override := os.Getenv("PEVM_BENCH_GOMAXPROCS"); override != "" {
+		if parsed, err := strconv.Atoi(override); err == nil && parsed > 0 {
+			target = parsed
+		}
+	}
+	previous := runtime.GOMAXPROCS(target)
+	return func() {
+		runtime.GOMAXPROCS(previous)
+	}
 }
 
 func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName string) {

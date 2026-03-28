@@ -213,29 +213,30 @@ type zipfSampler struct {
 
 // newZipfSampler builds the sampler for the given exponent s and size n.
 func newZipfSampler(s float64, n int) *zipfSampler {
-	weights := make([]float64, n)
-	total := 0.0
-	for i := range weights {
-		weights[i] = math.Pow(1.0/float64(i+1), s)
-		total += weights[i]
-	}
 	cdf := make([]float64, n)
-	acc := 0.0
-	for i, w := range weights {
-		acc += w / total
-		cdf[i] = acc
+
+	c := 0.0
+	for k := 0; k < n; k++ {
+		c += 1 / math.Pow(float64(k+1), s)
+		cdf[k] = c
 	}
-	cdf[n-1] = 1.0 // guard against floating-point rounding
-	return &zipfSampler{cdf: cdf}
+
+	for k := 0; k < n; k++ {
+		cdf[k] /= c
+	}
+
+	return &zipfSampler{
+		cdf: cdf,
+	}
 }
 
 // sample draws one index from [0, n) according to the Zipf distribution.
 func (z *zipfSampler) sample(rng *rand.Rand) int {
-	i := sort.SearchFloat64s(z.cdf, rng.Float64())
-	if i >= len(z.cdf) {
-		i = len(z.cdf) - 1
-	}
-	return i
+	p := rng.Float64()
+	idx := sort.Search(len(z.cdf), func(i int) bool {
+		return z.cdf[i] >= p
+	})
+	return idx
 }
 
 // sampleKeys draws count keys uniformly at random from [0, numKeys),
@@ -255,12 +256,12 @@ func packCalldata(parsedABI abi.ABI, cfg Config, keyIDs []int) ([]byte, error) {
 		bigKeys[i] = big.NewInt(int64(k))
 	}
 	switch cfg.Operation {
-	case ReadWrite:
-		return parsedABI.Pack("incrementSlots", bigKeys, big.NewInt(1))
 	case ReadOnly:
 		return parsedABI.Pack("readSlots", bigKeys)
 	case WriteOnly: // WriteOnly
 		return parsedABI.Pack("writeSlots", bigKeys, big.NewInt(1))
+	case ReadWrite:
+		return parsedABI.Pack("incrementSlots", bigKeys, big.NewInt(1))
 	default:
 		return nil, fmt.Errorf("invalid operation type: %d", cfg.Operation)
 	}

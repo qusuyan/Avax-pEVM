@@ -25,6 +25,7 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, erro
 	receipts := make(types.Receipts, txCount)
 	workerCtx := WithWorkerID(ctx, 0)
 	firstExecutionTimes := make([]time.Duration, txCount)
+	blockStart := time.Now()
 
 	for i := 0; i < txCount; i++ {
 		if err := ctx.Err(); err != nil {
@@ -49,6 +50,7 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, erro
 	return RunResult{
 		Receipts:            receipts,
 		FirstExecutionTimes: firstExecutionTimes,
+		FirstExecFinish:     time.Since(blockStart),
 		ReexecutionTimes:    make([]time.Duration, txCount),
 		ReexecCounts:        make([]int64, txCount),
 	}, nil

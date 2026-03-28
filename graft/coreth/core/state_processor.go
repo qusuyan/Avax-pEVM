@@ -119,7 +119,9 @@ func (p *StateProcessor) processSerial(block *types.Block, parent *types.Header,
 		statedb.SetTxContext(tx.Hash(), i)
 		start := time.Now()
 		receipt, err := applyTransaction(msg, p.config, gp, statedb, header.Number, block.Hash(), tx, &usedGas, vmenv)
-		txFirstExecutionTimer.Inc(time.Since(start).Nanoseconds())
+		execTime := time.Since(start)
+		txFirstExecutionTimer.Inc(execTime.Nanoseconds())
+		txFistExecFinishTimer.Inc(execTime.Nanoseconds())
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
@@ -174,6 +176,7 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 	for _, receipt := range result.Receipts {
 		allLogs = append(allLogs, receipt.Logs...)
 	}
+	txFistExecFinishTimer.Inc(result.FirstExecFinish.Nanoseconds())
 	for i := range result.FirstExecutionTimes {
 		txFirstExecutionTimer.Inc(result.FirstExecutionTimes[i].Nanoseconds())
 		txReexecutionTimer.Inc(result.ReexecutionTimes[i].Nanoseconds())

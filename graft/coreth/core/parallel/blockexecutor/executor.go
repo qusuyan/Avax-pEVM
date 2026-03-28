@@ -18,6 +18,7 @@ type Factory func(cfg Config) Executor
 type RunResult struct {
 	Receipts            types.Receipts
 	FirstExecutionTimes []time.Duration
+	FirstExecFinish     time.Duration
 	ReexecutionTimes    []time.Duration
 	ReexecCounts        []int64
 }

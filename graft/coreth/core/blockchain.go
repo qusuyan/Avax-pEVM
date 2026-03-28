@@ -37,7 +37,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,6 +75,7 @@ import (
 	ffi "github.com/ava-labs/firewood-go-ethhash/ffi"
 	"github.com/shirou/gopsutil/cpu"
 	"github.com/shirou/gopsutil/disk"
+	"github.com/shirou/gopsutil/process"
 )
 
 // ====== If resolving merge conflicts ======
@@ -127,6 +127,7 @@ var (
 	txFirstExecutionTimer = metrics.GetOrRegisterCounter("chain/txs/executions/first", nil)
 	txReexecutionTimer    = metrics.GetOrRegisterCounter("chain/txs/executions/reexec", nil)
 	txReexecutionCounter  = metrics.GetOrRegisterCounter("chain/txs/reexec/count", nil)
+	txFistExecFinishTimer = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-only", nil)
 
 	acceptedLogsCounter  = metrics.GetOrRegisterCounter("chain/logs/accepted", nil)
 	processedLogsCounter = metrics.GetOrRegisterCounter("chain/logs/processed", nil)
@@ -145,8 +146,6 @@ var (
 	errCacheConfigNotSpecified = errors.New("must specify cache config")
 	errInvalidOldChain         = errors.New("invalid old chain")
 	errInvalidNewChain         = errors.New("invalid new chain")
-
-	reexecutionCounter = metrics.GetOrRegisterCounter("chain/block/reexec", nil)
 )
 
 const (
@@ -189,71 +188,18 @@ const (
 	// clean cache's underlying fastcache.
 	trieCleanCacheStatsNamespace = "hashdb/memcache/clean/fastcache"
 
-	cpuProfileFileEnv       = "CORETH_CPU_PPROF_FILE"
 	blockTimingLogFileEnv   = "CORETH_PER_BLOCK_TIMING_LOG_FILE"
 	blockTimingLogAppendEnv = "CORETH_PER_BLOCK_TIMING_LOG_APPEND"
 )
 
-type cpuProfile struct {
-	mu   sync.Mutex
-	file *os.File
-}
-
-func newCPUProfileFromEnv() *cpuProfile {
-	path := strings.TrimSpace(os.Getenv(cpuProfileFileEnv))
-	if path == "" {
-		return nil
-	}
-
-	if dir := filepath.Dir(path); dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			log.Error("Failed to create CPU profile directory", "path", path, "err", err)
-			return nil
-		}
-	}
-
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		log.Error("Failed to open CPU profile file", "path", path, "err", err)
-		return nil
-	}
-
-	if err := pprof.StartCPUProfile(file); err != nil {
-		log.Error("Failed to start CPU profile", "path", path, "err", err)
-		if closeErr := file.Close(); closeErr != nil {
-			log.Error("Failed to close CPU profile file after start failure", "path", path, "err", closeErr)
-		}
-		return nil
-	}
-
-	log.Info("CPU profiling enabled", "path", path)
-	return &cpuProfile{file: file}
-}
-
-func (p *cpuProfile) Close() error {
-	if p == nil {
-		return nil
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.file == nil {
-		return nil
-	}
-
-	pprof.StopCPUProfile()
-	err := p.file.Close()
-	p.file = nil
-	return err
-}
-
 type cacheDiskTracker struct {
-	device     string
-	mountpoint string
-	lastRead   uint64
-	lastWrite  uint64
-	lastSample time.Time
+	device         string
+	mountpoint     string
+	lastReadCount  uint64
+	lastWriteCount uint64
+	lastRead       uint64
+	lastWrite      uint64
+	lastSample     time.Time
 }
 
 func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
@@ -288,7 +234,7 @@ func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
 		return nil
 	}
 
-	readBytes, writeBytes, resolvedDevice, err := diskIOCountersForDevice(best.Device)
+	readCount, writeCount, readBytes, writeBytes, resolvedDevice, err := diskIOCountersForDevice(best.Device)
 	if err != nil {
 		log.Error("Failed to initialize cache disk tracking", "path", chainDataDir, "device", best.Device, "err", err)
 		return nil
@@ -296,11 +242,13 @@ func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
 
 	log.Info("Cache disk tracking enabled", "path", chainDataDir, "device", resolvedDevice, "mountpoint", best.Mountpoint)
 	return &cacheDiskTracker{
-		device:     resolvedDevice,
-		mountpoint: best.Mountpoint,
-		lastRead:   readBytes,
-		lastWrite:  writeBytes,
-		lastSample: time.Now(),
+		device:         resolvedDevice,
+		mountpoint:     best.Mountpoint,
+		lastReadCount:  readCount,
+		lastWriteCount: writeCount,
+		lastRead:       readBytes,
+		lastWrite:      writeBytes,
+		lastSample:     time.Now(),
 	}
 }
 
@@ -313,10 +261,10 @@ func pathWithinMount(path, mountpoint string) bool {
 	return path == mountpoint || strings.HasPrefix(path, mountpoint+string(filepath.Separator))
 }
 
-func diskIOCountersForDevice(device string) (uint64, uint64, string, error) {
+func diskIOCountersForDevice(device string) (uint64, uint64, uint64, uint64, string, error) {
 	counters, err := disk.IOCounters()
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, 0, 0, "", err
 	}
 
 	candidates := []string{device, filepath.Base(device)}
@@ -325,7 +273,7 @@ func diskIOCountersForDevice(device string) (uint64, uint64, string, error) {
 			continue
 		}
 		if counter, ok := counters[candidate]; ok {
-			return counter.ReadBytes, counter.WriteBytes, candidate, nil
+			return counter.ReadCount, counter.WriteCount, counter.ReadBytes, counter.WriteBytes, candidate, nil
 		}
 	}
 
@@ -335,77 +283,103 @@ func diskIOCountersForDevice(device string) (uint64, uint64, string, error) {
 				continue
 			}
 			if filepath.Base(name) == candidate {
-				return counter.ReadBytes, counter.WriteBytes, name, nil
+				return counter.ReadCount, counter.WriteCount, counter.ReadBytes, counter.WriteBytes, name, nil
 			}
 		}
 	}
 
-	return 0, 0, "", fmt.Errorf("no IO counters found for device %q", device)
+	return 0, 0, 0, 0, "", fmt.Errorf("no IO counters found for device %q", device)
 }
 
-func (t *cacheDiskTracker) Sample() (uint64, uint64, float64, float64, bool) {
+func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, float64, float64, float64, float64, bool) {
 	if t == nil {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
 
-	readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
+	readCount, writeCount, readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
 	if err != nil {
 		log.Error("Failed to sample cache disk IO counters", "device", t.device, "mountpoint", t.mountpoint, "err", err)
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
 
 	now := time.Now()
 	elapsedSeconds := now.Sub(t.lastSample).Seconds()
+	readCountDelta := readCount - t.lastReadCount
+	writeCountDelta := writeCount - t.lastWriteCount
 	readDelta := readBytes - t.lastRead
 	writeDelta := writeBytes - t.lastWrite
 
+	t.lastReadCount = readCount
+	t.lastWriteCount = writeCount
 	t.lastRead = readBytes
 	t.lastWrite = writeBytes
 	t.lastSample = now
 
 	if elapsedSeconds <= 0 {
-		return readDelta, writeDelta, 0, 0, true
+		return readCountDelta, writeCountDelta, readDelta, writeDelta, 0, 0, 0, 0, true
 	}
 
-	return readDelta, writeDelta, float64(readDelta) / elapsedSeconds, float64(writeDelta) / elapsedSeconds, true
+	return readCountDelta, writeCountDelta, readDelta, writeDelta,
+		float64(readCountDelta) / elapsedSeconds, float64(writeCountDelta) / elapsedSeconds,
+		float64(readDelta) / elapsedSeconds, float64(writeDelta) / elapsedSeconds, true
+}
+
+func (t *cacheDiskTracker) ResetSampleStart() bool {
+	if t == nil {
+		return false
+	}
+
+	readCount, writeCount, readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
+	if err != nil {
+		log.Error("Failed to reset cache disk IO counters", "device", t.device, "mountpoint", t.mountpoint, "err", err)
+		return false
+	}
+
+	t.lastReadCount = readCount
+	t.lastWriteCount = writeCount
+	t.lastRead = readBytes
+	t.lastWrite = writeBytes
+	t.lastSample = time.Now()
+	return true
 }
 
 type cpuTracker struct {
-	lastTimes cpu.TimesStat
+	p *process.Process
 }
 
 func newCPUTracker() *cpuTracker {
-	times, err := cpu.Times(false)
+	p, err := process.NewProcess(int32(os.Getpid()))
 	if err != nil {
 		log.Error("Failed to initialize CPU tracking", "err", err)
 		return nil
 	}
-	if len(times) == 0 {
-		log.Error("Failed to initialize CPU tracking: no CPU times returned")
-		return nil
-	}
-	return &cpuTracker{lastTimes: times[0]}
+	return &cpuTracker{p: p}
 }
 
 func (t *cpuTracker) Sample() (float64, bool) {
 	if t == nil {
 		return 0, false
 	}
-
-	times, err := cpu.Times(false)
+	utilization, err := t.p.Percent(0)
 	if err != nil {
 		log.Error("Failed to sample CPU utilization", "err", err)
 		return 0, false
 	}
-	if len(times) == 0 {
-		log.Error("Failed to sample CPU utilization: no CPU times returned")
-		return 0, false
+	return utilization, true
+}
+
+func (t *cpuTracker) ResetSampleStart() bool {
+	if t == nil {
+		return false
 	}
 
-	current := times[0]
-	utilization := calculateCPUUtilization(t.lastTimes, current)
-	t.lastTimes = current
-	return utilization, true
+	_, err := t.p.Percent(0)
+	if err != nil {
+		log.Error("Failed to sample CPU utilization", "err", err)
+		return false
+	}
+
+	return true
 }
 
 func calculateCPUUtilization(previous, current cpu.TimesStat) float64 {
@@ -436,10 +410,13 @@ func cpuTotals(times cpu.TimesStat) (total float64, busy float64) {
 }
 
 type blockTimingLogger struct {
-	mu               sync.Mutex
-	file             *os.File
-	cacheDiskTracker *cacheDiskTracker
-	cpuTracker       *cpuTracker
+	file                      *os.File
+	cacheDiskTracker          *cacheDiskTracker
+	cpuTracker                *cpuTracker
+	reexecuteStart            int64
+	firstExecutionStart       int64
+	reexecutionTimeStart      int64
+	firstExecutionFinishStart int64
 }
 
 func newBlockTimingLoggerFromEnv(cacheDiskTracker *cacheDiskTracker, cpuTracker *cpuTracker) *blockTimingLogger {
@@ -488,7 +465,7 @@ func newBlockTimingLoggerFromEnv(cacheDiskTracker *cacheDiskTracker, cpuTracker 
 		}
 	}
 	if shouldWriteHeader {
-		if _, err := fmt.Fprintln(file, "block_number,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,storage_read_time_ns,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
+		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,first_execution_finish_time_ns,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
 			log.Error("Failed to write per-block timing log header", "path", path, "err", err)
 			if closeErr := file.Close(); closeErr != nil {
 				log.Error("Failed to close per-block timing log file after header write failure", "path", path, "err", closeErr)
@@ -505,9 +482,6 @@ func (l *blockTimingLogger) Close() error {
 		return nil
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	if l.file == nil {
 		return nil
 	}
@@ -516,22 +490,36 @@ func (l *blockTimingLogger) Close() error {
 	return err
 }
 
-func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration, validationTime time.Duration, commitTime time.Duration, reexecutes int64, firstExecutionTime time.Duration, reexecutionTime time.Duration, storageReadTime time.Duration) {
-	if l == nil || block == nil {
+func (l *blockTimingLogger) StartSample() {
+	if l == nil {
 		return
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.cacheDiskTracker.ResetSampleStart()
+	l.cpuTracker.ResetSampleStart()
+	l.reexecuteStart = txReexecutionCounter.Snapshot().Count()
+	l.firstExecutionStart = txFirstExecutionTimer.Snapshot().Count()
+	l.reexecutionTimeStart = txReexecutionTimer.Snapshot().Count()
+	l.firstExecutionFinishStart = txFistExecFinishTimer.Snapshot().Count()
+}
+
+func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration, validationTime time.Duration, commitTime time.Duration, storageReadTime time.Duration) {
+	if l == nil || block == nil {
+		return
+	}
 
 	if l.file == nil {
 		return
 	}
 
-	readBytes, writeBytes, readBytesPerSecond, writeBytesPerSecond, ok := l.cacheDiskTracker.Sample()
+	readRequests, writeRequests, readBytes, writeBytes, readIOPS, writeIOPS, readBytesPerSecond, writeBytesPerSecond, ok := l.cacheDiskTracker.Sample()
 	if !ok {
+		readRequests = 0
+		writeRequests = 0
 		readBytes = 0
 		writeBytes = 0
+		readIOPS = 0
+		writeIOPS = 0
 		readBytesPerSecond = 0
 		writeBytesPerSecond = 0
 	}
@@ -540,17 +528,28 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 		cpuUtilization = 0
 	}
 
+	reexecutes := txReexecutionCounter.Snapshot().Count() - l.reexecuteStart
+	firstExecutionTime := txFirstExecutionTimer.Snapshot().Count() - l.firstExecutionStart
+	reexecutionTime := txReexecutionTimer.Snapshot().Count() - l.reexecutionTimeStart
+	firstExecutionFinishTime := txFistExecFinishTimer.Snapshot().Count() - l.firstExecutionFinishStart
+
 	if _, err := fmt.Fprintf(
 		l.file,
-		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f\n",
+		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f\n",
 		block.NumberU64(),
+		block.Transactions().Len(),
 		execTime.Nanoseconds(),
 		validationTime.Nanoseconds(),
 		commitTime.Nanoseconds(),
 		reexecutes,
-		firstExecutionTime.Nanoseconds(),
-		reexecutionTime.Nanoseconds(),
+		firstExecutionTime,
+		reexecutionTime,
+		firstExecutionFinishTime,
 		storageReadTime.Nanoseconds(),
+		readRequests,
+		writeRequests,
+		readIOPS,
+		writeIOPS,
 		readBytes,
 		writeBytes,
 		readBytesPerSecond,
@@ -763,7 +762,6 @@ type BlockChain struct {
 	// [txIndexTailLock] is used to synchronize the updating of the tx index tail.
 	txIndexTailLock sync.Mutex
 
-	cpuProfile        *cpuProfile
 	blockTimingLogger *blockTimingLogger
 }
 
@@ -798,10 +796,8 @@ func NewBlockChain(
 	log.Info(strings.Repeat("-", 153))
 	log.Info("")
 
-	var cacheDiskTracker *cacheDiskTracker
-	if cacheConfig.StateScheme == customrawdb.FirewoodScheme {
-		cacheDiskTracker = newCacheDiskTracker(cacheConfig.ChainDataDir)
-	}
+	cacheDiskTracker := newCacheDiskTracker(cacheConfig.ChainDataDir)
+
 	cpuTracker := newCPUTracker()
 
 	bc := &BlockChain{
@@ -820,7 +816,6 @@ func NewBlockChain(
 		acceptorQueue:     make(chan *types.Block, cacheConfig.AcceptorQueueLimit),
 		quit:              make(chan struct{}),
 		acceptedLogsCache: NewFIFOCache[common.Hash, [][]*types.Log](cacheConfig.AcceptedCacheSize),
-		cpuProfile:        newCPUProfileFromEnv(),
 		blockTimingLogger: newBlockTimingLoggerFromEnv(cacheDiskTracker, cpuTracker),
 	}
 	bc.stateCache = extstate.NewDatabaseWithNodeDB(bc.db, bc.triedb)
@@ -1411,9 +1406,6 @@ func (bc *BlockChain) Stop() {
 	if err := bc.triedb.Close(); err != nil {
 		log.Error("Failed to close trie database", "err", err)
 	}
-	if err := bc.cpuProfile.Close(); err != nil {
-		log.Error("Failed to close CPU profile file", "err", err)
-	}
 	if err := bc.blockTimingLogger.Close(); err != nil {
 		log.Error("Failed to close per-block timing log file", "err", err)
 	}
@@ -1788,9 +1780,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 
 	// Process block using the parent state as reference point
 	pstart := time.Now()
-	reexecStart := reexecutionCounter.Snapshot().Count()
-	firstExecutionStart := txFirstExecutionTimer.Snapshot().Count()
-	reexecutionTimeStart := txReexecutionTimer.Snapshot().Count()
+	bc.blockTimingLogger.StartSample()
 	receipts, logs, usedGas, err := bc.processor.Process(block, parent, statedb, bc.vmConfig)
 	if serr := statedb.Error(); serr != nil {
 		log.Error("statedb error encountered", "err", serr, "number", block.Number(), "hash", block.Hash())
@@ -1800,10 +1790,6 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 		return err
 	}
 	ptime := time.Since(pstart)
-	reexecCount := reexecutionCounter.Snapshot().Count() - reexecStart
-	firstExecutionTime := time.Duration(txFirstExecutionTimer.Snapshot().Count() - firstExecutionStart)
-	reexecutionTime := time.Duration(txReexecutionTimer.Snapshot().Count() - reexecutionTimeStart)
-
 	// Validate the state using the default validator
 	vstart := time.Now()
 	if err := bc.validator.ValidateState(block, statedb, receipts, usedGas); err != nil {
@@ -1834,7 +1820,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 	// or the state trie to disk.
 	// Note: in pruning mode, this prevents us from generating a reference to the state root.
 	if !writes {
-		bc.blockTimingLogger.LogBlock(block, ptime, vtime, 0, reexecCount, firstExecutionTime, reexecutionTime, storageReadTime)
+		bc.blockTimingLogger.LogBlock(block, ptime, vtime, 0, storageReadTime)
 		return nil
 	}
 
@@ -1854,7 +1840,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 	triedbCommitTimer.Inc(statedb.TrieDBCommits.Nanoseconds())     // Trie database commits are complete, we can mark them
 	blockWriteTimer.Inc((commitTime - statedb.AccountCommits - statedb.StorageCommits - statedb.SnapshotCommits - statedb.TrieDBCommits).Nanoseconds())
 	blockInsertTimer.Inc(time.Since(start).Nanoseconds())
-	bc.blockTimingLogger.LogBlock(block, ptime, vtime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, storageReadTime)
+	bc.blockTimingLogger.LogBlock(block, ptime, vtime, commitTime, storageReadTime)
 
 	log.Debug("Inserted new block", "number", block.Number(), "hash", block.Hash(),
 		"parentHash", block.ParentHash(),
@@ -2663,7 +2649,7 @@ func ReportStats() (int64, int64, int64, int64) {
 	validationTime := accountHashTime.Count() + storageHashTime.Count() + accountUpdateTime.Count() + storageUpdateTime.Count() + blockValidationTime.Count()
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
-	reexecCount := reexecutionCounter.Snapshot().Count()
+	reexecCount := txReexecutionCounter.Snapshot().Count()
 	return execTime, validationTime, commitTime, reexecCount
 }
 
@@ -2686,5 +2672,5 @@ func ClearStats() {
 	triedbCommitTimer.Clear()
 	blockWriteTimer.Clear()
 
-	reexecutionCounter.Clear()
+	txReexecutionCounter.Clear()
 }

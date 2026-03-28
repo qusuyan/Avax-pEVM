@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,8 +54,10 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 	slots := make([]atomic.Uint32, txCount)
 	receipts := make(types.Receipts, txCount)
 	firstExecutionTimes := make([]time.Duration, txCount)
+	firstExecutionFinish := make([]time.Duration, workers)
 	reexecutionTimes := make([]time.Duration, txCount)
 	reexecCounts := make([]int64, txCount)
+	blockStart := time.Now()
 
 	storeErr := func(err error) {
 		if err == nil {
@@ -139,8 +142,8 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 				storeErr(&TxIndexedError{Index: i, Err: err})
 				return
 			}
-			duration := time.Since(start)
-			firstExecutionTimes[i] = duration
+			firstExecutionTimes[i] = time.Since(start)
+			firstExecutionFinish[workerID] = time.Since(blockStart)
 			slots[i].Store(slotReady)
 		}
 	}
@@ -160,6 +163,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 	return RunResult{
 		Receipts:            receipts,
 		FirstExecutionTimes: firstExecutionTimes,
+		FirstExecFinish:     slices.Max(firstExecutionFinish),
 		ReexecutionTimes:    reexecutionTimes,
 		ReexecCounts:        reexecCounts,
 	}, nil

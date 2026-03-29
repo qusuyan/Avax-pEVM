@@ -95,11 +95,9 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 	}
 
 	ws.Range(func(addr common.Address, writes *AccountWriteSet) {
-		switch writes.lifecycle {
-		case lifecycleCreated:
+		if writes.lifecycle == lifecycleCreated {
+			// all writes before CreateAccount are cleared
 			b.base.CreateAccount(addr)
-		case lifecycleDestructed, lifecycleCreatedAndDestructed:
-			b.base.SelfDestruct(addr)
 		}
 
 		if writes.balance != nil {
@@ -140,6 +138,11 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 				b.base.SetExtra(addr, extra)
 			}
 		}
+
+		if writes.lifecycle == lifecycleDestructed || writes.lifecycle == lifecycleCreatedAndDestructed {
+			// There will not be writes after SelfDestruct since writes will bring it back to life.
+			b.base.SelfDestruct(addr)
+		}
 	})
 	return nil
 }
@@ -179,3 +182,5 @@ func (b *SequentialBlockState) Commit(block uint64, deleteEmptyObjects bool, opt
 	}
 	return b.base.Commit(block, deleteEmptyObjects, opts...)
 }
+
+var _ BlockState = (*SequentialBlockState)(nil)

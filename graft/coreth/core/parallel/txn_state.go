@@ -40,8 +40,8 @@ func TxnStateFactoryByType(txnStateType string) TxnStateFactory {
 	case TxnStateTypeBase:
 		return NewParallelTxnState
 	case TxnStateTypeDelta:
-		fallthrough
-	default:
 		return NewParallelDeltaTxnState
+	default:
+		return nil
 	}
 }

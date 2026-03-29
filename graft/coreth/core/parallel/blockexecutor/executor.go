@@ -58,9 +58,9 @@ func FactoryByType(executorType string) Factory {
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
 	case ExecutorTypeSequential:
-		fallthrough
-	default:
 		return NewSequentialExecutorFactory
+	default:
+		return nil
 	}
 }
 

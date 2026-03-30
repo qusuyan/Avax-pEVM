@@ -17,6 +17,7 @@ type TxnState interface {
 	vm.StateDB
 	Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32)
 	ReadSet() *TxReadSet
+	WriteSet() *TxWriteSet
 	CommitTxn() error
 	GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash) []*types.Log
 }

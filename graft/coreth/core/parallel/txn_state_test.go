@@ -7,11 +7,13 @@ import (
 	"testing"
 
 	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/core/rawdb"
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/crypto"
 	"github.com/ava-labs/libevm/libevm/stateconf"
 	"github.com/ava-labs/libevm/params"
+	"github.com/ava-labs/libevm/triedb"
 	"github.com/holiman/uint256"
 )
 
@@ -963,5 +965,169 @@ func TestDeltaTxnStateDeltaAfterSetUpdatesAbsoluteSetInPlace(t *testing.T) {
 	write := requireWriteSetValue(t, tx.WriteSet().Get(addr, BalanceKey()), "updated absolute set balance write")
 	if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(42)) != 0 {
 		t.Fatalf("expected in-place absolute set balance 42, got %v", balance)
+	}
+}
+
+func TestDeltaTxnStateSequentialBlockStateMatchesDirectStateDBMutations(t *testing.T) {
+	existing := common.HexToAddress("0x100")
+	created := common.HexToAddress("0x200")
+	slot0 := common.HexToHash("0x01")
+	slot1 := common.HexToHash("0x02")
+	initialCode := []byte{0x60, 0x00}
+	updatedCode := []byte{0x60, 0x01, 0x55}
+	logEntry := &types.Log{
+		Address: existing,
+		Topics:  []common.Hash{common.HexToHash("0xabc")},
+		Data:    []byte{0x1, 0x2, 0x3},
+	}
+
+	newSeededState := func() *state.StateDB {
+		t.Helper()
+		db := rawdb.NewMemoryDatabase()
+		tdb := triedb.NewDatabase(db, nil)
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+		if err != nil {
+			t.Fatalf("failed to create seeded state: %v", err)
+		}
+		statedb.CreateAccount(existing)
+		statedb.SetBalance(existing, uint256.NewInt(100))
+		statedb.SetNonce(existing, 3)
+		statedb.SetCode(existing, initialCode)
+		statedb.SetState(existing, slot0, common.HexToHash("0x11"), stateconf.SkipStateKeyTransformation())
+		root, err := statedb.Commit(0, true)
+		if err != nil {
+			t.Fatalf("failed to commit seeded state: %v", err)
+		}
+		if err := tdb.Commit(root, false); err != nil {
+			t.Fatalf("failed to persist seeded trie: %v", err)
+		}
+		reopened, err := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+		if err != nil {
+			t.Fatalf("failed to reopen seeded state: %v", err)
+		}
+		return reopened
+	}
+
+	direct := newSeededState()
+	direct.AddBalance(existing, uint256.NewInt(7))
+	direct.SubBalance(existing, uint256.NewInt(2))
+	direct.SetNonce(existing, 9)
+	direct.SetCode(existing, updatedCode)
+	direct.SetState(existing, slot0, common.HexToHash("0xaa"), stateconf.SkipStateKeyTransformation())
+	direct.AddLog(&types.Log{
+		Address: logEntry.Address,
+		Topics:  append([]common.Hash(nil), logEntry.Topics...),
+		Data:    append([]byte(nil), logEntry.Data...),
+	})
+	direct.CreateAccount(created)
+	direct.AddBalance(created, uint256.NewInt(5))
+	direct.SetNonce(created, 1)
+	direct.SetState(created, slot1, common.HexToHash("0xbb"), stateconf.SkipStateKeyTransformation())
+
+	txBacked := newSeededState()
+	tx := NewDeltaTxnState(NewSequentialBlockState(txBacked), common.HexToHash("0x1234"), 2, 0, 0)
+	tx.AddBalance(existing, uint256.NewInt(7))
+	tx.SubBalance(existing, uint256.NewInt(2))
+	tx.SetNonce(existing, 9)
+	tx.SetCode(existing, updatedCode)
+	tx.SetState(existing, slot0, common.HexToHash("0xaa"))
+	tx.AddLog(&types.Log{
+		Address: logEntry.Address,
+		Topics:  append([]common.Hash(nil), logEntry.Topics...),
+		Data:    append([]byte(nil), logEntry.Data...),
+	})
+	tx.AddBalance(created, uint256.NewInt(5))
+	tx.SetNonce(created, 1)
+	tx.SetState(created, slot1, common.HexToHash("0xbb"))
+	if err := tx.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit txn state: %v", err)
+	}
+
+	assertSequentialStateEquivalent(t, direct, txBacked, []common.Address{existing, created}, map[common.Address][]common.Hash{
+		existing: {slot0},
+		created:  {slot1},
+	})
+	if got := len(txBacked.Logs()); got != len(direct.Logs()) {
+		t.Fatalf("unexpected log count: got %d want %d", got, len(direct.Logs()))
+	}
+	if got, want := txBacked.Logs()[0].Address, direct.Logs()[0].Address; got != want {
+		t.Fatalf("unexpected log address: got %s want %s", got, want)
+	}
+	if got, want := txBacked.Logs()[0].Data, direct.Logs()[0].Data; !bytes.Equal(got, want) {
+		t.Fatalf("unexpected log data: got %x want %x", got, want)
+	}
+}
+
+func TestDeltaTxnStateSequentialBlockStateExactOpposingDeltasAreNoOp(t *testing.T) {
+	addr := common.HexToAddress("0xabc")
+	slot := common.HexToHash("0x01")
+
+	newSeededState := func() *state.StateDB {
+		t.Helper()
+		db := rawdb.NewMemoryDatabase()
+		tdb := triedb.NewDatabase(db, nil)
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+		if err != nil {
+			t.Fatalf("failed to create seeded state: %v", err)
+		}
+		statedb.CreateAccount(addr)
+		statedb.SetBalance(addr, uint256.NewInt(10))
+		statedb.SetNonce(addr, 1)
+		statedb.SetState(addr, slot, common.HexToHash("0x55"), stateconf.SkipStateKeyTransformation())
+		root, err := statedb.Commit(0, true)
+		if err != nil {
+			t.Fatalf("failed to commit seeded state: %v", err)
+		}
+		if err := tdb.Commit(root, false); err != nil {
+			t.Fatalf("failed to persist seeded trie: %v", err)
+		}
+		reopened, err := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
+		if err != nil {
+			t.Fatalf("failed to reopen seeded state: %v", err)
+		}
+		return reopened
+	}
+
+	direct := newSeededState()
+	txBacked := newSeededState()
+
+	tx := NewDeltaTxnState(NewSequentialBlockState(txBacked), common.HexToHash("0x2222"), 7, 0, 0)
+	tx.AddBalance(addr, uint256.NewInt(5))
+	tx.SubBalance(addr, uint256.NewInt(5))
+	if err := tx.CommitTxn(); err != nil {
+		t.Fatalf("failed to commit txn state: %v", err)
+	}
+
+	assertSequentialStateEquivalent(t, direct, txBacked, []common.Address{addr}, map[common.Address][]common.Hash{
+		addr: {slot},
+	})
+}
+
+func assertSequentialStateEquivalent(t *testing.T, want *state.StateDB, got *state.StateDB, addrs []common.Address, storage map[common.Address][]common.Hash) {
+	t.Helper()
+	for _, addr := range addrs {
+		if got.Exist(addr) != want.Exist(addr) {
+			t.Fatalf("unexpected existence for %s: got %v want %v", addr, got.Exist(addr), want.Exist(addr))
+		}
+		if gotBalance := got.GetBalance(addr); gotBalance.Cmp(want.GetBalance(addr)) != 0 {
+			t.Fatalf("unexpected balance for %s: got %s want %s", addr, gotBalance, want.GetBalance(addr))
+		}
+		if gotNonce, wantNonce := got.GetNonce(addr), want.GetNonce(addr); gotNonce != wantNonce {
+			t.Fatalf("unexpected nonce for %s: got %d want %d", addr, gotNonce, wantNonce)
+		}
+		if gotCodeHash, wantCodeHash := got.GetCodeHash(addr), want.GetCodeHash(addr); gotCodeHash != wantCodeHash {
+			t.Fatalf("unexpected code hash for %s: got %s want %s", addr, gotCodeHash, wantCodeHash)
+		}
+		if gotCode, wantCode := got.GetCode(addr), want.GetCode(addr); !bytes.Equal(gotCode, wantCode) {
+			t.Fatalf("unexpected code for %s: got %x want %x", addr, gotCode, wantCode)
+		}
+		for _, slot := range storage[addr] {
+			if gotSlot, wantSlot := got.GetState(addr, slot, stateconf.SkipStateKeyTransformation()), want.GetState(addr, slot, stateconf.SkipStateKeyTransformation()); gotSlot != wantSlot {
+				t.Fatalf("unexpected storage for %s/%s: got %s want %s", addr, slot, gotSlot, wantSlot)
+			}
+		}
+	}
+	if gotRoot, wantRoot := got.IntermediateRoot(true), want.IntermediateRoot(true); gotRoot != wantRoot {
+		t.Fatalf("unexpected intermediate root: got %s want %s", gotRoot, wantRoot)
 	}
 }

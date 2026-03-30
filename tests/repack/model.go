@@ -1,0 +1,135 @@
+package repack
+
+import (
+	"sort"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/libevm/core/types"
+)
+
+// AccessSet is an abstract access-set keyspace used by the offline packer.
+// Callers are free to encode keys however they want as long as identical keys
+// represent the same logical state object.
+type AccessSet map[string]struct{}
+
+func (s AccessSet) Clone() AccessSet {
+	if len(s) == 0 {
+		return nil
+	}
+	out := make(AccessSet, len(s))
+	for k := range s {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+func (s AccessSet) AddAll(other AccessSet) {
+	for k := range other {
+		s[k] = struct{}{}
+	}
+}
+
+func Overlaps(a, b AccessSet) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	for k := range a {
+		if _, ok := b[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// TxMetadata is the speculative metadata the custom packer needs.
+type TxMetadata struct {
+	GasUsed  uint64
+	ReadSet  AccessSet
+	WriteSet AccessSet
+}
+
+// EffectiveGas returns the gas value used for packing decisions.
+func (m TxMetadata) EffectiveGas(fallback uint64) uint64 {
+	if m.GasUsed != 0 {
+		return m.GasUsed
+	}
+	return fallback
+}
+
+// Candidate is a transaction in the repacking stream.
+type Candidate struct {
+	Tx          *types.Transaction
+	Metadata    TxMetadata
+	SourceBlock uint64
+	Sequence    uint64
+	txState     parallel.TxnState
+	receipt     *types.Receipt
+}
+
+// Placement records queue-local timing assigned by a policy.
+type Placement struct {
+	WorkerID int
+	StartGas uint64
+	EndGas   uint64
+}
+
+// PackedTx is a transaction after a policy has assigned it a queue-local slot.
+type PackedTx struct {
+	Candidate Candidate
+	Placement Placement
+}
+
+// PackedBlock is an emitted block candidate from a packing policy.
+type PackedBlock struct {
+	Txs          []PackedTx
+	QueueGasUsed []uint64
+}
+
+// Transactions returns the ordered transaction list for replay or chain building.
+func (b PackedBlock) Transactions() []*types.Transaction {
+	out := make([]*types.Transaction, 0, len(b.Txs))
+	for _, tx := range b.Txs {
+		out = append(out, tx.Candidate.Tx)
+	}
+	return out
+}
+
+func (b PackedBlock) PaddingGas(queueGasLimit uint64) uint64 {
+	if queueGasLimit == 0 || len(b.QueueGasUsed) == 0 {
+		return 0
+	}
+	var padding uint64
+	for _, gasUsed := range b.QueueGasUsed {
+		if gasUsed < queueGasLimit {
+			padding += queueGasLimit - gasUsed
+		}
+	}
+	return padding
+}
+
+// SortByStartGas orders block transactions by start-gas, then worker ID, then sequence.
+func (b *PackedBlock) SortByStartGas() {
+	sort.Slice(b.Txs, func(i, j int) bool {
+		left := b.Txs[i]
+		right := b.Txs[j]
+		switch {
+		case left.Placement.StartGas != right.Placement.StartGas:
+			return left.Placement.StartGas < right.Placement.StartGas
+		case left.Placement.WorkerID != right.Placement.WorkerID:
+			return left.Placement.WorkerID < right.Placement.WorkerID
+		default:
+			return left.Candidate.Sequence < right.Candidate.Sequence
+		}
+	})
+}
+
+// Constraints controls the offline packing policies.
+type Constraints struct {
+	Workers         int
+	BlockGasLimit   uint64
+	QueueGasLimit   uint64
+	LookaheadBlocks int
+}

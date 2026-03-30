@@ -267,6 +267,32 @@ type AccountWriteSet struct {
 	storage   map[common.Hash]*StateObjectValue
 }
 
+func (a *AccountWriteSet) Range(fn func(key AccountFieldKey, value *StateObjectValue) bool) {
+	if a == nil {
+		return
+	}
+	if a.balance != nil && !fn(BalanceKey(), a.balance) {
+		return
+	}
+	if a.nonce != nil && !fn(NonceKey(), a.nonce) {
+		return
+	}
+	if a.codeHash != nil && !fn(CodeHashKey(), a.codeHash) {
+		return
+	}
+	if a.code != nil && !fn(CodeKey(), a.code) {
+		return
+	}
+	if a.extra != nil && !fn(ExtraKey(), a.extra) {
+		return
+	}
+	for slot, value := range a.storage {
+		if !fn(StorageKey(slot), value) {
+			return
+		}
+	}
+}
+
 func NewTxWriteSet() *TxWriteSet {
 	return &TxWriteSet{
 		accounts: make(map[common.Address]*AccountWriteSet, initialTxWriteAccountCap),
@@ -505,6 +531,13 @@ type AccountReadSet struct {
 	storage  map[common.Hash]**VersionedValue
 }
 
+func (a AccountReadSet) ExistsVersion() (*VersionedExistence, bool) {
+	if a.exists == nil {
+		return nil, false
+	}
+	return a.exists, true
+}
+
 func (a AccountReadSet) Range(fn func(key AccountFieldKey, value VersionedValue) bool) {
 	if a.balance != nil {
 		if !fn(BalanceKey(), *a.balance) {
@@ -642,6 +675,20 @@ func (r *TxReadSet) GetObjectVersionCache(addr common.Address, key AccountFieldK
 		return account.storage[key.Slot]
 	default:
 		return nil
+	}
+}
+
+func (r *TxReadSet) Range(fn func(addr common.Address, reads AccountReadSet) bool) {
+	if r == nil {
+		return
+	}
+	for addr, reads := range r.accounts {
+		if reads == nil {
+			continue
+		}
+		if !fn(addr, *reads) {
+			return
+		}
 	}
 }
 

@@ -10,13 +10,11 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customheader"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
-	"github.com/ava-labs/avalanchego/graft/evm/core/state/snapshot"
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/consensus/misc/eip4844"
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
-	"github.com/ava-labs/libevm/libevm/stateconf"
 )
 
 const defaultRepackedBlockGapSeconds = 10
@@ -154,22 +152,15 @@ func (b *PackedBlockBuilder) EmitCurrent() error {
 	if err != nil {
 		return fmt.Errorf("finalize and assemble block %d: %w", b.header.Number.Uint64(), err)
 	}
-	snapshotOpt := snapshot.WithBlockHashes(block.Hash(), block.ParentHash())
-	triedbOpt := stateconf.WithTrieDBUpdatePayload(block.ParentHash(), block.Hash())
-	root, err := b.statedb.Commit(b.header.Number.Uint64(), b.config.IsEIP158(b.header.Number),
-		stateconf.WithSnapshotUpdateOpts(snapshotOpt),
-		stateconf.WithTrieDBUpdateOpts(triedbOpt))
-	if err != nil {
-		return fmt.Errorf("commit state for block %d: %w", b.header.Number.Uint64(), err)
+	logs := make([]*types.Log, 0)
+	for _, receipt := range b.receipts {
+		logs = append(logs, receipt.Logs...)
 	}
-	_ = root
-
-	var blobGasPrice *big.Int
-	if block.ExcessBlobGas() != nil {
-		blobGasPrice = eip4844.CalcBlobFee(*block.ExcessBlobGas())
+	if err := b.sourceChain.WriteBlockAndSetHead(block, b.parent.Root(), b.receipts, logs, b.statedb); err != nil {
+		return fmt.Errorf("write block %d: %w", block.NumberU64(), err)
 	}
-	if err := b.receipts.DeriveFields(b.config, block.Hash(), block.NumberU64(), block.Time(), block.BaseFee(), blobGasPrice, block.Transactions()); err != nil {
-		return fmt.Errorf("derive receipt fields for block %d: %w", block.NumberU64(), err)
+	if err := b.sourceChain.Accept(block); err != nil {
+		return fmt.Errorf("accept block %d into source chain: %w", block.NumberU64(), err)
 	}
 	if b.blockWriter != nil {
 		if err := b.blockWriter.WriteBlock(block); err != nil {

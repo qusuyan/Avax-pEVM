@@ -84,6 +84,7 @@ type PackedTx struct {
 
 // PackedBlock is an emitted block candidate from a packing policy.
 type PackedBlock struct {
+	Height       uint64
 	Txs          []PackedTx
 	QueueGasUsed []uint64
 }

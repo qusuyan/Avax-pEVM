@@ -1596,12 +1596,12 @@ func (bc *BlockChain) newTip(block *types.Block) bool {
 	return block.ParentHash() == bc.CurrentBlock().Hash()
 }
 
-// writeBlockAndSetHead persists the block and associated state to the database
+// WriteBlockAndSetHead persists the block and associated state to the database
 // and optimistically updates the canonical chain if [block] extends the current
 // canonical chain.
-// writeBlockAndSetHead expects to be the last verification step during InsertBlock
+// WriteBlockAndSetHead expects to be the last verification step during InsertBlock
 // since it creates a reference that will only be cleaned up by Accept/Reject.
-func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, parentRoot common.Hash, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB) error {
+func (bc *BlockChain) WriteBlockAndSetHead(block *types.Block, parentRoot common.Hash, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB) error {
 	if err := bc.writeBlockWithState(block, parentRoot, receipts, state); err != nil {
 		return err
 	}
@@ -1829,7 +1829,7 @@ func (bc *BlockChain) insertBlock(block *types.Block, writes bool) error {
 	// will be cleaned up in Accept/Reject so we need to ensure an error cannot occur
 	// later in verification, since that would cause the referenced root to never be dereferenced.
 	wstart := time.Now()
-	if err := bc.writeBlockAndSetHead(block, parent.Root, receipts, logs, statedb); err != nil {
+	if err := bc.WriteBlockAndSetHead(block, parent.Root, receipts, logs, statedb); err != nil {
 		return err
 	}
 	// Update the metrics touched during block commit

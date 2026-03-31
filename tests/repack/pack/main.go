@@ -167,6 +167,10 @@ func main() {
 		r.NoError(err, "parse block %d", result.Height)
 		summaryBuilder.ObserveSourceBlock(len(block.Transactions()), block.GasUsed())
 
+		if result.Height%1000 == 0 {
+			log.Info("Processing block", "height", result.Height)
+		}
+
 		for _, tx := range block.Transactions() {
 			candidate, err := packedBlockBuilder.ObserveCandidate(executor, tx, block.NumberU64(), nextSequence)
 			r.NoError(err)

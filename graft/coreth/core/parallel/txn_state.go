@@ -24,7 +24,7 @@ type TxnState interface {
 
 type TxnStateFactory func(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) TxnState
 
-func NewParallelTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) TxnState {
+func NewParallelBaseTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) TxnState {
 	return NewBaseTxnState(base, txHash, txIndex, workerID, nonce)
 }
 
@@ -39,7 +39,7 @@ func NormalizeTxnStateType(txnStateType string) string {
 func TxnStateFactoryByType(txnStateType string) TxnStateFactory {
 	switch NormalizeTxnStateType(txnStateType) {
 	case TxnStateTypeBase:
-		return NewParallelTxnState
+		return NewParallelBaseTxnState
 	case TxnStateTypeDelta:
 		return NewParallelDeltaTxnState
 	default:

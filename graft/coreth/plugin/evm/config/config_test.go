@@ -154,6 +154,16 @@ func TestGetConfig(t *testing.T) {
 			},
 		},
 		{
+			name:       "parallel execution config values",
+			configJSON: []byte(`{"parallel-execution-workers": 6, "parallel-execution-type": "sequential-validate", "parallel-txn-state-type": "base"}`),
+			networkID:  constants.TestnetID,
+			expected: func(t *testing.T, config Config) {
+				require.Equal(t, 6, config.ParallelExecutionWorkers)
+				require.Equal(t, "sequential-validate", config.ParallelExecutionType)
+				require.Equal(t, "base", config.ParallelTxnStateType)
+			},
+		},
+		{
 			name:       "nil config uses defaults",
 			configJSON: nil,
 			networkID:  constants.TestnetID,

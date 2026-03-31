@@ -541,7 +541,7 @@ func TestStateProcessorBlockExecutorDriverAcceptsPlainTxnState(t *testing.T) {
 	signer := types.MakeSigner(&cfg, big.NewInt(1), 1)
 	tx := makeSignedLegacyTx(t, key, signer, 0, receiver, 21000)
 
-	blockchain, driver, _ := newDriverTestSetupWithTxnStateFactory(t, 1_000_000, alloc, types.Transactions{tx}, vm.Config{ParallelExecutionWorkers: 1}, parallel.NewParallelTxnState)
+	blockchain, driver, _ := newDriverTestSetupWithTxnStateFactory(t, 1_000_000, alloc, types.Transactions{tx}, vm.Config{ParallelExecutionWorkers: 1}, parallel.NewParallelBaseTxnState)
 	defer blockchain.Stop()
 
 	if len(driver.evmByWorker) != 1 || driver.evmByWorker[0] == nil {

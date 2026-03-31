@@ -88,7 +88,7 @@ func TestResolveParallelTxnStateFactory(t *testing.T) {
 		},
 		{
 			name: "explicit-base",
-			cfg:  vm.Config{ParallelTxnStateType: parallel.TxnStateFactory(parallel.NewParallelTxnState)},
+			cfg:  vm.Config{ParallelTxnStateType: parallel.TxnStateFactory(parallel.NewParallelBaseTxnState)},
 			check: func(t *testing.T, factory parallel.TxnStateFactory) {
 				t.Helper()
 				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.BaseTxnState); !ok {

@@ -4,7 +4,7 @@ Last updated: 2026-02-26
 
 ## Location
 
-This note now lives under `doc/coreth/`. The code it describes is mainly
+This note now lives under `doc/done/`. The code it describes is mainly
 in:
 
 - `graft/coreth/core/state_processor.go`

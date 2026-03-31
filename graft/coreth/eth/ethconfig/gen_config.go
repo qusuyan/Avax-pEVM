@@ -36,6 +36,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		TriePrefetcherParallelism       int
 		ParallelExecutionWorkers        int
 		ParallelExecutionType           string
+		ParallelTxnStateType            string
 		SnapshotCache                   int
 		Preimages                       bool
 		AcceptedCacheSize               int
@@ -81,6 +82,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.TriePrefetcherParallelism = c.TriePrefetcherParallelism
 	enc.ParallelExecutionWorkers = c.ParallelExecutionWorkers
 	enc.ParallelExecutionType = c.ParallelExecutionType
+	enc.ParallelTxnStateType = c.ParallelTxnStateType
 	enc.SnapshotCache = c.SnapshotCache
 	enc.Preimages = c.Preimages
 	enc.AcceptedCacheSize = c.AcceptedCacheSize
@@ -130,6 +132,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		TriePrefetcherParallelism       *int
 		ParallelExecutionWorkers        *int
 		ParallelExecutionType           *string
+		ParallelTxnStateType            *string
 		SnapshotCache                   *int
 		Preimages                       *bool
 		AcceptedCacheSize               *int
@@ -215,6 +218,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.ParallelExecutionType != nil {
 		c.ParallelExecutionType = *dec.ParallelExecutionType
+	}
+	if dec.ParallelTxnStateType != nil {
+		c.ParallelTxnStateType = *dec.ParallelTxnStateType
 	}
 	if dec.SnapshotCache != nil {
 		c.SnapshotCache = *dec.SnapshotCache

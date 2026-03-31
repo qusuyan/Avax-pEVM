@@ -4,7 +4,7 @@ Last updated: 2026-03-11
 
 ## Location
 
-This design log now lives under `doc/coreth/` alongside other Coreth
+This design log now lives under `doc/done/` alongside other Coreth
 design notes. The implementation it tracks is primarily under:
 
 - `graft/coreth/core/state_processor.go`

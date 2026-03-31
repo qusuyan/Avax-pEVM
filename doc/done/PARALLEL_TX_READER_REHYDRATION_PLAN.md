@@ -4,7 +4,7 @@ Last updated: 2026-02-28
 
 ## Location
 
-This note now lives under `doc/coreth/`. The main code paths it refers to
+This note now lives under `doc/done/`. The main code paths it refers to
 are:
 
 - `libevm/core/state/parallel_reader.go`

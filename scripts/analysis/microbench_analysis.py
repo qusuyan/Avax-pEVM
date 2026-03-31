@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+
+"""Generate microbenchmark comparison plots from benchmark_results.csv."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+EXPECTED_COLUMNS = [
+    "num_keys",
+    "txs_per_block",
+    "zipf",
+    "op",
+    "num_workers",
+    "txn_state_type",
+    "latency_ns_per_op",
+    "exec_time_ms",
+    "validate_time_ms",
+    "commit_time_ms",
+    "reexec",
+]
+
+PRIMARY_METRIC_COLUMN = "exec_time_ms"
+DEFAULT_INPUT = Path("tests/microbench/benchmark_results.csv")
+DEFAULT_OUTPUT_DIR = Path("tests/microbench/analysis")
+ZIPF_BASELINE_TXS_PER_BLOCK = 200
+TXS_BASELINE_ZIPF = 1.0
+OP_ORDER = ["read", "write", "rw"]
+TXN_STATE_TYPES = ["base", "delta"]
+COLOR_CYCLE = [
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#8c564b",
+    "#e377c2",
+    "#7f7f7f",
+    "#bcbd22",
+    "#17becf",
+    "#9467bd",
+    "#2f4b7c",
+]
+MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*", "<", ">", "h"]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Plot microbenchmark latency comparisons across zipfian skew and "
+            "transactions-per-block sweeps."
+        )
+    )
+    parser.add_argument(
+        "csv_path",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_INPUT,
+        help=f"Input benchmark CSV path (default: {DEFAULT_INPUT}).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"Directory for generated plots and summaries (default: {DEFAULT_OUTPUT_DIR}).",
+    )
+    return parser.parse_args()
+
+
+def load_results(csv_path: Path) -> pd.DataFrame:
+    frame = pd.read_csv(csv_path)
+    missing = sorted(set(EXPECTED_COLUMNS) - set(frame.columns))
+    if missing:
+        missing_str = ", ".join(missing)
+        raise ValueError(f"{csv_path} is missing expected columns: {missing_str}")
+
+    frame = frame.loc[:, EXPECTED_COLUMNS].copy()
+    frame["num_keys"] = frame["num_keys"].astype(int)
+    frame["txs_per_block"] = frame["txs_per_block"].astype(int)
+    frame["zipf"] = frame["zipf"].astype(float)
+    frame["num_workers"] = frame["num_workers"].astype(int)
+    frame["txn_state_type"] = frame["txn_state_type"].fillna("")
+    frame["executor"] = frame.apply(format_executor, axis=1)
+    return frame
+
+
+def format_executor(row: pd.Series) -> str:
+    workers = int(row["num_workers"])
+    txn_state_type = str(row["txn_state_type"]).strip()
+    if workers == 0:
+        return "serial"
+    return f"w{workers}-{txn_state_type}"
+
+
+def aggregate_results(frame: pd.DataFrame) -> pd.DataFrame:
+    grouped = (
+        frame.groupby(
+            ["num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "executor"],
+            as_index=False,
+        )
+        .agg(
+            samples=(PRIMARY_METRIC_COLUMN, "size"),
+            exec_time_ms_std=(PRIMARY_METRIC_COLUMN, "std"),
+            exec_time_ms_mean=("exec_time_ms", "mean"),
+            validate_time_ms_mean=("validate_time_ms", "mean"),
+            commit_time_ms_mean=("commit_time_ms", "mean"),
+            reexec_mean=("reexec", "mean"),
+        )
+    )
+    grouped["exec_time_ms_std"] = grouped["exec_time_ms_std"].fillna(0.0)
+    return grouped
+
+
+def executor_sort_key(executor: str) -> tuple[int, int, str]:
+    if executor == "serial":
+        return (0, 0, "")
+    worker_str, txn_state_type = executor.split("-", 1)
+    return (1, int(worker_str[1:]), txn_state_type)
+
+
+def make_plot(
+    subset: pd.DataFrame,
+    x_column: str,
+    x_label: str,
+    title: str,
+    output_path: Path,
+) -> None:
+    if subset.empty:
+        return
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    executors = sorted(subset["executor"].unique(), key=executor_sort_key)
+
+    for index, executor in enumerate(executors):
+        executor_rows = subset.loc[subset["executor"] == executor].sort_values(x_column)
+        color = COLOR_CYCLE[index % len(COLOR_CYCLE)]
+        marker = MARKERS[index % len(MARKERS)]
+        ax.plot(
+            executor_rows[x_column],
+            executor_rows["exec_time_ms_mean"],
+            label=executor,
+            color=color,
+            marker=marker,
+            linewidth=2,
+            markersize=6,
+        )
+        ax.fill_between(
+            executor_rows[x_column],
+            executor_rows["exec_time_ms_mean"] - executor_rows["exec_time_ms_std"],
+            executor_rows["exec_time_ms_mean"] + executor_rows["exec_time_ms_std"],
+            color=color,
+            alpha=0.12,
+        )
+
+    ax.set_title(title)
+    ax.set_xlabel(x_label)
+    ax.set_ylabel("Execution time (ms)")
+    ax.set_ylim(bottom=0)
+    ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.5)
+    ax.legend(title="Executor", ncol=2)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
+def generate_plots(aggregated: pd.DataFrame, output_dir: Path) -> list[Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+
+    num_keys_values = sorted(aggregated["num_keys"].unique())
+    op_values = [op for op in OP_ORDER if op in set(aggregated["op"].unique())]
+
+    for num_keys in num_keys_values:
+        for op in op_values:
+            for txn_state_type in TXN_STATE_TYPES:
+                zipf_subset = aggregated.loc[
+                    (aggregated["num_keys"] == num_keys)
+                    & (aggregated["op"] == op)
+                    & (aggregated["txs_per_block"] == ZIPF_BASELINE_TXS_PER_BLOCK)
+                    & (
+                        (aggregated["txn_state_type"] == txn_state_type)
+                        | (aggregated["num_workers"] == 0)
+                    )
+                ]
+                if not zipf_subset.empty:
+                    zipf_plot = (
+                        output_dir
+                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_zipf_sweep_tpb_200.png"
+                    )
+                    make_plot(
+                        subset=zipf_subset,
+                        x_column="zipf",
+                        x_label="Zipfian value",
+                        title=f"{op} | {num_keys} keys | {txn_state_type} | 200 txns/block",
+                        output_path=zipf_plot,
+                    )
+                    created.append(zipf_plot)
+
+                txs_subset = aggregated.loc[
+                    (aggregated["num_keys"] == num_keys)
+                    & (aggregated["op"] == op)
+                    & (aggregated["zipf"] == TXS_BASELINE_ZIPF)
+                    & (
+                        (aggregated["txn_state_type"] == txn_state_type)
+                        | (aggregated["num_workers"] == 0)
+                    )
+                ]
+                if not txs_subset.empty:
+                    txs_plot = (
+                        output_dir
+                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_txs_per_block_sweep_zipf_1_0.png"
+                    )
+                    make_plot(
+                        subset=txs_subset,
+                        x_column="txs_per_block",
+                        x_label="Transactions per block",
+                        title=f"{op} | {num_keys} keys | {txn_state_type} | zipf=1.0",
+                        output_path=txs_plot,
+                    )
+                    created.append(txs_plot)
+
+    return created
+
+
+def write_summaries(aggregated: pd.DataFrame, output_dir: Path) -> list[Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+
+    full_summary_path = output_dir / "microbench_summary.csv"
+    aggregated.sort_values(
+        ["num_keys", "op", "txs_per_block", "zipf", "num_workers", "txn_state_type"]
+    ).to_csv(full_summary_path, index=False)
+    created.append(full_summary_path)
+
+    zipf_summary = aggregated.loc[
+        aggregated["txs_per_block"] == ZIPF_BASELINE_TXS_PER_BLOCK
+    ].sort_values(["num_keys", "op", "zipf", "num_workers", "txn_state_type"])
+    zipf_summary_path = output_dir / "microbench_zipf_sweep_summary.csv"
+    zipf_summary.to_csv(zipf_summary_path, index=False)
+    created.append(zipf_summary_path)
+
+    txs_summary = aggregated.loc[
+        aggregated["zipf"] == TXS_BASELINE_ZIPF
+    ].sort_values(["num_keys", "op", "txs_per_block", "num_workers", "txn_state_type"])
+    txs_summary_path = output_dir / "microbench_txs_per_block_summary.csv"
+    txs_summary.to_csv(txs_summary_path, index=False)
+    created.append(txs_summary_path)
+
+    return created
+
+
+def main() -> None:
+    args = parse_args()
+    aggregated = aggregate_results(load_results(args.csv_path))
+    summary_paths = write_summaries(aggregated, args.output_dir)
+    plot_paths = generate_plots(aggregated, args.output_dir)
+
+    print(f"Wrote {len(summary_paths)} summary files and {len(plot_paths)} plots to {args.output_dir}")
+    for path in summary_paths + plot_paths:
+        print(path)
+
+
+if __name__ == "__main__":
+    main()

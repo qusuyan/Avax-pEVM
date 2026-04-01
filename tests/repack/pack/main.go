@@ -120,9 +120,6 @@ func main() {
 	r.NoError(err)
 	policy, err := parsePolicy(policyArg, constraints)
 	r.NoError(err)
-	if policy.Name() != "sequential_fill" {
-		r.FailNow("the live repack builder path currently supports only sequential_fill")
-	}
 
 	var writer repack.BlockWriter
 	if repackedBlockDirArg != "" {

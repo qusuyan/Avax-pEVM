@@ -22,8 +22,7 @@ const defaultRepackedBlockGapSeconds = 10
 
 // BuildOptions configures emitted repacked block materialization.
 type BuildOptions struct {
-	BlockGasLimit uint64
-	BlockWriter   BlockWriter
+	BlockWriter BlockWriter
 }
 
 type EmittedBlock struct {
@@ -69,6 +68,7 @@ func newPackedBlockBuilder(
 	sourceChain *core.BlockChain,
 	parent *types.Block,
 	engine consensus.Engine,
+	policy Policy,
 	opts *BuildOptions,
 ) (*packedBlockBuilder, error) {
 	if config == nil {
@@ -90,7 +90,8 @@ func newPackedBlockBuilder(
 		engine:      engine,
 	}
 	if opts != nil {
-		builder.blockGasLimit = opts.BlockGasLimit
+		// For simplicity, set scale block gas limit by number of workers
+		builder.blockGasLimit = policy.GasLimit() * policy.NumWorkers()
 		builder.blockWriter = opts.BlockWriter
 	}
 	builder.chainView = newRepackedChainView(sourceChain, config, parent, engine)
@@ -111,7 +112,7 @@ func NewRepackBuilder(
 	if policy == nil {
 		return nil, fmt.Errorf("nil policy")
 	}
-	builder, err := newPackedBlockBuilder(config, sourceChain, parent, engine, opts)
+	builder, err := newPackedBlockBuilder(config, sourceChain, parent, engine, policy, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +395,7 @@ func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, 
 		return nil, false, nil
 	}
 	if b.builder.header.GasLimit < candidate.Tx.Gas() {
-		if err := b.builder.setCurrentBlockGasLimit(candidate.Tx.Gas()); err != nil {
+		if err := b.builder.setCurrentBlockGasLimit(candidate.Tx.Gas() * b.policy.NumWorkers()); err != nil {
 			return nil, false, err
 		}
 	}
@@ -441,11 +442,7 @@ func makeRepackedHeader(
 	extra := params.GetExtra(config)
 	gasLimit := blockGasLimit
 	if gasLimit == 0 {
-		gas, err := customheader.GasLimit(extra, parent.Header(), timeMS)
-		if err != nil {
-			return nil, fmt.Errorf("calculate header gas limit: %w", err)
-		}
-		gasLimit = gas
+		return nil, fmt.Errorf("invalid block gas limit 0")
 	}
 	baseFee, err := customheader.BaseFee(extra, parent.Header(), timeMS)
 	if err != nil {

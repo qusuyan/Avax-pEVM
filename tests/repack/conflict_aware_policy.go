@@ -1,6 +1,8 @@
 package repack
 
-import "fmt"
+import (
+	"fmt"
+)
 
 // ConflictAwarePolicy implements the queue-based greedy repacking proposal from
 // the design doc. It operates only on speculative metadata and remains
@@ -9,7 +11,7 @@ type ConflictAwarePolicy struct {
 	constraints   Constraints
 	current       PackedBlock
 	queues        []queueState
-	visibleBlocks int
+	visibleBlocks uint
 }
 
 func (ConflictAwarePolicy) Name() string { return "conflict_aware" }
@@ -17,8 +19,8 @@ func (ConflictAwarePolicy) Name() string { return "conflict_aware" }
 type queueState struct {
 	workerID int
 	gasUsed  uint64
+	isFull   bool
 	writeSet AccessSet
-	txs      []PackedTx
 }
 
 func (q *queueState) endGas() uint64 { return q.gasUsed }
@@ -42,30 +44,28 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	}
 	gasLimit := candidate.Tx.Gas()
 	gasUsed := candidate.Metadata.EffectiveGas(gasLimit)
-	if gasLimit > p.constraints.QueueGasLimit {
-		if len(p.current.Txs) > 0 {
-			return PushResult{CandidateIncluded: false}, nil
-		}
-		packed := PackedTx{
-			Candidate: candidate,
-			Placement: Placement{
-				WorkerID: 0,
-				StartGas: 0,
-				EndGas:   gasUsed,
-			},
-		}
-		p.queues[0].txs = append(p.queues[0].txs, packed)
-		p.queues[0].gasUsed += gasUsed
-		p.queues[0].writeSet.AddAll(candidate.Metadata.WriteSet)
-		p.current.GasLimit = gasLimit
-		p.current.Txs = append(p.current.Txs, packed)
-		p.current.QueueGasUsed[0] = p.queues[0].gasUsed
-		return PushResult{CandidateIncluded: true}, nil
+	newGasLimit := p.constraints.GasLimit
+	if newGasLimit < gasLimit {
+		// for large single txns: since new gas limit is the same as txn gas limit,
+		// it will only be accepted if we can place it in an empty queue, i.e. there
+		// is no conflicting txns and there is an empty queue
+		newGasLimit = gasLimit
 	}
-	queueIdx, ok := pickQueue(p.queues, candidate, gasLimit, p.constraints.QueueGasLimit)
+	queueIdx, ok := pickQueue(p.queues, candidate, gasLimit, newGasLimit)
 	if !ok {
+		if allQueuesFull(p.queues) {
+			if len(p.current.Txs) == 0 {
+				return PushResult{}, fmt.Errorf("all queues marked full with empty current block at sequence %d", candidate.Sequence)
+			}
+			block := p.current
+			block.SortByStartGas()
+			p.resetCurrent()
+			return PushResult{Block: &block, CandidateIncluded: false}, nil
+		}
 		return PushResult{CandidateIncluded: false}, nil
 	}
+	// update gas limit if needed
+	p.current.GasLimit = newGasLimit
 	q := &p.queues[queueIdx]
 	start := q.gasUsed
 	packed := PackedTx{
@@ -76,7 +76,6 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 			EndGas:   start + gasUsed,
 		},
 	}
-	q.txs = append(q.txs, packed)
 	q.gasUsed += gasUsed
 	q.writeSet.AddAll(candidate.Metadata.WriteSet)
 	p.current.Txs = append(p.current.Txs, packed)
@@ -111,7 +110,7 @@ func (p *ConflictAwarePolicy) Finish() (*PackedBlock, error) {
 
 func (p *ConflictAwarePolicy) resetCurrent() {
 	p.current = PackedBlock{
-		GasLimit:     p.constraints.BlockGasLimit,
+		GasLimit:     p.constraints.GasLimit,
 		QueueGasUsed: make([]uint64, p.constraints.Workers),
 	}
 	p.queues = make([]queueState, p.constraints.Workers)
@@ -141,6 +140,7 @@ func pickQueue(queues []queueState, cand Candidate, gasLimit uint64, queueGasLim
 			}
 		}
 		if gasLimit > queueGasLimit-queues[best].gasUsed {
+			queues[best].isFull = true
 			return 0, false
 		}
 		return best, true
@@ -149,6 +149,7 @@ func pickQueue(queues []queueState, cand Candidate, gasLimit uint64, queueGasLim
 	best := -1
 	for i := range queues {
 		if gasLimit > queueGasLimit-queues[i].gasUsed {
+			queues[i].isFull = true
 			continue
 		}
 		if best == -1 || queues[i].gasUsed < queues[best].gasUsed || (queues[i].gasUsed == queues[best].gasUsed && queues[i].workerID < queues[best].workerID) {
@@ -159,4 +160,28 @@ func pickQueue(queues []queueState, cand Candidate, gasLimit uint64, queueGasLim
 		return 0, false
 	}
 	return best, true
+}
+
+func allQueuesFull(queues []queueState) bool {
+	if len(queues) == 0 {
+		return false
+	}
+	for _, q := range queues {
+		if !q.isFull {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *ConflictAwarePolicy) TotalGasLimit() uint64 {
+	return p.constraints.GasLimit * p.constraints.Workers
+}
+
+func (p *ConflictAwarePolicy) GasLimit() uint64 {
+	return p.constraints.GasLimit
+}
+
+func (p *ConflictAwarePolicy) NumWorkers() uint64 {
+	return p.constraints.Workers
 }

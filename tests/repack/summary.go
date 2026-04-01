@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+
+	"github.com/ava-labs/libevm/core/types"
 )
 
 type Summary struct {
@@ -44,24 +46,32 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 	b.summary.SourceTotalGas += blockGasUsed
 }
 
-// ObservePackedBlock records one emitted packed block in the running summary.
-func (b *SummaryBuilder) ObservePackedBlock(block PackedBlock) {
-	var gasUsed uint64
-	for _, packedTx := range block.Txs {
+// ObserveEmittedBlock records one emitted packed block in the running summary.
+// Packed-block metrics are computed from the policy output, while utilization
+// is computed against the actual emitted block gas limit when available.
+func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block) {
+	var packedGasUsed uint64
+	for _, packedTx := range packed.Txs {
 		tx := packedTx.Candidate.Tx
-		gasUsed += packedTx.Candidate.Metadata.EffectiveGas(tx.Gas())
+		packedGasUsed += packedTx.Candidate.Metadata.EffectiveGas(tx.Gas())
 	}
-	paddingGas := block.PaddingGas(b.summary.Constraints.QueueGasLimit)
+	paddingGas := packed.PaddingGas(b.summary.Constraints.GasLimit)
+	utilizationGasUsed := packedGasUsed
+	utilizationGasLimit := packed.GasLimit
+	if block != nil {
+		utilizationGasUsed = block.GasUsed()
+		utilizationGasLimit = block.GasLimit()
+	}
 
 	b.summary.PackedBlockCount++
-	b.summary.PackedTxCount += len(block.Txs)
-	b.summary.PackedTotalGas += gasUsed
+	b.summary.PackedTxCount += len(packed.Txs)
+	b.summary.PackedTotalGas += packedGasUsed
 	b.summary.PaddingGas += paddingGas
-	if gasUsed > b.summary.MaxPackedBlockGas {
-		b.summary.MaxPackedBlockGas = gasUsed
+	if packedGasUsed > b.summary.MaxPackedBlockGas {
+		b.summary.MaxPackedBlockGas = packedGasUsed
 	}
-	if block.GasLimit > 0 {
-		b.totalUtilization += float64(gasUsed+paddingGas) / float64(block.GasLimit)
+	if utilizationGasLimit > 0 {
+		b.totalUtilization += float64(utilizationGasUsed+paddingGas) / float64(utilizationGasLimit)
 	}
 }
 

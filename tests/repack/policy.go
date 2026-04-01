@@ -13,18 +13,17 @@ type Policy interface {
 	PushCandidate(candidate Candidate) (PushResult, error)
 	EndSourceBlock() (*PackedBlock, error)
 	Finish() (*PackedBlock, error)
+	GasLimit() uint64
+	NumWorkers() uint64
 }
 
 // NormalizeConstraints fills in default packing limits and validates required ones.
 func NormalizeConstraints(c Constraints) (Constraints, error) {
-	if c.BlockGasLimit == 0 {
+	if c.GasLimit == 0 {
 		return c, fmt.Errorf("block gas limit must be non-zero")
 	}
 	if c.Workers <= 0 {
 		c.Workers = 1
-	}
-	if c.QueueGasLimit == 0 {
-		c.QueueGasLimit = c.BlockGasLimit
 	}
 	if c.LookaheadBlocks <= 0 {
 		c.LookaheadBlocks = 1

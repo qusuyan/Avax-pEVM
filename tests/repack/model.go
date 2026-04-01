@@ -130,8 +130,7 @@ func (b *PackedBlock) SortByStartGas() {
 
 // Constraints controls the offline packing policies.
 type Constraints struct {
-	Workers         int
-	BlockGasLimit   uint64
-	QueueGasLimit   uint64
-	LookaheadBlocks int
+	Workers         uint64
+	GasLimit        uint64
+	LookaheadBlocks uint
 }

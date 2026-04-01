@@ -27,10 +27,9 @@ var (
 	endBlockArg         uint64
 	chanSizeArg         int
 	policyArg           string
-	workersArg          int
-	blockGasLimitArg    uint64
-	queueGasLimitArg    uint64
-	lookaheadBlocksArg  int
+	workersArg          uint64
+	gasLimitArg         uint64
+	lookaheadBlocksArg  uint
 	repackedBlockDirArg string
 	// configJSONArg       string
 	summaryFileArg string
@@ -42,10 +41,9 @@ func init() {
 	flag.Uint64Var(&endBlockArg, "end-block", 1, "End block height to read (inclusive).")
 	flag.IntVar(&chanSizeArg, "chan-size", 100, "Buffer size for the block stream.")
 	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill or conflict_aware.")
-	flag.IntVar(&workersArg, "workers", 1, "Number of worker queues available to the packer.")
-	flag.Uint64Var(&blockGasLimitArg, "block-gas-limit", 0, "Block gas limit used by the packer.")
-	flag.Uint64Var(&queueGasLimitArg, "queue-gas-limit", 0, "Per-queue gas limit for the conflict-aware packer. Defaults to block gas limit.")
-	flag.IntVar(&lookaheadBlocksArg, "lookahead-blocks", 1, "Number of source blocks visible in each ingestion window.")
+	flag.Uint64Var(&workersArg, "workers", 1, "Number of worker queues available to the packer.")
+	flag.Uint64Var(&gasLimitArg, "gas-limit", 0, "Gas limit used by the packer.")
+	flag.UintVar(&lookaheadBlocksArg, "lookahead-blocks", 1, "Number of source blocks visible in each ingestion window.")
 	flag.StringVar(&repackedBlockDirArg, "repacked-block-dir", "", "Optional LevelDB directory to write emitted repacked blocks.")
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
@@ -116,8 +114,7 @@ func main() {
 
 	constraints, err := repack.NormalizeConstraints(repack.Constraints{
 		Workers:         workersArg,
-		BlockGasLimit:   blockGasLimitArg,
-		QueueGasLimit:   queueGasLimitArg,
+		GasLimit:        gasLimitArg,
 		LookaheadBlocks: lookaheadBlocksArg,
 	})
 	r.NoError(err)
@@ -144,8 +141,7 @@ func main() {
 		evm.BlockChain().Engine(),
 		policy,
 		&repack.BuildOptions{
-			BlockGasLimit: constraints.BlockGasLimit,
-			BlockWriter:   writer,
+			BlockWriter: writer,
 		},
 	)
 	r.NoError(err)
@@ -176,20 +172,20 @@ func main() {
 			r.NoError(err)
 			nextSequence++
 			for _, emitted := range emittedBlocks {
-				summaryBuilder.ObservePackedBlock(*emitted.Packed)
+				summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
 			}
 		}
 		emittedBlocks, err := repackBuilder.EndSourceBlock()
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
-			summaryBuilder.ObservePackedBlock(*emitted.Packed)
+			summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
 		}
 	}
 
 	emittedBlocks, err := repackBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
-		summaryBuilder.ObservePackedBlock(*emitted.Packed)
+		summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
 	}
 
 	summary := summaryBuilder.Summary()

@@ -2,12 +2,17 @@ package repack
 
 import "fmt"
 
+type PushResult struct {
+	Block             *PackedBlock
+	CandidateIncluded bool
+}
+
 // Policy incrementally assigns observed source transactions to emitted packed blocks.
 type Policy interface {
 	Name() string
-	PushCandidate(candidate Candidate) ([]PackedBlock, error)
-	EndSourceBlock() ([]PackedBlock, error)
-	Finish() ([]PackedBlock, error)
+	PushCandidate(candidate Candidate) (PushResult, error)
+	EndSourceBlock() (*PackedBlock, error)
+	Finish() (*PackedBlock, error)
 }
 
 // NormalizeConstraints fills in default packing limits and validates required ones.

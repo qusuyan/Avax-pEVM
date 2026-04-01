@@ -7,7 +7,8 @@ import "fmt"
 // isolated from the production miner path.
 type ConflictAwarePolicy struct {
 	constraints   Constraints
-	pending       []Candidate
+	current       PackedBlock
+	queues        []queueState
 	visibleBlocks int
 }
 
@@ -30,102 +31,96 @@ func NewConflictAwarePolicy(constraints Constraints) (*ConflictAwarePolicy, erro
 	if constraints.Workers <= 0 {
 		return nil, fmt.Errorf("workers must be positive")
 	}
-	return &ConflictAwarePolicy{constraints: constraints}, nil
+	p := &ConflictAwarePolicy{constraints: constraints}
+	p.resetCurrent()
+	return p, nil
 }
 
-func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) ([]PackedBlock, error) {
-	p.pending = append(p.pending, candidate)
-	return nil, nil
+func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, error) {
+	if candidate.Tx == nil {
+		return PushResult{}, fmt.Errorf("nil tx at sequence %d", candidate.Sequence)
+	}
+	gasLimit := candidate.Tx.Gas()
+	gasUsed := candidate.Metadata.EffectiveGas(gasLimit)
+	if gasLimit > p.constraints.QueueGasLimit {
+		if len(p.current.Txs) > 0 {
+			return PushResult{CandidateIncluded: false}, nil
+		}
+		packed := PackedTx{
+			Candidate: candidate,
+			Placement: Placement{
+				WorkerID: 0,
+				StartGas: 0,
+				EndGas:   gasUsed,
+			},
+		}
+		p.queues[0].txs = append(p.queues[0].txs, packed)
+		p.queues[0].gasUsed += gasUsed
+		p.queues[0].writeSet.AddAll(candidate.Metadata.WriteSet)
+		p.current.GasLimit = gasLimit
+		p.current.Txs = append(p.current.Txs, packed)
+		p.current.QueueGasUsed[0] = p.queues[0].gasUsed
+		return PushResult{CandidateIncluded: true}, nil
+	}
+	queueIdx, ok := pickQueue(p.queues, candidate, gasLimit, p.constraints.QueueGasLimit)
+	if !ok {
+		return PushResult{CandidateIncluded: false}, nil
+	}
+	q := &p.queues[queueIdx]
+	start := q.gasUsed
+	packed := PackedTx{
+		Candidate: candidate,
+		Placement: Placement{
+			WorkerID: q.workerID,
+			StartGas: start,
+			EndGas:   start + gasUsed,
+		},
+	}
+	q.txs = append(q.txs, packed)
+	q.gasUsed += gasUsed
+	q.writeSet.AddAll(candidate.Metadata.WriteSet)
+	p.current.Txs = append(p.current.Txs, packed)
+	p.current.QueueGasUsed[queueIdx] = q.gasUsed
+	return PushResult{CandidateIncluded: true}, nil
 }
 
-func (p *ConflictAwarePolicy) EndSourceBlock() ([]PackedBlock, error) {
+func (p *ConflictAwarePolicy) EndSourceBlock() (*PackedBlock, error) {
 	p.visibleBlocks++
 	if p.visibleBlocks < p.constraints.LookaheadBlocks {
 		return nil, nil
 	}
-	block, err := p.emitRound()
-	if err != nil {
-		return nil, err
-	}
 	p.visibleBlocks = 0
-	if block == nil {
+	if len(p.current.Txs) == 0 {
 		return nil, nil
 	}
-	return []PackedBlock{*block}, nil
+	block := p.current
+	block.SortByStartGas()
+	p.resetCurrent()
+	return &block, nil
 }
 
-func (p *ConflictAwarePolicy) Finish() ([]PackedBlock, error) {
-	var out []PackedBlock
-	for len(p.pending) > 0 {
-		block, err := p.emitRound()
-		if err != nil {
-			return nil, err
-		}
-		if block == nil {
-			break
-		}
-		out = append(out, *block)
-	}
-	return out, nil
-}
-
-func (p *ConflictAwarePolicy) emitRound() (*PackedBlock, error) {
-	if len(p.pending) == 0 {
+func (p *ConflictAwarePolicy) Finish() (*PackedBlock, error) {
+	if len(p.current.Txs) == 0 {
 		return nil, nil
 	}
-	work := p.pending
+	block := p.current
+	block.SortByStartGas()
+	p.resetCurrent()
+	return &block, nil
+}
 
-	queues := make([]queueState, p.constraints.Workers)
-	for i := range queues {
-		queues[i] = queueState{
+func (p *ConflictAwarePolicy) resetCurrent() {
+	p.current = PackedBlock{
+		GasLimit:     p.constraints.BlockGasLimit,
+		QueueGasUsed: make([]uint64, p.constraints.Workers),
+	}
+	p.queues = make([]queueState, p.constraints.Workers)
+	for i := range p.queues {
+		p.queues[i] = queueState{
 			workerID: i,
 			writeSet: make(AccessSet),
 		}
 	}
-	remaining := make([]Candidate, 0, len(work))
-	placed := 0
-	for _, cand := range work {
-		if cand.Tx == nil {
-			return nil, fmt.Errorf("nil tx at sequence %d", cand.Sequence)
-		}
-		gasLimit := cand.Tx.Gas()
-		gasUsed := cand.Metadata.EffectiveGas(gasLimit)
-		if gasLimit > p.constraints.QueueGasLimit {
-			return nil, fmt.Errorf("tx %s gas limit %d exceeds queue gas limit %d", cand.Tx.Hash(), gasLimit, p.constraints.QueueGasLimit)
-		}
-		queueIdx, ok := pickQueue(queues, cand, gasLimit, p.constraints.QueueGasLimit)
-		if !ok {
-			remaining = append(remaining, cand)
-			continue
-		}
-		q := &queues[queueIdx]
-		start := q.gasUsed
-		q.txs = append(q.txs, PackedTx{
-			Candidate: cand,
-			Placement: Placement{
-				WorkerID: q.workerID,
-				StartGas: start,
-				EndGas:   start + gasUsed,
-			},
-		})
-		q.gasUsed += gasUsed
-		q.writeSet.AddAll(cand.Metadata.WriteSet)
-		placed++
-	}
-
-	if placed == 0 {
-		return nil, fmt.Errorf("unable to place any transaction in current round; first deferred tx=%s", remaining[0].Tx.Hash())
-	}
-
-	block := &PackedBlock{}
-	for _, q := range queues {
-		block.Txs = append(block.Txs, q.txs...)
-		block.QueueGasUsed = append(block.QueueGasUsed, q.gasUsed)
-	}
-	block.SortByStartGas()
-	p.pending = remaining
-
-	return block, nil
 }
 
 func pickQueue(queues []queueState, cand Candidate, gasLimit uint64, queueGasLimit uint64) (int, bool) {

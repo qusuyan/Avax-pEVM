@@ -10,6 +10,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customheader"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
+	"github.com/ava-labs/avalanchego/graft/evm/constants"
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/consensus/misc/eip4844"
 	"github.com/ava-labs/libevm/core/state"
@@ -25,8 +26,26 @@ type BuildOptions struct {
 	BlockWriter   BlockWriter
 }
 
-// PackedBlockBuilder owns the live state of the repacked block currently under construction.
-type PackedBlockBuilder struct {
+type EmittedBlock struct {
+	Packed *PackedBlock
+	Block  *types.Block
+}
+
+type RepackBuilder struct {
+	executor *Executor
+	policy   Policy
+	builder  *packedBlockBuilder
+	pending  []pendingEntry
+}
+
+type pendingEntry struct {
+	tx          *types.Transaction
+	sourceBlock uint64
+	sequence    uint64
+}
+
+// packedBlockBuilder owns the live state of the repacked block currently under construction.
+type packedBlockBuilder struct {
 	config        *params.ChainConfig
 	sourceChain   *core.BlockChain
 	parent        *types.Block
@@ -44,14 +63,14 @@ type PackedBlockBuilder struct {
 	receipts   types.Receipts
 }
 
-// NewPackedBlockBuilder creates a live repacked block builder rooted at the supplied parent block.
-func NewPackedBlockBuilder(
+// newPackedBlockBuilder creates a live repacked block builder rooted at the supplied parent block.
+func newPackedBlockBuilder(
 	config *params.ChainConfig,
 	sourceChain *core.BlockChain,
 	parent *types.Block,
 	engine consensus.Engine,
 	opts *BuildOptions,
-) (*PackedBlockBuilder, error) {
+) (*packedBlockBuilder, error) {
 	if config == nil {
 		return nil, fmt.Errorf("nil chain config")
 	}
@@ -64,7 +83,7 @@ func NewPackedBlockBuilder(
 	if engine == nil {
 		return nil, fmt.Errorf("nil consensus engine")
 	}
-	builder := &PackedBlockBuilder{
+	builder := &packedBlockBuilder{
 		config:      config,
 		sourceChain: sourceChain,
 		parent:      parent,
@@ -81,8 +100,30 @@ func NewPackedBlockBuilder(
 	return builder, nil
 }
 
+func NewRepackBuilder(
+	config *params.ChainConfig,
+	sourceChain *core.BlockChain,
+	parent *types.Block,
+	engine consensus.Engine,
+	policy Policy,
+	opts *BuildOptions,
+) (*RepackBuilder, error) {
+	if policy == nil {
+		return nil, fmt.Errorf("nil policy")
+	}
+	builder, err := newPackedBlockBuilder(config, sourceChain, parent, engine, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &RepackBuilder{
+		executor: NewExecutor(sourceChain),
+		policy:   policy,
+		builder:  builder,
+	}, nil
+}
+
 // Close flushes and closes any optional output writer owned by the builder.
-func (b *PackedBlockBuilder) Close() error {
+func (b *packedBlockBuilder) Close() error {
 	var firstErr error
 	if b == nil {
 		return nil
@@ -96,8 +137,18 @@ func (b *PackedBlockBuilder) Close() error {
 	return firstErr
 }
 
-// ObserveCandidate speculatively executes a transaction against the current repacked block state.
-func (b *PackedBlockBuilder) ObserveCandidate(executor *Executor, tx *types.Transaction, sourceBlock uint64, sequence uint64) (Candidate, error) {
+func (b *RepackBuilder) Close() error {
+	if b == nil {
+		return nil
+	}
+	if b.builder == nil {
+		return nil
+	}
+	return b.builder.Close()
+}
+
+// observeCandidate speculatively executes a transaction against the current repacked block state.
+func (b *packedBlockBuilder) observeCandidate(executor *Executor, tx *types.Transaction, sourceBlock uint64, sequence uint64) (Candidate, error) {
 	if b == nil {
 		return Candidate{}, fmt.Errorf("nil packed block builder")
 	}
@@ -116,8 +167,8 @@ func (b *PackedBlockBuilder) ObserveCandidate(executor *Executor, tx *types.Tran
 	)
 }
 
-// CommitCandidate persists a previously observed candidate into the current repacked block state.
-func (b *PackedBlockBuilder) CommitCandidate(candidate Candidate) error {
+// commitCandidate applies an included candidate into the current in-progress block state.
+func (b *packedBlockBuilder) commitCandidate(candidate Candidate) error {
 	if b == nil {
 		return fmt.Errorf("nil packed block builder")
 	}
@@ -137,43 +188,223 @@ func (b *PackedBlockBuilder) CommitCandidate(candidate Candidate) error {
 	return nil
 }
 
-// EmitCurrent finalizes, commits, and optionally writes the current repacked block.
-func (b *PackedBlockBuilder) EmitCurrent() error {
+// emitCurrent finalizes, commits, and optionally writes the current repacked block.
+func (b *packedBlockBuilder) emitCurrent() (*types.Block, error) {
 	if b == nil {
-		return fmt.Errorf("nil packed block builder")
+		return nil, fmt.Errorf("nil packed block builder")
 	}
 	if len(b.txs) == 0 {
-		return nil
+		return nil, nil
 	}
 	if err := b.blockState.WriteBack(true); err != nil {
-		return fmt.Errorf("write back block state: %w", err)
+		return nil, fmt.Errorf("write back block state: %w", err)
 	}
 	block, err := b.engine.FinalizeAndAssemble(b.chainView, b.header, b.parent.Header(), b.statedb, b.txs, nil, b.receipts)
 	if err != nil {
-		return fmt.Errorf("finalize and assemble block %d: %w", b.header.Number.Uint64(), err)
+		return nil, fmt.Errorf("finalize and assemble block %d: %w", b.header.Number.Uint64(), err)
 	}
 	logs := make([]*types.Log, 0)
 	for _, receipt := range b.receipts {
 		logs = append(logs, receipt.Logs...)
 	}
 	if err := b.sourceChain.WriteBlockAndSetHead(block, b.parent.Root(), b.receipts, logs, b.statedb); err != nil {
-		return fmt.Errorf("write block %d: %w", block.NumberU64(), err)
+		return nil, fmt.Errorf("write block %d: %w", block.NumberU64(), err)
 	}
 	if err := b.sourceChain.Accept(block); err != nil {
-		return fmt.Errorf("accept block %d into source chain: %w", block.NumberU64(), err)
+		return nil, fmt.Errorf("accept block %d into source chain: %w", block.NumberU64(), err)
 	}
 	if b.blockWriter != nil {
 		if err := b.blockWriter.WriteBlock(block); err != nil {
-			return fmt.Errorf("write block %d: %w", block.NumberU64(), err)
+			return nil, fmt.Errorf("write block %d: %w", block.NumberU64(), err)
 		}
 	}
 
 	b.parent = block
 	b.chainView.AddBlock(block)
-	return b.beginBlock()
+	if err := b.beginBlock(); err != nil {
+		return nil, err
+	}
+	return block, nil
 }
 
-func (b *PackedBlockBuilder) beginBlock() error {
+// setCurrentBlockGasLimit updates the gas limit of the empty block currently under construction.
+func (b *packedBlockBuilder) setCurrentBlockGasLimit(gasLimit uint64) error {
+	if b == nil {
+		return fmt.Errorf("nil packed block builder")
+	}
+	if b.header == nil {
+		return fmt.Errorf("nil current header")
+	}
+	if len(b.txs) != 0 || b.usedGas != 0 {
+		return fmt.Errorf("cannot change gas limit after adding transactions")
+	}
+	b.header.GasLimit = gasLimit
+	return nil
+}
+
+func (b *RepackBuilder) ProcessTx(tx *types.Transaction, sourceBlock uint64, sequence uint64) ([]*EmittedBlock, error) {
+	if b == nil {
+		return nil, fmt.Errorf("nil repack builder")
+	}
+	if b.builder == nil {
+		return nil, fmt.Errorf("nil packed block builder")
+	}
+	var out []*EmittedBlock
+	emitted, included, err := b.tryCandidate(tx, sourceBlock, sequence)
+	if err != nil {
+		return nil, err
+	}
+	if !included {
+		b.pending = append(b.pending, pendingEntry{
+			tx:          tx,
+			sourceBlock: sourceBlock,
+			sequence:    sequence,
+		})
+	}
+	if emitted != nil {
+		out = append(out, emitted)
+		drained, _, err := b.drainPending()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, drained...)
+	}
+	return out, nil
+}
+
+func (b *RepackBuilder) EndSourceBlock() ([]*EmittedBlock, error) {
+	if b == nil {
+		return nil, fmt.Errorf("nil repack builder")
+	}
+	var out []*EmittedBlock
+	block, err := b.policy.EndSourceBlock()
+	if err != nil {
+		return nil, err
+	}
+	emitted, err := b.emitPackedBlock(block)
+	if err != nil {
+		return nil, err
+	}
+	if emitted != nil {
+		out = append(out, emitted)
+		drained, _, err := b.drainPending()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, drained...)
+	}
+	return out, nil
+}
+
+func (b *RepackBuilder) Finish() ([]*EmittedBlock, error) {
+	if b == nil {
+		return nil, fmt.Errorf("nil repack builder")
+	}
+	var out []*EmittedBlock
+	for {
+		progressed := false
+		block, err := b.policy.Finish()
+		if err != nil {
+			return nil, err
+		}
+		emitted, err := b.emitPackedBlock(block)
+		if err != nil {
+			return nil, err
+		}
+		if emitted != nil {
+			out = append(out, emitted)
+			progressed = true
+			drained, drainedProgress, err := b.drainPending()
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, drained...)
+			progressed = progressed || drainedProgress
+			if progressed {
+				continue
+			}
+		}
+		drained, drainedProgress, err := b.drainPending()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, drained...)
+		progressed = progressed || drainedProgress
+		if !progressed {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, error) {
+	if packed == nil {
+		return nil, nil
+	}
+	block, err := b.builder.emitCurrent()
+	if err != nil {
+		return nil, err
+	}
+	return &EmittedBlock{
+		Packed: packed,
+		Block:  block,
+	}, nil
+}
+
+func (b *RepackBuilder) drainPending() ([]*EmittedBlock, bool, error) {
+	var out []*EmittedBlock
+	progressed := false
+	for len(b.pending) > 0 {
+		entry := b.pending[0]
+		emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
+		if err != nil {
+			return nil, false, err
+		}
+		if emitted != nil {
+			out = append(out, emitted)
+			progressed = true
+			continue
+		}
+		if !included {
+			break
+		}
+		b.pending = b.pending[1:]
+		progressed = true
+	}
+	return out, progressed, nil
+}
+
+func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, sequence uint64) (*EmittedBlock, bool, error) {
+	candidate, err := b.builder.observeCandidate(b.executor, tx, sourceBlock, sequence)
+	if err != nil {
+		return nil, false, err
+	}
+	result, err := b.policy.PushCandidate(candidate)
+	if err != nil {
+		return nil, false, err
+	}
+	if result.Block != nil {
+		if result.CandidateIncluded {
+			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", tx.Hash())
+		}
+		emitted, err := b.emitPackedBlock(result.Block)
+		return emitted, false, err
+	}
+	if !result.CandidateIncluded {
+		return nil, false, nil
+	}
+	if b.builder.header.GasLimit < candidate.Tx.Gas() {
+		if err := b.builder.setCurrentBlockGasLimit(candidate.Tx.Gas()); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := b.builder.commitCandidate(candidate); err != nil {
+		return nil, false, err
+	}
+	return nil, true, nil
+}
+
+func (b *packedBlockBuilder) beginBlock() error {
 	statedb, err := b.sourceChain.StateAt(b.parent.Root())
 	if err != nil {
 		return fmt.Errorf("open state at parent root %s: %w", b.parent.Root().Hex(), err)
@@ -224,7 +455,7 @@ func makeRepackedHeader(
 	header := &types.Header{
 		Root:       statedb.IntermediateRoot(config.IsEIP158(parent.Number())),
 		ParentHash: parent.Hash(),
-		Coinbase:   parent.Coinbase(),
+		Coinbase:   constants.BlackholeAddr,
 		Difficulty: engine.CalcDifficulty(chainView, time, parent.Header()),
 		GasLimit:   gasLimit,
 		Number:     new(big.Int).Add(parent.Number(), common.Big1),

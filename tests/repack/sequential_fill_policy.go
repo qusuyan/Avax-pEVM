@@ -18,26 +18,31 @@ func NewSequentialFillPolicy(constraints Constraints) (*SequentialFillPolicy, er
 	if err != nil {
 		return nil, err
 	}
-	return &SequentialFillPolicy{constraints: constraints}, nil
+	return &SequentialFillPolicy{
+		constraints: constraints,
+		current: PackedBlock{
+			GasLimit: constraints.BlockGasLimit,
+		},
+	}, nil
 }
 
-func (p *SequentialFillPolicy) PushCandidate(cand Candidate) ([]PackedBlock, error) {
+// PushCandidate attempts to place the candidate in the current block. If the
+// current block cannot accommodate the candidate, the current block is flushed
+// and the builder is expected to retry the deferred candidate from pending.
+func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error) {
 	if cand.Tx == nil {
-		return nil, fmt.Errorf("nil tx at sequence %d", cand.Sequence)
+		return PushResult{}, fmt.Errorf("nil tx at sequence %d", cand.Sequence)
 	}
-	var out []PackedBlock
+	var result PushResult
 	gasLimit := cand.Tx.Gas()
 	gasUsed := cand.Metadata.EffectiveGas(gasLimit)
-	if gasLimit > p.constraints.BlockGasLimit {
-		return nil, fmt.Errorf("tx %s gas limit %d exceeds block gas limit %d", cand.Tx.Hash(), gasLimit, p.constraints.BlockGasLimit)
+	if len(p.current.Txs) == 0 && p.current.GasLimit < gasLimit {
+		p.current.GasLimit = gasLimit
 	}
-	remainingGas := p.constraints.BlockGasLimit - p.usedGas
+	remainingGas := p.current.GasLimit - p.usedGas
 	if gasLimit > remainingGas {
-		out = p.flush(out)
-		remainingGas = p.constraints.BlockGasLimit
-	}
-	if gasLimit > remainingGas {
-		return nil, fmt.Errorf("tx %s gas limit %d exceeds fresh block gas limit %d", cand.Tx.Hash(), gasLimit, p.constraints.BlockGasLimit)
+		result.Block = p.flush()
+		return result, nil
 	}
 	tx := PackedTx{
 		Candidate: cand,
@@ -49,23 +54,24 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) ([]PackedBlock, err
 	}
 	p.current.Txs = append(p.current.Txs, tx)
 	p.usedGas += gasUsed
-	return out, nil
+	result.CandidateIncluded = true
+	return result, nil
 }
 
-func (p *SequentialFillPolicy) EndSourceBlock() ([]PackedBlock, error) {
+func (p *SequentialFillPolicy) EndSourceBlock() (*PackedBlock, error) {
 	return nil, nil
 }
 
-func (p *SequentialFillPolicy) Finish() ([]PackedBlock, error) {
-	return p.flush(nil), nil
+func (p *SequentialFillPolicy) Finish() (*PackedBlock, error) {
+	return p.flush(), nil
 }
 
-func (p *SequentialFillPolicy) flush(out []PackedBlock) []PackedBlock {
+func (p *SequentialFillPolicy) flush() *PackedBlock {
 	if len(p.current.Txs) == 0 {
-		return out
+		return nil
 	}
-	out = append(out, p.current)
-	p.current = PackedBlock{}
+	block := p.current
+	p.current = PackedBlock{GasLimit: p.constraints.BlockGasLimit}
 	p.usedGas = 0
-	return out
+	return &block
 }

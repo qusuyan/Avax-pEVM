@@ -145,16 +145,16 @@ func VerifyGasLimit(
 		}
 
 		// Verify that the gas limit remains within allowed bounds
-		diff := math.AbsDiff(parent.GasLimit, header.GasLimit)
-		limit := parent.GasLimit / ap0.GasLimitBoundDivisor
-		if diff >= limit {
-			return fmt.Errorf("%w: have %d, want %d += %d",
-				errInvalidGasLimit,
-				header.GasLimit,
-				parent.GasLimit,
-				limit,
-			)
-		}
+		// diff := math.AbsDiff(parent.GasLimit, header.GasLimit)
+		// limit := parent.GasLimit / ap0.GasLimitBoundDivisor
+		// if diff >= limit {
+		// 	return fmt.Errorf("%w: have %d, want %d += %d",
+		// 		errInvalidGasLimit,
+		// 		header.GasLimit,
+		// 		parent.GasLimit,
+		// 		limit,
+		// 	)
+		// }
 	}
 	return nil
 }

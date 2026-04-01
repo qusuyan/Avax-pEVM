@@ -60,8 +60,8 @@ func (b *SummaryBuilder) ObservePackedBlock(block PackedBlock) {
 	if gasUsed > b.summary.MaxPackedBlockGas {
 		b.summary.MaxPackedBlockGas = gasUsed
 	}
-	if b.summary.Constraints.BlockGasLimit > 0 {
-		b.totalUtilization += float64(gasUsed+paddingGas) / float64(b.summary.Constraints.BlockGasLimit)
+	if block.GasLimit > 0 {
+		b.totalUtilization += float64(gasUsed+paddingGas) / float64(block.GasLimit)
 	}
 }
 

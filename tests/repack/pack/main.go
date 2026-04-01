@@ -105,7 +105,6 @@ func main() {
 	}()
 
 	evm := vm.InnerVM.(*evm.VM)
-	executor := repack.NewExecutor(evm.BlockChain())
 	parentId, err := vm.LastAccepted(ctx)
 	r.NoError(err)
 	parentBlock, err := vm.GetBlock(ctx, parentId)
@@ -138,11 +137,12 @@ func main() {
 	parent := evm.BlockChain().GetBlockByNumber(parentNumber)
 	r.NotNil(parent, "missing parent block %d for repacked output", parentNumber)
 
-	packedBlockBuilder, err := repack.NewPackedBlockBuilder(
+	repackBuilder, err := repack.NewRepackBuilder(
 		evm.BlockChain().Config(),
 		evm.BlockChain(),
 		parent,
 		evm.BlockChain().Engine(),
+		policy,
 		&repack.BuildOptions{
 			BlockGasLimit: constraints.BlockGasLimit,
 			BlockWriter:   writer,
@@ -150,7 +150,7 @@ func main() {
 	)
 	r.NoError(err)
 	defer func() {
-		r.NoError(packedBlockBuilder.Close())
+		r.NoError(repackBuilder.Close())
 	}()
 
 	log.Info("Packing blocks", "start", startBlock, "end", endBlockArg)
@@ -172,22 +172,25 @@ func main() {
 		}
 
 		for _, tx := range block.Transactions() {
-			candidate, err := packedBlockBuilder.ObserveCandidate(executor, tx, block.NumberU64(), nextSequence)
+			emittedBlocks, err := repackBuilder.ProcessTx(tx, block.NumberU64(), nextSequence)
 			r.NoError(err)
 			nextSequence++
-			packed, err := policy.PushCandidate(candidate)
-			r.NoError(err)
-			emitCurrentBlocks(r, summaryBuilder, packedBlockBuilder, packed)
-			r.NoError(packedBlockBuilder.CommitCandidate(candidate))
+			for _, emitted := range emittedBlocks {
+				summaryBuilder.ObservePackedBlock(*emitted.Packed)
+			}
 		}
-		packed, err := policy.EndSourceBlock()
+		emittedBlocks, err := repackBuilder.EndSourceBlock()
 		r.NoError(err)
-		emitCurrentBlocks(r, summaryBuilder, packedBlockBuilder, packed)
+		for _, emitted := range emittedBlocks {
+			summaryBuilder.ObservePackedBlock(*emitted.Packed)
+		}
 	}
 
-	packed, err := policy.Finish()
+	emittedBlocks, err := repackBuilder.Finish()
 	r.NoError(err)
-	emitCurrentBlocks(r, summaryBuilder, packedBlockBuilder, packed)
+	for _, emitted := range emittedBlocks {
+		summaryBuilder.ObservePackedBlock(*emitted.Packed)
+	}
 
 	summary := summaryBuilder.Summary()
 
@@ -208,12 +211,5 @@ func parsePolicy(name string, constraints repack.Constraints) (repack.Policy, er
 		return repack.NewConflictAwarePolicy(constraints)
 	default:
 		return nil, fmt.Errorf("unknown policy %q", name)
-	}
-}
-
-func emitCurrentBlocks(r *require.Assertions, builder *repack.SummaryBuilder, packedBlockBuilder *repack.PackedBlockBuilder, packed []repack.PackedBlock) {
-	for _, block := range packed {
-		builder.ObservePackedBlock(block)
-		r.NoError(packedBlockBuilder.EmitCurrent())
 	}
 }

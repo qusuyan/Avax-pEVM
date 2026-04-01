@@ -111,10 +111,12 @@ def aggregate_results(frame: pd.DataFrame) -> pd.DataFrame:
             exec_time_ms_mean=("exec_time_ms", "mean"),
             validate_time_ms_mean=("validate_time_ms", "mean"),
             commit_time_ms_mean=("commit_time_ms", "mean"),
+            reexec_std=("reexec", "std"),
             reexec_mean=("reexec", "mean"),
         )
     )
     grouped["exec_time_ms_std"] = grouped["exec_time_ms_std"].fillna(0.0)
+    grouped["reexec_std"] = grouped["reexec_std"].fillna(0.0)
     return grouped
 
 
@@ -128,7 +130,10 @@ def executor_sort_key(executor: str) -> tuple[int, int, str]:
 def make_plot(
     subset: pd.DataFrame,
     x_column: str,
+    y_column: str,
+    y_std_column: str,
     x_label: str,
+    y_label: str,
     title: str,
     output_path: Path,
 ) -> None:
@@ -144,7 +149,7 @@ def make_plot(
         marker = MARKERS[index % len(MARKERS)]
         ax.plot(
             executor_rows[x_column],
-            executor_rows["exec_time_ms_mean"],
+            executor_rows[y_column],
             label=executor,
             color=color,
             marker=marker,
@@ -153,15 +158,15 @@ def make_plot(
         )
         ax.fill_between(
             executor_rows[x_column],
-            executor_rows["exec_time_ms_mean"] - executor_rows["exec_time_ms_std"],
-            executor_rows["exec_time_ms_mean"] + executor_rows["exec_time_ms_std"],
+            executor_rows[y_column] - executor_rows[y_std_column],
+            executor_rows[y_column] + executor_rows[y_std_column],
             color=color,
             alpha=0.12,
         )
 
     ax.set_title(title)
     ax.set_xlabel(x_label)
-    ax.set_ylabel("Execution time (ms)")
+    ax.set_ylabel(y_label)
     ax.set_ylim(bottom=0)
     ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.5)
     ax.legend(title="Executor", ncol=2)
@@ -190,18 +195,39 @@ def generate_plots(aggregated: pd.DataFrame, output_dir: Path) -> list[Path]:
                     )
                 ]
                 if not zipf_subset.empty:
-                    zipf_plot = (
+                    exec_zipf_plot = (
                         output_dir
-                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_zipf_sweep_tpb_200.png"
+                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_exec_time_zipf_sweep_tpb_200.png"
                     )
                     make_plot(
                         subset=zipf_subset,
                         x_column="zipf",
+                        y_column="exec_time_ms_mean",
+                        y_std_column="exec_time_ms_std",
                         x_label="Zipfian value",
+                        y_label="Execution time (ms)",
                         title=f"{op} | {num_keys} keys | {txn_state_type} | 200 txns/block",
-                        output_path=zipf_plot,
+                        output_path=exec_zipf_plot,
                     )
-                    created.append(zipf_plot)
+                    created.append(exec_zipf_plot)
+
+                    reexec_zipf_plot = (
+                        output_dir
+                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_reexec_zipf_sweep_tpb_200.png"
+                    )
+                    make_plot(
+                        subset=zipf_subset,
+                        x_column="zipf",
+                        y_column="reexec_mean",
+                        y_std_column="reexec_std",
+                        x_label="Zipfian value",
+                        y_label="Reexecutions",
+                        title=(
+                            f"{op} | {num_keys} keys | {txn_state_type} | 200 txns/block | reexec"
+                        ),
+                        output_path=reexec_zipf_plot,
+                    )
+                    created.append(reexec_zipf_plot)
 
                 txs_subset = aggregated.loc[
                     (aggregated["num_keys"] == num_keys)
@@ -213,18 +239,37 @@ def generate_plots(aggregated: pd.DataFrame, output_dir: Path) -> list[Path]:
                     )
                 ]
                 if not txs_subset.empty:
-                    txs_plot = (
+                    exec_txs_plot = (
                         output_dir
-                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_txs_per_block_sweep_zipf_1_0.png"
+                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_exec_time_txs_per_block_sweep_zipf_1_0.png"
                     )
                     make_plot(
                         subset=txs_subset,
                         x_column="txs_per_block",
+                        y_column="exec_time_ms_mean",
+                        y_std_column="exec_time_ms_std",
                         x_label="Transactions per block",
+                        y_label="Execution time (ms)",
                         title=f"{op} | {num_keys} keys | {txn_state_type} | zipf=1.0",
-                        output_path=txs_plot,
+                        output_path=exec_txs_plot,
                     )
-                    created.append(txs_plot)
+                    created.append(exec_txs_plot)
+
+                    reexec_txs_plot = (
+                        output_dir
+                        / f"op_{op}_keys_{num_keys}_{txn_state_type}_reexec_txs_per_block_sweep_zipf_1_0.png"
+                    )
+                    make_plot(
+                        subset=txs_subset,
+                        x_column="txs_per_block",
+                        y_column="reexec_mean",
+                        y_std_column="reexec_std",
+                        x_label="Transactions per block",
+                        y_label="Reexecutions",
+                        title=f"{op} | {num_keys} keys | {txn_state_type} | zipf=1.0 | reexec",
+                        output_path=reexec_txs_plot,
+                    )
+                    created.append(reexec_txs_plot)
 
     return created
 

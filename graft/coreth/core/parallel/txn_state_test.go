@@ -40,17 +40,17 @@ type changingStorageBlockState struct {
 	slot      common.Hash
 }
 
-func (b *recordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (b *recordingBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	b.lastReadAddr = addr
 	b.lastReadKey = key
 	if key.Kind == StateObjectStorage {
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x99")), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(addr, key, 0)
+	return (&testBlockState{}).Read(addr, key, 0, ERROR_VERSION)
 }
 
 func (b *recordingBlockState) Logs() []*types.Log { return nil }
@@ -61,7 +61,7 @@ func (b *recordingBlockState) AddLogs(int, []*types.Log) error { return nil }
 
 func (b *recordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *recordingBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *recordingBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (b *recordingBlockState) WriteBack(bool) error { return nil }
 
@@ -69,16 +69,16 @@ func (b *recordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOpt
 	return common.Hash{}, nil
 }
 
-func (b *balanceRecordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (b *balanceRecordingBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	if key.Kind == StateObjectBalance {
 		b.readCount++
 		return &VersionedValue{Value: NewBalanceSetValue(b.balance), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(addr, key, 0)
+	return (&testBlockState{}).Read(addr, key, 0, ERROR_VERSION)
 }
 
 func (b *balanceRecordingBlockState) Logs() []*types.Log { return nil }
@@ -89,7 +89,7 @@ func (b *balanceRecordingBlockState) AddLogs(int, []*types.Log) error { return n
 
 func (b *balanceRecordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (b *balanceRecordingBlockState) WriteBack(bool) error { return nil }
 
@@ -97,11 +97,11 @@ func (b *balanceRecordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCo
 	return common.Hash{}, nil
 }
 
-func (b *changingStorageBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (b *changingStorageBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	if key.Kind == StateObjectStorage && addr == b.addr && key.Slot == b.slot {
 		b.readCount++
 		if b.readCount == 1 {
@@ -109,7 +109,7 @@ func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKe
 		}
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x2")), Version: 1}, nil
 	}
-	return (&testBlockState{}).Read(addr, key, 0)
+	return (&testBlockState{}).Read(addr, key, 0, ERROR_VERSION)
 }
 
 func (b *changingStorageBlockState) Logs() []*types.Log { return nil }
@@ -120,7 +120,7 @@ func (b *changingStorageBlockState) AddLogs(int, []*types.Log) error { return ni
 
 func (b *changingStorageBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *changingStorageBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *changingStorageBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (b *changingStorageBlockState) WriteBack(bool) error { return nil }
 
@@ -128,11 +128,11 @@ func (b *changingStorageBlockState) Commit(uint64, bool, ...stateconf.StateDBCom
 	return common.Hash{}, nil
 }
 
-func (testBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (testBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: false, Version: COMMITTED_VERSION}, nil
 }
 
-func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{Value: NewBalanceValue(uint256.NewInt(0)), Version: COMMITTED_VERSION}, nil
@@ -159,7 +159,7 @@ func (testBlockState) AddLogs(int, []*types.Log) error { return nil }
 
 func (testBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (testBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (testBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (testBlockState) WriteBack(bool) error {
 	return nil

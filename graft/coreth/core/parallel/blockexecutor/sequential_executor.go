@@ -10,13 +10,16 @@ import (
 // SequentialExecutor executes transactions in strict tx-index order.
 // It shares the same Driver contract as parallel executors so state_processor
 // can switch executor implementations without changing driver logic.
-type SequentialExecutor struct{}
-
-func NewSequentialExecutor() *SequentialExecutor {
-	return &SequentialExecutor{}
+type SequentialExecutor struct {
+	driver Driver
 }
 
-func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, error) {
+func NewSequentialExecutor(driver Driver) *SequentialExecutor {
+	return &SequentialExecutor{driver: driver}
+}
+
+func (e *SequentialExecutor) Run(ctx context.Context) (RunResult, error) {
+	d := e.driver
 	txCount := d.TxCount()
 	if txCount == 0 {
 		return RunResult{}, nil
@@ -45,6 +48,9 @@ func (e *SequentialExecutor) Run(ctx context.Context, d Driver) (RunResult, erro
 			return RunResult{}, &TxIndexedError{Index: i, Err: result.Err}
 		}
 		receipts[i] = result.Receipt
+	}
+	if err := d.WriteBack(); err != nil {
+		return RunResult{}, err
 	}
 
 	return RunResult{

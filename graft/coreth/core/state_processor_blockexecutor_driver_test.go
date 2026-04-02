@@ -31,12 +31,12 @@ type validateAlwaysPassBlockState struct {
 	inner parallel.BlockState
 }
 
-func (b *validateWorkerRecordingBlockState) Exists(addr common.Address, workerID int) (*parallel.VersionedExistence, error) {
-	return b.inner.Exists(addr, workerID)
+func (b *validateWorkerRecordingBlockState) Exists(addr common.Address, workerID int, snapshotVersion parallel.ObjectVersion) (*parallel.VersionedExistence, error) {
+	return b.inner.Exists(addr, workerID, snapshotVersion)
 }
 
-func (b *validateWorkerRecordingBlockState) Read(addr common.Address, key parallel.AccountFieldKey, workerID int) (*parallel.VersionedValue, error) {
-	return b.inner.Read(addr, key, workerID)
+func (b *validateWorkerRecordingBlockState) Read(addr common.Address, key parallel.AccountFieldKey, workerID int, snapshotVersion parallel.ObjectVersion) (*parallel.VersionedValue, error) {
+	return b.inner.Read(addr, key, workerID, snapshotVersion)
 }
 
 func (b *validateWorkerRecordingBlockState) Logs() []*types.Log {
@@ -55,9 +55,9 @@ func (b *validateWorkerRecordingBlockState) AddPreimages(txIndex int, preimages 
 	return b.inner.AddPreimages(txIndex, preimages)
 }
 
-func (b *validateWorkerRecordingBlockState) ValidateReadSet(rs *parallel.TxReadSet, workerID int) bool {
+func (b *validateWorkerRecordingBlockState) ValidateReadSet(rs *parallel.TxReadSet, snapshotVersion parallel.ObjectVersion, workerID int) bool {
 	b.validateWorkerIDs = append(b.validateWorkerIDs, workerID)
-	return b.inner.ValidateReadSet(rs, workerID)
+	return b.inner.ValidateReadSet(rs, snapshotVersion, workerID)
 }
 
 func (b *validateWorkerRecordingBlockState) WriteBack(deleteEmptyObjects bool) error {
@@ -68,12 +68,12 @@ func (b *validateWorkerRecordingBlockState) Commit(block uint64, deleteEmptyObje
 	return b.inner.Commit(block, deleteEmptyObjects, opts...)
 }
 
-func (b *validateAlwaysPassBlockState) Exists(addr common.Address, workerID int) (*parallel.VersionedExistence, error) {
-	return b.inner.Exists(addr, workerID)
+func (b *validateAlwaysPassBlockState) Exists(addr common.Address, workerID int, snapshotVersion parallel.ObjectVersion) (*parallel.VersionedExistence, error) {
+	return b.inner.Exists(addr, workerID, snapshotVersion)
 }
 
-func (b *validateAlwaysPassBlockState) Read(addr common.Address, key parallel.AccountFieldKey, workerID int) (*parallel.VersionedValue, error) {
-	return b.inner.Read(addr, key, workerID)
+func (b *validateAlwaysPassBlockState) Read(addr common.Address, key parallel.AccountFieldKey, workerID int, snapshotVersion parallel.ObjectVersion) (*parallel.VersionedValue, error) {
+	return b.inner.Read(addr, key, workerID, snapshotVersion)
 }
 
 func (b *validateAlwaysPassBlockState) Logs() []*types.Log {
@@ -92,7 +92,7 @@ func (b *validateAlwaysPassBlockState) AddPreimages(txIndex int, preimages map[c
 	return b.inner.AddPreimages(txIndex, preimages)
 }
 
-func (b *validateAlwaysPassBlockState) ValidateReadSet(_ *parallel.TxReadSet, _ int) bool {
+func (b *validateAlwaysPassBlockState) ValidateReadSet(_ *parallel.TxReadSet, _ parallel.ObjectVersion, _ int) bool {
 	return true
 }
 
@@ -182,8 +182,7 @@ func TestStateProcessorBlockExecutorDriverExecuteCommitWriteBack(t *testing.T) {
 	receiver := common.HexToAddress("0x1111111111111111111111111111111111111111")
 
 	alloc := types.GenesisAlloc{
-		sender:   {Balance: big.NewInt(9_000_000_000_000_000_000)},
-		receiver: {Balance: big.NewInt(5)},
+		sender: {Balance: big.NewInt(9_000_000_000_000_000_000)},
 	}
 
 	cfg := *params.TestChainConfig

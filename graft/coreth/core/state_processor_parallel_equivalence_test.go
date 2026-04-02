@@ -134,6 +134,19 @@ func TestStateProcessorParallelExecutorEquivalenceMultiWorker(t *testing.T) {
 			}
 		})
 	}
+
+	for _, workers := range []int{2, 4, 8} {
+		workers := workers
+		t.Run("mvcc_workers_"+big.NewInt(int64(workers)).String(), func(t *testing.T) {
+			for i := 0; i < 5; i++ {
+				got := runMixedOpsBlock(t, alloc, txs, senders, receivers, logContract, storeContract, vm.Config{
+					ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewSequentialValidateMVCCExecutorFactory),
+					ParallelExecutionWorkers: workers,
+				})
+				assertRunEquivalent(t, baseline, got)
+			}
+		})
+	}
 }
 
 func TestStateProcessorProcessFinalizesAcrossExecutionModes(t *testing.T) {
@@ -146,6 +159,7 @@ func TestStateProcessorProcessFinalizesAcrossExecutionModes(t *testing.T) {
 		{name: "serial", vmCfg: vm.Config{}},
 		{name: "parallel-sequential", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialExecutorFactory)}},
 		{name: "parallel-sequential-validate", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 2}},
+		{name: "parallel-sequential-validate-mvcc", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateMVCCExecutorFactory), ParallelExecutionWorkers: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			finalizeCalls := 0

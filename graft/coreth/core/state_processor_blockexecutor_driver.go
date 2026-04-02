@@ -12,6 +12,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/crypto"
@@ -81,6 +82,16 @@ type stateProcessorBlockExecutorDriver struct {
 	txStateFactory parallel.TxnStateFactory
 }
 
+type stateProcessorExecutorDriverFactory struct {
+	config          *params.ChainConfig
+	chain           ChainContext
+	block           *types.Block
+	statedb         *state.StateDB
+	vmCfg           vm.Config
+	txStateFactory  parallel.TxnStateFactory
+	parallelWorkers int
+}
+
 func newStateProcessorBlockExecutorDriver(
 	config *params.ChainConfig,
 	chain ChainContext,
@@ -127,8 +138,47 @@ func newStateProcessorBlockExecutorDriver(
 	return d, nil
 }
 
+func (b stateProcessorExecutorDriverFactory) newDriver(blockState parallel.BlockState) (blockexecutor.Driver, error) {
+	return newStateProcessorBlockExecutorDriver(
+		b.config,
+		b.chain,
+		b.block,
+		blockState,
+		b.vmCfg,
+		b.txStateFactory,
+	)
+}
+
+func (b stateProcessorExecutorDriverFactory) txHashes() []common.Hash {
+	txs := b.block.Transactions()
+	txHashes := make([]common.Hash, len(txs))
+	for i, tx := range txs {
+		txHashes[i] = tx.Hash()
+	}
+	return txHashes
+}
+
+func (b stateProcessorExecutorDriverFactory) normalizeWorkerCount() int {
+	return normalizeWorkerCount(b.parallelWorkers)
+}
+
+func (b stateProcessorExecutorDriverFactory) NewLastWriterWinsDriver() (blockexecutor.Driver, error) {
+	blockState := parallel.NewStateDBLastWriterBlockState(b.statedb, b.txHashes(), b.normalizeWorkerCount())
+	return b.newDriver(blockState)
+}
+
+func (b stateProcessorExecutorDriverFactory) NewMVCCDriver() (blockexecutor.Driver, error) {
+	blockState := parallel.NewStateDBMVCCBlockState(b.statedb, b.txHashes(), b.normalizeWorkerCount())
+	return b.newDriver(blockState)
+}
+
 func (d *stateProcessorBlockExecutorDriver) TxCount() int {
 	return len(d.txs)
+}
+
+func (d *stateProcessorBlockExecutorDriver) WriteBack() error {
+	deleteEmptyObjects := d.config.IsByzantium(d.blockNumber) || d.config.IsEIP158(d.blockNumber)
+	return d.blockState.WriteBack(deleteEmptyObjects)
 }
 
 func (d *stateProcessorBlockExecutorDriver) Execute(ctx context.Context, txIndex int, nonce uint32) error {
@@ -212,7 +262,7 @@ func (d *stateProcessorBlockExecutorDriver) Validate(ctx context.Context, txInde
 		return false, fmt.Errorf("tx %d has no execution result to validate", txIndex)
 	}
 	// validate if read set has changed
-	if !d.blockState.ValidateReadSet(result.txState.ReadSet(), workerID) {
+	if !d.blockState.ValidateReadSet(result.txState.ReadSet(), parallel.ERROR_VERSION, workerID) {
 		return false, nil
 	}
 	return true, nil

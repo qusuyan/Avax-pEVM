@@ -13,11 +13,11 @@ type benchmarkBalanceBlockState struct {
 	balance *uint256.Int
 }
 
-func (b *benchmarkBalanceBlockState) Exists(addr common.Address, _ int) (*VersionedExistence, error) {
+func (b *benchmarkBalanceBlockState) Exists(addr common.Address, _ int, _ ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *benchmarkBalanceBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *benchmarkBalanceBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{Value: NewBalanceSetValue(b.balance), Version: COMMITTED_VERSION}, nil
@@ -44,7 +44,7 @@ func (b *benchmarkBalanceBlockState) AddLogs(int, []*types.Log) error { return n
 
 func (b *benchmarkBalanceBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *benchmarkBalanceBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *benchmarkBalanceBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (b *benchmarkBalanceBlockState) WriteBack(bool) error { return nil }
 

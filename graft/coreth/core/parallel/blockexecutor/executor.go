@@ -9,11 +9,12 @@ import (
 )
 
 const (
-	ExecutorTypeSequential         = "sequential"
-	ExecutorTypeSequentialValidate = "sequential-validate"
+	ExecutorTypeSequential             = "sequential"
+	ExecutorTypeSequentialValidate     = "sequential-validate"
+	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
 )
 
-type Factory func(cfg Config) Executor
+type Factory func(cfg Config, b Builder) (Executor, error)
 
 type RunResult struct {
 	Receipts            types.Receipts
@@ -24,7 +25,7 @@ type RunResult struct {
 }
 
 type Executor interface {
-	Run(ctx context.Context, d Driver) (RunResult, error)
+	Run(ctx context.Context) (RunResult, error)
 }
 
 type TxResult struct {
@@ -39,24 +40,48 @@ type Driver interface {
 	Execute(ctx context.Context, txIndex int, nonce uint32) error
 	Validate(ctx context.Context, txIndex int) (bool, error)
 	Commit(txIndex int) (*TxResult, error)
+	WriteBack() error
+}
+
+type Builder interface {
+	NewLastWriterWinsDriver() (Driver, error)
+	NewMVCCDriver() (Driver, error)
 }
 
 type Config struct {
 	Workers int
 }
 
-func NewSequentialExecutorFactory(Config) Executor {
-	return NewSequentialExecutor()
+func NewSequentialExecutorFactory(_ Config, b Builder) (Executor, error) {
+	d, err := b.NewLastWriterWinsDriver()
+	if err != nil {
+		return nil, err
+	}
+	return NewSequentialExecutor(d), nil
 }
 
-func NewSequentialValidateExecutorFactory(cfg Config) Executor {
-	return NewSequentialValidateExecutor(cfg)
+func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	d, err := b.NewLastWriterWinsDriver()
+	if err != nil {
+		return nil, err
+	}
+	return NewSequentialValidateExecutor(cfg, d), nil
+}
+
+func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	d, err := b.NewMVCCDriver()
+	if err != nil {
+		return nil, err
+	}
+	return NewSequentialValidateExecutor(cfg, d), nil
 }
 
 func FactoryByType(executorType string) Factory {
 	switch executorType {
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
+	case ExecutorTypeSequentialValidateMVCC:
+		return NewSequentialValidateMVCCExecutorFactory
 	case ExecutorTypeSequential:
 		return NewSequentialExecutorFactory
 	default:

@@ -48,14 +48,23 @@ If validation later determines that a recorded read is no longer the correct pre
 
 ### Version Order
 
-Each worker version is:
+Each committed version is:
 
-- `Version = (gasConsumed, workerID)`
+- `Version = (gasConsumed, txIndex)`
+
+Execution snapshots use a cutoff form:
+
+- `startVersion = (gasConsumedAtTaskStart, 0)`
 
 Versions are totally ordered lexicographically:
 
 1. smaller `gasConsumed` comes first
-2. ties are broken by smaller `workerID`
+2. ties are broken by smaller `txIndex`
+
+This separation is intentional:
+
+- `startVersion` is only a snapshot cutoff and is never assigned to committed writes
+- `commitVersion` is assigned only to committed writes and uses `txIndex` to break ties deterministically
 
 ### Intended Ordering Invariant
 
@@ -68,6 +77,12 @@ Equivalently:
 - execution-time visibility is determined entirely by `startVersion`
 - commit-time publication is determined entirely by `commitVersion`
 - runtime races must not affect visibility
+
+In particular:
+
+- execution reads only committed versions strictly less than `startVersion`
+- same-gas commits do not become visible to a transaction whose `startVersion` is `(gas, 0)`
+- committed writes at the same gas are ordered deterministically by `txIndex`
 
 ## Worker Gas Clock
 
@@ -113,6 +128,13 @@ When a transaction is ready to commit:
 2. it samples `commitVersion` from the worker gas clock
 3. it publishes the write set into MVCC block state at `commitVersion`
 
+For task 1, the intended concrete forms are:
+
+- `startVersion = (workerGasAtTaskStart, 0)`
+- `commitVersion = (workerGasAtCommit, txIndex)`
+
+If validation succeeds without re-execution, the gas component of `commitVersion` may be unchanged from the earlier task boundary. The `txIndex` tie-breaker still makes the committed version unique and deterministic.
+
 ## Snapshot Visibility Rule
 
 During execution, each transaction reads from a fixed snapshot defined by `startVersion`.
@@ -143,6 +165,8 @@ Validation does not fail merely because:
 - a newer write with version greater than or equal to `startVersion` exists
 
 That newer write was never supposed to be visible to the transaction.
+
+Because `startVersion` is a strict cutoff, writes committed at the same gas point but ordered by `txIndex` are also excluded unless their committed version is strictly less than `startVersion`.
 
 ## Re-Execution Rule
 
@@ -250,7 +274,7 @@ When committing:
 The executor should apply the same deterministic gating rule before scheduling either:
 
 - execution tasks
-- validation tasks
+- validation+commit tasks
 
 Scheduling rule:
 
@@ -258,6 +282,36 @@ Scheduling rule:
 - ties are broken by worker ID
 
 This is intended to create a deterministic global progress frontier while still allowing a worker to start early once peer progress has advanced far enough.
+
+For task selection, workers choose between only two task classes:
+
+- `validate+commit`
+- `execute`
+
+Validation+commit has priority over execute.
+
+## Validation Availability Rule
+
+Validation does not become globally claimable at an arbitrary moment. Instead, validation task `V(i)` becomes available only when its unique blocking task finishes.
+
+The blocking task for `V(i)` is:
+
+- execution `E(i)`, if `E(i)` has not yet finished
+- otherwise `V(i-1)`, if transaction `i-1` has not yet finished validation+commit
+
+This means a validation task is enabled only when both conditions hold:
+
+- the transaction's latest execution attempt has finished
+- the previous transaction has finished validation+commit
+
+Availability transition must be atomic with completion of the blocking task.
+
+Operationally:
+
+- when a worker finishes the task that was blocking `V(i)`, that worker immediately continues into `V(i)` if `V(i)` is now enabled
+- no other worker may observe `V(i)` as independently claimable before that handoff is resolved
+
+This prevents races where one worker makes a validation task available at the same moment another worker is choosing between validation and execution.
 
 ## Driver Rules
 
@@ -267,6 +321,7 @@ For task 1, the driver should support:
 - `startVersion` assignment
 - `commitVersion` assignment
 - deterministic interaction with the MVCC block state
+- atomic enable-and-handoff of validation+commit tasks
 
 The broader change from block-wide gas admission to per-worker gas admission is intentionally left to later work.
 
@@ -281,14 +336,135 @@ This design aims to guarantee:
 
 Together, these properties make the final accepted execution equivalent to a deterministic serialization by version order.
 
+## Implementation Plan
+
+This project is intended to keep both:
+
+- the existing OCC path
+- the new deterministic MVCC path described in this document
+
+The deterministic work should therefore be added alongside the current implementation rather than replacing it.
+
+### Phase 1: Add MVCC Block State
+
+1. add a new MVCC `BlockState` implementation alongside the current last-writer-wins `BlockState`
+2. keep the existing OCC block state semantics unchanged
+3. implement version histories for:
+   - account existence
+   - balance
+   - nonce
+   - code hash
+   - code
+   - extra
+   - storage slots
+4. implement predecessor lookup for reads under a fixed `startVersion`
+5. implement predecessor-based validation for the MVCC path
+
+Tests to add in this phase:
+
+- predecessor lookup returns the newest committed version strictly less than `startVersion`
+- same-gas commits are ordered deterministically by `txIndex`
+- validation succeeds when the observed predecessor is unchanged
+- validation fails when a newly committed predecessor less than `startVersion` appears
+- validation does not fail for writes greater than or equal to `startVersion`
+
+### Phase 2: Add Snapshot-Aware Transaction State
+
+1. add `startVersion` plumbing to the transaction state used by the deterministic path
+2. make reads obey:
+   - local write set first
+   - otherwise MVCC block state at fixed `startVersion`
+3. record the observed predecessor version in the read set
+4. change commit plumbing so committed versions are provided by the scheduling policy rather than synthesized locally
+5. keep the existing OCC transaction-state behavior intact unless shared code can support both paths without semantic change
+
+Tests to add in this phase:
+
+- repeated reads within one execution attempt stay pinned to the same snapshot
+- local writes override snapshot reads
+- re-execution gets a fresh `startVersion`
+- re-execution produces a fresh read set and write set
+
+### Phase 3: Expose Worker Gas Progress From EVM
+
+1. expose a worker-consumable monotonic gas signal for the currently executing top-level transaction
+2. define worker gas as:
+   - gas consumed by already committed transactions on that worker
+   - plus live gas consumed by the current top-level execution
+3. ensure the scheduler can observe this signal before task scheduling decisions
+
+Tests to add in this phase:
+
+- worker gas is monotonic while a transaction executes
+- worker gas is stable while the worker is idle
+- observed gas corresponds to top-level execution progress rather than arbitrary nested frame state
+
+### Phase 4: Add Scheduler-Owned Versioning Interfaces
+
+1. introduce an executor or scheduling-policy interface responsible for:
+   - sampling `startVersion`
+   - sampling `commitVersion`
+   - exposing worker gas clocks
+2. remove the assumption that the transaction state can derive a correct committed version by itself
+3. keep version assignment policy-specific so OCC and deterministic MVCC can coexist cleanly
+
+Tests to add in this phase:
+
+- `startVersion` is sampled as `(workerGasAtTaskStart, 0)`
+- `commitVersion` is sampled as `(workerGasAtCommit, txIndex)`
+- commit versions remain unique and deterministic even when multiple commits happen at the same gas value
+
+### Phase 5: Add Deterministic Scheduler
+
+1. implement a new deterministic executor mode instead of changing the existing OCC executor semantics
+2. make workers choose between only:
+   - `validate+commit`
+   - `execute`
+3. give `validate+commit` priority over `execute`
+4. enforce deterministic gating:
+   - the worker with the least gas clock may schedule next
+   - ties are broken by worker ID
+5. implement the validation availability rule:
+   - `V(i)` becomes available only when its blocking task finishes
+   - the blocking task is either `E(i)` or `V(i-1)`
+   - enable-and-handoff is atomic
+
+Tests to add in this phase:
+
+- workers respect min-gas deterministic gating
+- validation has priority over execution
+- a newly enabled validation task is immediately handed to the worker that unblocked it
+- no other worker can race to observe that validation task as independently claimable
+- failed validation causes deterministic re-execution with a fresh snapshot
+
+### Phase 6: End-to-End Comparison And Regression Coverage
+
+1. compare sequential execution, existing OCC execution, and deterministic MVCC execution
+2. keep both experimental paths available for research and benchmarking
+3. add targeted regression cases for conflict-heavy and edge-case state transitions
+
+Tests to add in this phase:
+
+- deterministic MVCC matches sequential execution results for fixed blocks
+- OCC behavior remains unchanged on its existing path
+- create, destruct, and recreate flows behave correctly across versions
+- same-gas commit ties behave deterministically
+- transactions that require re-execution still produce deterministic final outcomes
+
+### Recommended Implementation Order
+
+1. MVCC block state
+2. snapshot-aware transaction state
+3. worker gas exposure from EVM
+4. scheduler-owned versioning interface
+5. deterministic scheduler
+6. end-to-end comparison and regression coverage
+
 ## Open Questions
 
 The following remain open and can be refined later:
 
-- exact bit layout for `(gasConsumed, workerID)`
-- exact sampling point for `startVersion` relative to task fetch
-- exact sampling point for `commitVersion`
-- whether validation and commit are combined or remain separate scheduling stages
+- exact bit layout for `(gasConsumed, txIndex)`
 - the concrete internal representation of per-object version history
 - the cleanest way to expose top-level live gas from the EVM without leaking frame-local ambiguity
 

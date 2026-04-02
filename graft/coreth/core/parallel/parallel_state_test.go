@@ -244,7 +244,7 @@ func TestValidateReadSetDetectsSpeculativeCreatedAccountReads(t *testing.T) {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
-	if !blockState.ValidateReadSet(tx1.ReadSet(), 0) {
+	if !blockState.ValidateReadSet(tx1.ReadSet(), ERROR_VERSION, 0) {
 		t.Fatalf("expected speculative created-account read-set validation to succeed since read-after-create will not query block state")
 	}
 }
@@ -261,7 +261,7 @@ func TestValidateReadSetMatchesCurrentVersions(t *testing.T) {
 	key := StorageKey(slot)
 
 	readSet := NewTxReadSet()
-	versionedExists, err := blockState.Exists(addr, 0)
+	versionedExists, err := blockState.Exists(addr, 0, ERROR_VERSION)
 	if err != nil {
 		t.Fatalf("failed to read existence: %v", err)
 	}
@@ -270,14 +270,14 @@ func TestValidateReadSetMatchesCurrentVersions(t *testing.T) {
 	}
 	existsCache := readSet.GetExistsVersionCache(addr)
 	*existsCache = versionedExists
-	value, err := blockState.Read(addr, key, 0)
+	value, err := blockState.Read(addr, key, 0, ERROR_VERSION)
 	if err != nil {
 		t.Fatalf("failed to read object version: %v", err)
 	}
 	objectCache := readSet.GetObjectVersionCache(addr, key)
 	*objectCache = value
 
-	if !blockState.ValidateReadSet(readSet, 0) {
+	if !blockState.ValidateReadSet(readSet, ERROR_VERSION, 0) {
 		t.Fatalf("expected read-set validation to succeed for unchanged versions")
 	}
 }
@@ -295,13 +295,13 @@ func TestValidateReadSetDetectsVersionMismatches(t *testing.T) {
 
 	// Build a read-set against the initial committed versions.
 	readSet := NewTxReadSet()
-	versionedExists, err := blockState.Exists(addr, 0)
+	versionedExists, err := blockState.Exists(addr, 0, ERROR_VERSION)
 	if err != nil {
 		t.Fatalf("failed to read existence: %v", err)
 	}
 	existsCache := readSet.GetExistsVersionCache(addr)
 	*existsCache = versionedExists
-	value, err := blockState.Read(addr, key, 0)
+	value, err := blockState.Read(addr, key, 0, ERROR_VERSION)
 	if err != nil {
 		t.Fatalf("failed to read object version: %v", err)
 	}
@@ -318,7 +318,7 @@ func TestValidateReadSetDetectsVersionMismatches(t *testing.T) {
 		t.Fatalf("failed to apply write-set: %v", err)
 	}
 
-	if blockState.ValidateReadSet(readSet, 0) {
+	if blockState.ValidateReadSet(readSet, ERROR_VERSION, 0) {
 		t.Fatalf("expected read-set validation to fail on version mismatch")
 	}
 }
@@ -342,7 +342,7 @@ func TestWriteBackPreloadAvoidsCanonicalAccountReload(t *testing.T) {
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
-	if _, err := blockState.Read(addr, BalanceKey(), 0); err != nil {
+	if _, err := blockState.Read(addr, BalanceKey(), 0, ERROR_VERSION); err != nil {
 		t.Fatalf("baseline read failed: %v", err)
 	}
 
@@ -383,7 +383,7 @@ func TestWriteBackPreloadAvoidsCanonicalStorageReload(t *testing.T) {
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
-	if _, err := blockState.Read(addr, StorageKey(slot), 0); err != nil {
+	if _, err := blockState.Read(addr, StorageKey(slot), 0, ERROR_VERSION); err != nil {
 		t.Fatalf("baseline storage read failed: %v", err)
 	}
 
@@ -437,7 +437,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 			defer wg.Done()
 			readSet := NewTxReadSet()
 
-			versionedExists, err := blockState.Exists(addr, workerID)
+			versionedExists, err := blockState.Exists(addr, workerID, ERROR_VERSION)
 			if err != nil {
 				errCh <- err
 				return
@@ -449,7 +449,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 			existsCache := readSet.GetExistsVersionCache(addr)
 			*existsCache = versionedExists
 
-			balanceValue, err := blockState.Read(addr, BalanceKey(), workerID)
+			balanceValue, err := blockState.Read(addr, BalanceKey(), workerID, ERROR_VERSION)
 			if err != nil {
 				errCh <- err
 				return
@@ -462,7 +462,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 			cache := readSet.GetObjectVersionCache(addr, BalanceKey())
 			*cache = balanceValue
 
-			stateValue, err := blockState.Read(addr, StorageKey(slot), workerID)
+			stateValue, err := blockState.Read(addr, StorageKey(slot), workerID, ERROR_VERSION)
 			if err != nil {
 				errCh <- err
 				return
@@ -475,7 +475,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 			objectCache := readSet.GetObjectVersionCache(addr, StorageKey(slot))
 			*objectCache = stateValue
 
-			if !blockState.ValidateReadSet(readSet, workerID) {
+			if !blockState.ValidateReadSet(readSet, ERROR_VERSION, workerID) {
 				errCh <- testingError("expected read-set validation to succeed")
 				return
 			}
@@ -488,10 +488,10 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if cache, ok := blockState.loadAccountCache(addr); !ok || cache == nil || cache.Data == nil {
+	if cache, ok := blockState.baseline.loadAccountCache(addr); !ok || cache == nil || cache.Data == nil {
 		t.Fatal("expected shared account cache entry to be populated")
 	}
-	cache, ok := blockState.loadStorageCache(addr, slot)
+	cache, ok := blockState.baseline.loadStorageCache(addr, slot)
 	if !ok {
 		t.Fatal("expected shared storage cache entry to be populated")
 	}
@@ -527,10 +527,10 @@ func TestConcurrentReadThenWriteBack(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := blockState.Read(addr, BalanceKey(), workerID); err != nil {
+			if _, err := blockState.Read(addr, BalanceKey(), workerID, ERROR_VERSION); err != nil {
 				t.Errorf("balance read failed: %v", err)
 			}
-			if _, err := blockState.Read(addr, StorageKey(slot), workerID); err != nil {
+			if _, err := blockState.Read(addr, StorageKey(slot), workerID, ERROR_VERSION); err != nil {
 				t.Errorf("storage read failed: %v", err)
 			}
 		}()
@@ -579,10 +579,10 @@ func TestStateDBLastWriterBlockStateRejectsInvalidWorkerID(t *testing.T) {
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
 
-	if _, err := blockState.Exists(addr, -1); err == nil || err.Error() != "worker ID -1 out of range [0,1)" {
+	if _, err := blockState.Exists(addr, -1, ERROR_VERSION); err == nil || err.Error() != "worker ID -1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)
 	}
-	if _, err := blockState.Exists(addr, 1); err == nil || err.Error() != "worker ID 1 out of range [0,1)" {
+	if _, err := blockState.Exists(addr, 1, ERROR_VERSION); err == nil || err.Error() != "worker ID 1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)
 	}
 }
@@ -605,9 +605,9 @@ func TestStateDBLastWriterBlockStateRejectsMissingWorkerReader(t *testing.T) {
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 2)
-	blockState.readers[1] = nil
+	blockState.baseline.nilOutReader(1)
 
-	if _, err := blockState.Read(addr, BalanceKey(), 1); err == nil || err.Error() != "failed to check existence for address 0x6666666666666666666666666666666666666666: baseline reader for worker ID 1 is not initialized" {
+	if _, err := blockState.Read(addr, BalanceKey(), 1, ERROR_VERSION); err == nil || err.Error() != "failed to check existence for address 0x6666666666666666666666666666666666666666: baseline reader for worker ID 1 is not initialized" {
 		t.Fatalf("expected missing reader error, got %v", err)
 	}
 }
@@ -670,7 +670,7 @@ func TestStateDBLastWriterBlockStateReadResolvesDeltaToSet(t *testing.T) {
 		t.Fatalf("failed to apply delta write-set: %v", err)
 	}
 
-	value, err := blockState.Read(addr, BalanceKey(), 0)
+	value, err := blockState.Read(addr, BalanceKey(), 0, ERROR_VERSION)
 	if err != nil {
 		t.Fatalf("balance read failed: %v", err)
 	}

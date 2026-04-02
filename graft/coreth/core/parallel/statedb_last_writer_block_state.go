@@ -75,38 +75,6 @@ func clearValuePtrUpToVersion(ptr *atomic.Pointer[VersionedValue], version Objec
 	}
 }
 
-type txLogs struct {
-	entries []*types.Log
-}
-
-type txPreimages struct {
-	entries map[common.Hash][]byte
-}
-
-type accountCacheEntry struct {
-	ready chan struct{}
-	value *state.ParallelAccountCache
-	err   error
-}
-
-type storageCacheEntry struct {
-	ready chan struct{}
-	value *common.Hash
-	err   error
-}
-
-var txLogsPool = sync.Pool{
-	New: func() any {
-		return new(txLogs)
-	},
-}
-
-var txPreimagesPool = sync.Pool{
-	New: func() any {
-		return new(txPreimages)
-	},
-}
-
 // StateDBLastWriterBlockState keeps canonical in-block changes in a
 // last-writer-wins map and uses StateDB as baseline + final sink.
 //
@@ -114,43 +82,27 @@ var txPreimagesPool = sync.Pool{
 // ApplyWriteSet merges tx writes with last-writer-wins semantics.
 // Commit materializes the last-writer-wins map into StateDB, then delegates to StateDB.Commit.
 type StateDBLastWriterBlockState struct {
-	statedb *state.StateDB
-	txHashs []common.Hash
+	statedb  *state.StateDB
+	txHashes []common.Hash
 
 	mu sync.RWMutex
-
-	// Sticky shared error: first DB/state failure wins.
-	dbErr error
 
 	// Canonical last-writer-wins entries are grouped by account so lifecycle and
 	// objects share one container and account recreation can reset state locally.
 	objectStates sync.Map // map[common.Address]*accountObjectStates
-	// Account and storage caches are used to avoid redundant loads from StateDB for commonly accessed accounts
-	accountCache        sync.Map // map[common.Address]*accountCacheEntry
-	accountStorageCache sync.Map // map[common.Address]*sync.Map(slot -> *storageCacheEntry)
-
-	readers []*state.ParallelReader
+	baseline     *stateReaderCache
 
 	// Side-effect tracking by tx index.
 	logsByTx      []atomic.Pointer[txLogs]
 	preimagesByTx []atomic.Pointer[txPreimages]
 }
 
-func NewStateDBLastWriterBlockState(statedb *state.StateDB, txHashs []common.Hash, workerCount int) *StateDBLastWriterBlockState {
-	numTx := len(txHashs)
-	if workerCount <= 0 {
-		workerCount = 1
-	}
-	readers := make([]*state.ParallelReader, workerCount)
-	readers[0] = state.NewParallelReader(statedb)
-	for i := 1; i < len(readers); i++ {
-		readers[i] = readers[0].Copy()
-	}
-
+func NewStateDBLastWriterBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int) *StateDBLastWriterBlockState {
+	numTx := len(txHashes)
 	return &StateDBLastWriterBlockState{
 		statedb:       statedb,
-		txHashs:       txHashs,
-		readers:       readers,
+		txHashes:      txHashes,
+		baseline:      newStateReaderCache(statedb, workerCount),
 		logsByTx:      make([]atomic.Pointer[txLogs], numTx),
 		preimagesByTx: make([]atomic.Pointer[txPreimages], numTx),
 	}
@@ -259,11 +211,12 @@ func (b *StateDBLastWriterBlockState) storeMergedBalanceLWW(addr common.Address,
 			if ok {
 				merged, keep := mergeBalanceWrites(currWrite, incomingWrite)
 				if !keep {
-					merged = &BalanceWrite{Kind: BalanceWriteDelta, Delta: BalanceDelta{Amount: uint256.Int{}}}
-				}
-				next = &VersionedValue{
-					Value:   StateObjectValue{balance: merged},
-					Version: version,
+					next = nil
+				} else {
+					next = &VersionedValue{
+						Value:   StateObjectValue{balance: merged},
+						Version: version,
+					}
 				}
 			} else {
 				next = &VersionedValue{Value: incoming, Version: version}
@@ -284,111 +237,6 @@ func (b *StateDBLastWriterBlockState) clearAddressObjectsUpToVersion(addr common
 	}
 }
 
-// ============================ Functions for Cache Management ============================
-func (b *StateDBLastWriterBlockState) loadAccountCache(addr common.Address) (*state.ParallelAccountCache, bool) {
-	value, ok := b.accountCache.Load(addr)
-	if !ok {
-		return nil, false
-	}
-	entry := value.(*accountCacheEntry)
-	<-entry.ready
-	return entry.value, true
-}
-
-func (b *StateDBLastWriterBlockState) getOrCreateAccountCacheEntry(addr common.Address) (*accountCacheEntry, bool) {
-	if entry, ok := b.accountCache.Load(addr); ok {
-		return entry.(*accountCacheEntry), true
-	}
-	created := &accountCacheEntry{ready: make(chan struct{})}
-	entry, loaded := b.accountCache.LoadOrStore(addr, created)
-	return entry.(*accountCacheEntry), loaded
-}
-
-func (b *StateDBLastWriterBlockState) getOrCreateAccountStorageCache(addr common.Address) *sync.Map {
-	if cache, ok := b.accountStorageCache.Load(addr); ok {
-		return cache.(*sync.Map)
-	}
-	created := &sync.Map{}
-	cache, _ := b.accountStorageCache.LoadOrStore(addr, created)
-	return cache.(*sync.Map)
-}
-
-func (b *StateDBLastWriterBlockState) loadStorageCache(addr common.Address, slot common.Hash) (*common.Hash, bool) {
-	cache, ok := b.accountStorageCache.Load(addr)
-	if !ok {
-		return nil, false
-	}
-	storage := cache.(*sync.Map)
-	entry, ok := storage.Load(slot)
-	if !ok {
-		return nil, false
-	}
-	cacheEntry := entry.(*storageCacheEntry)
-	<-cacheEntry.ready
-	return cacheEntry.value, true
-}
-
-func (b *StateDBLastWriterBlockState) getOrCreateStorageEntry(addr common.Address, slot common.Hash) (*storageCacheEntry, bool) {
-	storage := b.getOrCreateAccountStorageCache(addr)
-	if entry, ok := storage.Load(slot); ok {
-		return entry.(*storageCacheEntry), true
-	}
-	created := &storageCacheEntry{ready: make(chan struct{})}
-	entry, loaded := storage.LoadOrStore(slot, created)
-	return entry.(*storageCacheEntry), loaded
-}
-
-func (b *StateDBLastWriterBlockState) getOrLoadAccountCache(addr common.Address, workerID int) (*state.ParallelAccountCache, error) {
-	reader, err := b.stateReaderForWorker(workerID)
-	if err != nil {
-		return nil, err
-	}
-	entry, loaded := b.getOrCreateAccountCacheEntry(addr)
-	if loaded {
-		<-entry.ready
-		return entry.value, entry.err
-	}
-	cache, err := reader.GetAccount(addr)
-	entry.value = cache
-	entry.err = err
-	close(entry.ready)
-	return cache, err
-}
-
-func (b *StateDBLastWriterBlockState) getOrLoadStorage(addr common.Address, slot common.Hash, workerID int) (*common.Hash, error) {
-	if value, ok := b.loadStorageCache(addr, slot); ok {
-		return value, nil
-	}
-	reader, err := b.stateReaderForWorker(workerID)
-	if err != nil {
-		return nil, err
-	}
-	entry, loaded := b.getOrCreateStorageEntry(addr, slot)
-	if loaded {
-		<-entry.ready
-		return entry.value, entry.err
-	}
-	account, err := b.getOrLoadAccountCache(addr, workerID)
-	if err != nil {
-		entry.err = err
-		close(entry.ready)
-		return nil, err
-	}
-	if account == nil || account.Data == nil {
-		close(entry.ready)
-		return nil, nil
-	}
-	value, err := reader.GetState(addr, account.Data.Root, slot)
-	if err != nil {
-		entry.err = err
-		close(entry.ready)
-		return nil, err
-	}
-	entry.value = value
-	close(entry.ready)
-	return value, nil
-}
-
 // ========================== Functions for Cache Preload Helpers ============================
 
 func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
@@ -396,13 +244,13 @@ func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
 	b.objectStates.Range(func(addrRaw, writesRaw any) bool {
 		addr := addrRaw.(common.Address)
 		writes := writesRaw.(*accountObjectStates)
-		cache, ok := b.loadAccountCache(addr)
+		cache, ok := b.baseline.loadAccountCache(addr)
 		if !ok || cache == nil || cache.Data == nil {
 			return true // continue to the next account if cache is not present
 		}
 		writes.storage.Range(func(keyRaw, _ any) bool {
 			slotKey := keyRaw.(common.Hash)
-			storageCache, ok := b.loadStorageCache(addr, slotKey)
+			storageCache, ok := b.baseline.loadStorageCache(addr, slotKey)
 			if !ok || storageCache == nil {
 				// continue to the next slot if the storage slot is not in cache
 				return true
@@ -422,39 +270,13 @@ func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
 	return load_err
 }
 
-func (b *StateDBLastWriterBlockState) setError(err error) {
-	if err == nil {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.dbErr == nil {
-		b.dbErr = err
-	}
-}
+// ========================== BlockState interface ============================
 
-func (b *StateDBLastWriterBlockState) Error() error {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.dbErr
-}
-
-func (b *StateDBLastWriterBlockState) stateReaderForWorker(workerID int) (*state.ParallelReader, error) {
-	if workerID < 0 || workerID >= len(b.readers) {
-		return nil, fmt.Errorf("worker ID %d out of range [0,%d)", workerID, len(b.readers))
-	}
-	reader := b.readers[workerID]
-	if reader == nil {
-		return nil, fmt.Errorf("baseline reader for worker ID %d is not initialized", workerID)
-	}
-	return reader, nil
-}
-
-func (b *StateDBLastWriterBlockState) Exists(addr common.Address, workerID int) (*VersionedExistence, error) {
+func (b *StateDBLastWriterBlockState) Exists(addr common.Address, workerID int, _ ObjectVersion) (*VersionedExistence, error) {
 	if entry := b.loadExistsState(addr); entry != nil {
 		return entry, nil
 	}
-	cache, err := b.getOrLoadAccountCache(addr, workerID)
+	cache, err := b.baseline.getOrLoadAccountCache(addr, workerID)
 	if err != nil {
 		return nil, err
 	}
@@ -464,7 +286,7 @@ func (b *StateDBLastWriterBlockState) Exists(addr common.Address, workerID int) 
 	}, nil
 }
 
-func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountFieldKey, workerID int) (*VersionedValue, error) {
+func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountFieldKey, workerID int, _ ObjectVersion) (*VersionedValue, error) {
 	// If a previous txn has written to this state, return that value
 	// Note that if value is written and the account is later created again, the stale write would have been
 	// removed during ApplyWriteSet for the creation lifecycle. If there is an entry here we know it happens
@@ -474,7 +296,7 @@ func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountField
 			if balanceWrite, ok := entry.Value.BalanceWrite(); ok {
 				if balanceWrite.Kind == BalanceWriteDelta {
 					// We got a balanceWrite entry, need to resolve it before returning.
-					cache, err := b.getOrLoadAccountCache(addr, workerID)
+					cache, err := b.baseline.getOrLoadAccountCache(addr, workerID)
 					if err != nil {
 						return nil, err
 					}
@@ -497,7 +319,7 @@ func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountField
 	}
 
 	// Reading from StateDB - this will first check if the account is in cache.
-	cache, err := b.getOrLoadAccountCache(addr, workerID)
+	cache, err := b.baseline.getOrLoadAccountCache(addr, workerID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to check existence for address %v: %w", addr, err)
 	}
@@ -517,7 +339,7 @@ func (b *StateDBLastWriterBlockState) Read(addr common.Address, key AccountField
 		return &VersionedValue{Value: NewCodeValue(cache.Code), Version: COMMITTED_VERSION}, nil
 	case StateObjectStorage:
 		// The current implementation of GetState involves an extra read for account data, but in almost all workloads account would be read before state so it would be a cache hit.
-		value, err := b.getOrLoadStorage(addr, key.Slot, workerID)
+		value, err := b.baseline.getOrLoadStorage(addr, key.Slot, workerID)
 		if err != nil {
 			return nil, err
 		}
@@ -547,12 +369,7 @@ func (b *StateDBLastWriterBlockState) Logs() []*types.Log {
 		if logs == nil {
 			continue
 		}
-		for _, entry := range logs.entries {
-			if entry == nil {
-				continue
-			}
-			out = append(out, entry)
-		}
+		out = append(out, logs.entries...)
 	}
 	return out
 }
@@ -638,18 +455,7 @@ func (b *StateDBLastWriterBlockState) AddPreimages(txIndex int, preimages map[co
 	return nil
 }
 
-func (b *StateDBLastWriterBlockState) validateVersion(addr common.Address, key AccountFieldKey, version ObjectVersion) bool {
-	currentVersion := COMMITTED_VERSION
-	if entry := b.loadObjectState(addr, key); entry != nil {
-		currentVersion = entry.Version
-	}
-	if currentVersion != version {
-		return false
-	}
-	return true
-}
-
-func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID int) bool {
+func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, _ ObjectVersion, workerID int) bool {
 	if rs == nil {
 		return true
 	}
@@ -665,38 +471,49 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID in
 			}
 		}
 
+		var validateKeyVersion = func(addr common.Address, key AccountFieldKey, version ObjectVersion) bool {
+			currentVersion := COMMITTED_VERSION
+			if entry := b.loadObjectState(addr, key); entry != nil {
+				currentVersion = entry.Version
+			}
+			if currentVersion != version {
+				return false
+			}
+			return true
+		}
+
 		if readSet.balance != nil {
-			if !b.validateVersion(addr, BalanceKey(), readSet.balance.Version) {
+			if !validateKeyVersion(addr, BalanceKey(), readSet.balance.Version) {
 				return false
 			}
 		}
 
 		if readSet.nonce != nil {
-			if !b.validateVersion(addr, NonceKey(), readSet.nonce.Version) {
+			if !validateKeyVersion(addr, NonceKey(), readSet.nonce.Version) {
 				return false
 			}
 		}
 
 		if readSet.code != nil {
-			if !b.validateVersion(addr, CodeKey(), readSet.code.Version) {
+			if !validateKeyVersion(addr, CodeKey(), readSet.code.Version) {
 				return false
 			}
 		}
 
 		if readSet.codeHash != nil {
-			if !b.validateVersion(addr, CodeHashKey(), readSet.codeHash.Version) {
+			if !validateKeyVersion(addr, CodeHashKey(), readSet.codeHash.Version) {
 				return false
 			}
 		}
 
 		for slot, storageRead := range readSet.storage {
-			if !b.validateVersion(addr, StorageKey(slot), (*storageRead).Version) {
+			if !validateKeyVersion(addr, StorageKey(slot), (*storageRead).Version) {
 				return false
 			}
 		}
 
 		if readSet.extra != nil {
-			if !b.validateVersion(addr, ExtraKey(), readSet.extra.Version) {
+			if !validateKeyVersion(addr, ExtraKey(), readSet.extra.Version) {
 				return false
 			}
 		}
@@ -706,11 +523,8 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, workerID in
 
 // We can assume that when Commit is called, transactions have been fully applied and no more concurrent writes are happening, so we can safely materialize the last-writer-wins map into the underlying StateDB without additional synchronization.
 func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
-	if b.statedb == nil {
+	if b == nil || b.statedb == nil {
 		return fmt.Errorf("nil base state")
-	}
-	if err := b.Error(); err != nil {
-		return fmt.Errorf("commit aborted due to earlier error: %w", err)
 	}
 	if err := b.preloadWrittenAccounts(); err != nil {
 		return fmt.Errorf("failed to preload canonical state: %w", err)
@@ -728,8 +542,7 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 			}
 		}
 
-		balanceValue := accountStates.balance.Load()
-		if balanceValue != nil {
+		if balanceValue := accountStates.balance.Load(); balanceValue != nil {
 			if lifecycle == nil || lifecycle.Exists {
 				if balanceWrite, ok := balanceValue.Value.BalanceWrite(); ok {
 					switch balanceWrite.Kind {
@@ -746,15 +559,13 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 			}
 		}
 
-		nonceValue := accountStates.nonce.Load()
-		if nonceValue != nil {
+		if nonceValue := accountStates.nonce.Load(); nonceValue != nil {
 			if nonce, ok := nonceValue.Value.Nonce(); ok {
 				b.statedb.SetNonce(addr, nonce)
 			}
 		}
 
-		codeValue := accountStates.code.Load()
-		if codeValue != nil {
+		if codeValue := accountStates.code.Load(); codeValue != nil {
 			if code, ok := codeValue.Value.Code(); ok {
 				b.statedb.SetCode(addr, code)
 			}
@@ -771,8 +582,7 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 			return true
 		})
 
-		extraValue := accountStates.extra.Load()
-		if extraValue != nil {
+		if extraValue := accountStates.extra.Load(); extraValue != nil {
 			if extra, ok := extraValue.Value.Extra(); ok {
 				b.statedb.SetExtra(addr, extra)
 			}
@@ -783,7 +593,7 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 
 	// Apply logs and preimages in tx-index order.
 	for i := range b.logsByTx {
-		b.statedb.SetTxContext(b.txHashs[i], i)
+		b.statedb.SetTxContext(b.txHashes[i], i)
 		logs := b.logsByTx[i].Load()
 		if logs != nil {
 			for _, entry := range logs.entries {
@@ -809,7 +619,6 @@ func (b *StateDBLastWriterBlockState) WriteBack(deleteEmptyObjects bool) error {
 		}
 	}
 
-	b.statedb.SetError(b.dbErr)
 	b.statedb.FinaliseHelper(deleteEmptyObjects, false)
 	return nil
 }

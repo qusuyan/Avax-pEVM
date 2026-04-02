@@ -12,13 +12,13 @@ import (
 // BlockState is the canonical block-level state used by parallel execution.
 // It exposes versioned reads and deterministic write-set application.
 type BlockState interface {
-	Exists(addr common.Address, workerID int) (*VersionedExistence, error)
-	Read(addr common.Address, key AccountFieldKey, workerID int) (*VersionedValue, error)
+	Exists(addr common.Address, workerID int, snapshotVersion ObjectVersion) (*VersionedExistence, error)
+	Read(addr common.Address, key AccountFieldKey, workerID int, snapshotVersion ObjectVersion) (*VersionedValue, error)
 	Logs() []*types.Log
 	ApplyWriteSet(txIndex int, version ObjectVersion, ws *TxWriteSet) error
 	AddLogs(txIndex int, logs []*types.Log) error
 	AddPreimages(txIndex int, preimages map[common.Hash][]byte) error
-	ValidateReadSet(rs *TxReadSet, workerID int) bool
+	ValidateReadSet(rs *TxReadSet, snapshotVersion ObjectVersion, workerID int) bool
 	WriteBack(deleteEmptyObjects bool) error
 	Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error)
 }
@@ -34,7 +34,7 @@ func NewSequentialBlockState(base *state.StateDB) *SequentialBlockState {
 	return &SequentialBlockState{base: base}
 }
 
-func (b *SequentialBlockState) Exists(addr common.Address, _ int) (*VersionedExistence, error) {
+func (b *SequentialBlockState) Exists(addr common.Address, _ int, _ ObjectVersion) (*VersionedExistence, error) {
 	if b == nil || b.base == nil {
 		return nil, fmt.Errorf("nil base state")
 	}
@@ -45,7 +45,7 @@ func (b *SequentialBlockState) Exists(addr common.Address, _ int) (*VersionedExi
 	}, nil
 }
 
-func (b *SequentialBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *SequentialBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	if b == nil || b.base == nil {
 		return nil, fmt.Errorf("nil base state")
 	}
@@ -167,7 +167,7 @@ func (b *SequentialBlockState) AddPreimages(_ int, preimages map[common.Hash][]b
 	return nil
 }
 
-func (b *SequentialBlockState) ValidateReadSet(_ *TxReadSet, _ int) bool {
+func (b *SequentialBlockState) ValidateReadSet(_ *TxReadSet, _ ObjectVersion, _ int) bool {
 	return true
 }
 

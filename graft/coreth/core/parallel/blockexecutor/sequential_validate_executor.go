@@ -24,16 +24,19 @@ const (
 // 3) strictly sequential validation/commit by tx index
 // 4) direct re-execute+commit on validation failure
 type SequentialValidateExecutor struct {
-	cfg Config
+	cfg    Config
+	driver Driver
 }
 
-func NewSequentialValidateExecutor(cfg Config) *SequentialValidateExecutor {
+func NewSequentialValidateExecutor(cfg Config, driver Driver) *SequentialValidateExecutor {
 	return &SequentialValidateExecutor{
-		cfg: cfg,
+		cfg:    cfg,
+		driver: driver,
 	}
 }
 
-func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResult, error) {
+func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error) {
+	d := e.driver
 	txCount := d.TxCount()
 	if txCount == 0 {
 		return RunResult{}, nil
@@ -159,6 +162,9 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context, d Driver) (RunResu
 	}
 	if got := int(nextValidateToCommit.Load()); got != txCount {
 		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", got, txCount)
+	}
+	if err := d.WriteBack(); err != nil {
+		return RunResult{}, err
 	}
 	return RunResult{
 		Receipts:            receipts,

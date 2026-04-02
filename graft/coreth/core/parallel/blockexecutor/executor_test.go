@@ -71,11 +71,13 @@ func (d *testDriver) Commit(txIndex int) (*TxResult, error) {
 	return &TxResult{Receipt: receipt}, nil
 }
 
+func (d *testDriver) WriteBack() error { return nil }
+
 func TestSequentialValidateExecutorCommitOrder(t *testing.T) {
 	drv := newTestDriver(6, map[int]bool{})
-	ex := NewSequentialValidateExecutor(Config{Workers: 4})
+	ex := NewSequentialValidateExecutor(Config{Workers: 4}, drv)
 
-	result, err := ex.Run(context.Background(), drv)
+	result, err := ex.Run(context.Background())
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
@@ -95,9 +97,9 @@ func TestSequentialValidateExecutorCommitOrder(t *testing.T) {
 
 func TestSequentialValidateExecutorDirectRerunOnValidationFailure(t *testing.T) {
 	drv := newTestDriver(5, map[int]bool{2: true})
-	ex := NewSequentialValidateExecutor(Config{Workers: 3})
+	ex := NewSequentialValidateExecutor(Config{Workers: 3}, drv)
 
-	result, err := ex.Run(context.Background(), drv)
+	result, err := ex.Run(context.Background())
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
@@ -122,7 +124,7 @@ func TestSequentialValidateExecutorDirectRerunOnValidationFailure(t *testing.T) 
 
 func TestSequentialValidateExecutorPropagatesExecutionError(t *testing.T) {
 	drv := newTestDriver(3, map[int]bool{})
-	ex := NewSequentialValidateExecutor(Config{Workers: 2})
+	ex := NewSequentialValidateExecutor(Config{Workers: 2}, drv)
 
 	drv.execHook = func(_ context.Context, txIndex int) error {
 		if txIndex == 1 {
@@ -134,7 +136,7 @@ func TestSequentialValidateExecutorPropagatesExecutionError(t *testing.T) {
 		return nil
 	}
 
-	_, err := ex.Run(context.Background(), drv)
+	_, err := ex.Run(context.Background())
 	if err == nil {
 		t.Fatalf("expected error, got nil")
 	}
@@ -142,9 +144,9 @@ func TestSequentialValidateExecutorPropagatesExecutionError(t *testing.T) {
 
 func TestSequentialValidateExecutorPassesWorkerContextToValidate(t *testing.T) {
 	drv := newTestDriver(4, map[int]bool{})
-	ex := NewSequentialValidateExecutor(Config{Workers: 2})
+	ex := NewSequentialValidateExecutor(Config{Workers: 2}, drv)
 
-	_, err := ex.Run(context.Background(), drv)
+	_, err := ex.Run(context.Background())
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
@@ -164,9 +166,9 @@ func TestSequentialValidateExecutorPassesWorkerContextToValidate(t *testing.T) {
 
 func TestSequentialExecutorCommitOrder(t *testing.T) {
 	drv := newTestDriver(4, map[int]bool{})
-	ex := NewSequentialExecutor()
+	ex := NewSequentialExecutor(drv)
 
-	result, err := ex.Run(context.Background(), drv)
+	result, err := ex.Run(context.Background())
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}
@@ -187,9 +189,9 @@ func TestSequentialExecutorCommitOrder(t *testing.T) {
 
 func TestSequentialExecutorIgnoresValidateFailures(t *testing.T) {
 	drv := newTestDriver(3, map[int]bool{1: true})
-	ex := NewSequentialExecutor()
+	ex := NewSequentialExecutor(drv)
 
-	_, err := ex.Run(context.Background(), drv)
+	_, err := ex.Run(context.Background())
 	if err != nil {
 		t.Fatalf("executor run failed: %v", err)
 	}

@@ -18,11 +18,12 @@ import (
 // Reads check local writes first, then fallback to wrapped canonical state.
 type BaseTxnState struct {
 	// transaction identity
-	base     BlockState
-	txHash   common.Hash
-	txIndex  int
-	workerID int
-	nonce    uint32
+	base            BlockState
+	txHash          common.Hash
+	txIndex         int
+	workerID        int
+	nonce           uint32
+	snapshotVersion ObjectVersion
 
 	// read/write tracking for state objects
 	writeSet *TxWriteSet
@@ -160,6 +161,9 @@ func (t *BaseTxnState) Reset(base BlockState, txHash common.Hash, txIndex int, w
 	t.txIndex = txIndex
 	t.workerID = workerID
 	t.nonce = nonce
+	// TODO: initialize snapshotVersion from the deterministic scheduler/startVersion plumbing.
+	// For now we keep the existing behavior by defaulting to the latest-visible snapshot.
+	t.snapshotVersion = ERROR_VERSION
 
 	t.writeSet.Reset()
 	t.readSet.Reset()
@@ -422,7 +426,7 @@ func (t *BaseTxnState) Exist(addr common.Address) bool {
 		return (*cached).Exists
 	}
 	// query block state - this will also record the existence and version in read set for future checks
-	versionedExists, err := t.base.Exists(addr, t.workerID)
+	versionedExists, err := t.base.Exists(addr, t.workerID, t.snapshotVersion)
 	if err != nil {
 		return DEFAULT_EXISTS
 	}
@@ -614,7 +618,7 @@ func (t *BaseTxnState) readFromBase(addr common.Address, key AccountFieldKey) (*
 	if *cache != nil {
 		return &(*cache).Value, nil
 	}
-	vv, err := t.base.Read(addr, key, t.workerID)
+	vv, err := t.base.Read(addr, key, t.workerID, t.snapshotVersion)
 	if err != nil {
 		return nil, err
 	}

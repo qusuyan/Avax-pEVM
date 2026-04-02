@@ -110,6 +110,45 @@ The worker gas clock must be:
 
 ## Transaction Lifecycle
 
+### Executor vs Driver Responsibilities
+
+For phase 2, the cleanest split is:
+
+- the executor owns deterministic scheduling and version assignment
+- the driver owns transaction-environment mechanics
+
+Concretely, the executor should be responsible for:
+
+- choosing when a transaction starts execution
+- choosing when a validated transaction commits
+- assigning the transaction `startVersion`
+- assigning the transaction `commitVersion`
+- writing those versions into `TxnState`
+- deciding when a validation failure triggers re-execution
+
+The driver should be responsible for:
+
+- preparing a worker-local execution context
+- reusing the per-worker EVM
+- reusing or resetting `TxnState`
+- running `ApplyMessage`
+- validating the transaction read set against the transaction's already-assigned `startVersion`
+- committing the already-versioned write set
+- building receipts and writing block state back
+
+This keeps version ownership in exactly one place. The driver should not invent snapshot or commit versions on its own, because doing so spreads deterministic ordering logic across two layers.
+
+### Current Phase-2 Implementation Note
+
+The long-term target remains worker-gas-based version assignment.
+
+However, until the full worker gas clock and scheduling rules are wired through end-to-end, phase 2 should still keep the ownership boundary above:
+
+- the executor assigns versions
+- the driver consumes them
+
+In the current implementation, that means the executor may temporarily assign versions from a monotonic committed-gas frontier that is globally ordered by canonical commit order. This preserves MVCC append ordering while keeping the API and responsibility split aligned with the eventual worker-clock design.
+
 ### Start Version
 
 When a worker is allowed to schedule a transaction execution task:
@@ -249,6 +288,7 @@ Each `TxnState` should carry:
 - transaction identity
 - worker ID
 - `startVersion`
+- `commitVersion`
 - read set
 - write set
 - logs

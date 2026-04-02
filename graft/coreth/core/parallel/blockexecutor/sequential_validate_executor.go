@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/types"
 )
 
@@ -24,20 +25,29 @@ const (
 // 3) strictly sequential validation/commit by tx index
 // 4) direct re-execute+commit on validation failure
 type SequentialValidateExecutor struct {
-	cfg    Config
-	driver Driver
+	cfg   Config
+	core  *executorCore
+	slots []txExecutionSlot
 }
 
-func NewSequentialValidateExecutor(cfg Config, driver Driver) *SequentialValidateExecutor {
-	return &SequentialValidateExecutor{
-		cfg:    cfg,
-		driver: driver,
+func NewSequentialValidateExecutor(cfg Config, runtimeCfg *Runtime) (*SequentialValidateExecutor, error) {
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
 	}
+	core, err := newExecutorCore(runtimeCfg, workers)
+	if err != nil {
+		return nil, err
+	}
+	return &SequentialValidateExecutor{
+		cfg:   cfg,
+		core:  core,
+		slots: make([]txExecutionSlot, core.txCount()),
+	}, nil
 }
 
 func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error) {
-	d := e.driver
-	txCount := d.TxCount()
+	txCount := e.core.txCount()
 	if txCount == 0 {
 		return RunResult{}, nil
 	}
@@ -54,7 +64,6 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 		wg                   sync.WaitGroup
 	)
 
-	slots := make([]atomic.Uint32, txCount)
 	receipts := make(types.Receipts, txCount)
 	firstExecutionTimes := make([]time.Duration, txCount)
 	firstExecutionFinish := make([]time.Duration, workers)
@@ -87,16 +96,19 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 				return
 			}
 
-			// Always prioritize validation.
-			if slots[committed].CompareAndSwap(slotReady, slotClaimed) {
-				valid, err := d.Validate(workerCtx, committed)
+			if e.slots[committed].state.CompareAndSwap(slotReady, slotClaimed) {
+				data := e.slots[committed].data.Load()
+				valid, err := e.core.validateTx(workerCtx, committed, data, workerID)
 				if err != nil {
 					storeErr(&TxIndexedError{Index: committed, Err: err})
 					return
 				}
-
+				commitVersion := uint64(committed)<<32 | uint64(1) // nonce=TxnID+1 for parallel execution
 				if valid {
-					result, err := d.Commit(committed)
+					result, err := e.core.commitTx(committed, data, commitVersion)
+					e.slots[committed].data.Store(nil)
+					e.slots[committed].state.Store(slotIdle)
+					e.core.releaseExecutionData(data)
 					if err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
@@ -108,14 +120,19 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 					receipts[committed] = result.Receipt
 				} else {
 					start := time.Now()
-					if err := d.Execute(workerCtx, committed, 2); err != nil {
+					reexecData, err := e.core.executeTx(workerCtx, workerID, committed, parallel.ERROR_VERSION)
+					if err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
 					}
-					duration := time.Since(start)
-					reexecutionTimes[committed] = duration
+					old := e.slots[committed].data.Swap(reexecData)
+					e.core.releaseExecutionData(old)
+					reexecutionTimes[committed] = time.Since(start)
 					reexecCounts[committed] = 1
-					result, err := d.Commit(committed)
+					result, err := e.core.commitTx(committed, reexecData, commitVersion)
+					e.slots[committed].data.Store(nil)
+					e.slots[committed].state.Store(slotIdle)
+					e.core.releaseExecutionData(reexecData)
 					if err != nil {
 						storeErr(&TxIndexedError{Index: committed, Err: err})
 						return
@@ -130,7 +147,6 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 				continue
 			}
 
-			// No validation task available - try to claim an execution task.
 			if nextExecToIssue.Load() >= uint64(txCount) {
 				runtime.Gosched()
 				continue
@@ -141,13 +157,15 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 				continue
 			}
 			start := time.Now()
-			if err := d.Execute(workerCtx, i, 1); err != nil {
+			data, err := e.core.executeTx(workerCtx, workerID, i, parallel.ERROR_VERSION)
+			if err != nil {
 				storeErr(&TxIndexedError{Index: i, Err: err})
 				return
 			}
+			e.slots[i].data.Store(data)
+			e.slots[i].state.Store(slotReady)
 			firstExecutionTimes[i] = time.Since(start)
 			firstExecutionFinish[workerID] = time.Since(blockStart)
-			slots[i].Store(slotReady)
 		}
 	}
 
@@ -163,7 +181,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 	if got := int(nextValidateToCommit.Load()); got != txCount {
 		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", got, txCount)
 	}
-	if err := d.WriteBack(); err != nil {
+	if err := e.core.writeBack(); err != nil {
 		return RunResult{}, err
 	}
 	return RunResult{

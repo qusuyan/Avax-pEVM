@@ -22,7 +22,6 @@ type BaseTxnState struct {
 	txHash          common.Hash
 	txIndex         int
 	workerID        int
-	nonce           uint32
 	snapshotVersion ObjectVersion
 
 	// read/write tracking for state objects
@@ -146,24 +145,21 @@ func (u undoAccessListSlotAdd) undo(t *BaseTxnState) {
 var _ vm.StateDB = (*BaseTxnState)(nil)
 var _ TxnState = (*BaseTxnState)(nil)
 
-func NewBaseTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) *BaseTxnState {
+func NewBaseTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion) *BaseTxnState {
 	t := &BaseTxnState{
 		writeSet: NewTxWriteSet(),
 		readSet:  NewTxReadSet(),
 	}
-	t.Reset(base, txHash, txIndex, workerID, nonce)
+	t.Reset(base, txHash, txIndex, workerID, snapshotVersion)
 	return t
 }
 
-func (t *BaseTxnState) Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) {
+func (t *BaseTxnState) Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion) {
 	t.base = base
 	t.txHash = txHash
 	t.txIndex = txIndex
 	t.workerID = workerID
-	t.nonce = nonce
-	// TODO: initialize snapshotVersion from the deterministic scheduler/startVersion plumbing.
-	// For now we keep the existing behavior by defaulting to the latest-visible snapshot.
-	t.snapshotVersion = ERROR_VERSION
+	t.snapshotVersion = snapshotVersion
 
 	t.writeSet.Reset()
 	t.readSet.Reset()
@@ -208,15 +204,14 @@ func (t *BaseTxnState) Validate() bool {
 	return true
 }
 
-func (t *BaseTxnState) CommitTxn() error {
-	version := uint64(t.txIndex)<<32 | uint64(t.nonce) // so that we get different versions for different transactions and different executions of the same transaction
+func (t *BaseTxnState) CommitTxn(commitVersion ObjectVersion) error {
 	if t.base == nil {
 		return fmt.Errorf("nil base state")
 	}
 	if t.refundPanic != "" {
 		panic(t.refundPanic)
 	}
-	if err := t.base.ApplyWriteSet(t.txIndex, version, t.writeSet); err != nil {
+	if err := t.base.ApplyWriteSet(t.txIndex, commitVersion, t.writeSet); err != nil {
 		return err
 	}
 	if err := t.base.AddLogs(t.txIndex, t.logs); err != nil {
@@ -230,7 +225,7 @@ func (t *BaseTxnState) CommitTxn() error {
 
 // This function is used for testing purposes
 func (t *BaseTxnState) Finalise(deleteEmptyObjects bool) {
-	if err := t.CommitTxn(); err != nil {
+	if err := t.CommitTxn(ERROR_VERSION); err != nil {
 		panic(err)
 	}
 }
@@ -607,7 +602,7 @@ func (t *BaseTxnState) SetExtra(addr common.Address, extra *types.StateAccountEx
 
 // For testing purposes - in the common case, BlockState will write changes back to database
 func (t *BaseTxnState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
-	if err := t.CommitTxn(); err != nil {
+	if err := t.CommitTxn(ERROR_VERSION); err != nil {
 		return common.Hash{}, err
 	}
 	return t.base.Commit(block, deleteEmptyObjects, opts...)

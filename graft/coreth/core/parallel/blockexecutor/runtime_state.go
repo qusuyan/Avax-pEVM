@@ -1,0 +1,240 @@
+package blockexecutor
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/core/types"
+	"github.com/ava-labs/libevm/core/vm"
+)
+
+type txPlan struct {
+	tx        *types.Transaction
+	parseOnce sync.Once
+	parsed    any
+	parseErr  error
+}
+
+type txExecutionData struct {
+	txState         parallel.TxnState
+	exec            *ExecutionResult
+	workerID        int
+	snapshotVersion parallel.ObjectVersion
+}
+
+type txExecutionSlot struct {
+	state atomic.Uint32
+	data  atomic.Pointer[txExecutionData]
+}
+
+type executorCore struct {
+	runtime         *Runtime
+	txs             types.Transactions
+	plans           []txPlan
+	evmByWorker     []*vm.EVM
+	txStatePool     sync.Pool
+	initialGasLimit uint64
+	remainingGas    atomic.Uint64
+}
+
+func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error) {
+	if runtimeCfg == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	if runtimeCfg.BlockState == nil {
+		return nil, fmt.Errorf("nil block state")
+	}
+	if runtimeCfg.TxnStateFactory == nil {
+		return nil, fmt.Errorf("nil txn state factory")
+	}
+	if runtimeCfg.NewWorkerEVM == nil {
+		return nil, fmt.Errorf("nil worker EVM factory")
+	}
+	if runtimeCfg.ParseTx == nil {
+		return nil, fmt.Errorf("nil tx parser")
+	}
+	if runtimeCfg.ExecuteTx == nil {
+		return nil, fmt.Errorf("nil tx executor")
+	}
+	if runtimeCfg.ValidateTx == nil {
+		return nil, fmt.Errorf("nil tx validator")
+	}
+	if runtimeCfg.BuildReceipt == nil {
+		return nil, fmt.Errorf("nil receipt builder")
+	}
+	if runtimeCfg.WriteBack == nil {
+		return nil, fmt.Errorf("nil writeback callback")
+	}
+
+	normalizedWorkers := workerCount
+	if normalizedWorkers <= 0 {
+		normalizedWorkers = runtime.GOMAXPROCS(0)
+		if normalizedWorkers <= 0 {
+			normalizedWorkers = 1
+		}
+	}
+
+	core := &executorCore{
+		runtime:         runtimeCfg,
+		txs:             runtimeCfg.Txs,
+		plans:           make([]txPlan, len(runtimeCfg.Txs)),
+		evmByWorker:     make([]*vm.EVM, normalizedWorkers),
+		initialGasLimit: runtimeCfg.BlockGasLimit,
+	}
+	for i := range runtimeCfg.Txs {
+		core.plans[i].tx = runtimeCfg.Txs[i]
+	}
+	core.txStatePool.New = func() any {
+		return runtimeCfg.TxnStateFactory(runtimeCfg.BlockState, common.Hash{}, 0, 0, parallel.ERROR_VERSION)
+	}
+	if err := core.initWorkerEVMs(); err != nil {
+		return nil, err
+	}
+	core.remainingGas.Store(runtimeCfg.BlockGasLimit)
+	return core, nil
+}
+
+func (c *executorCore) txCount() int {
+	return len(c.txs)
+}
+
+func (c *executorCore) parseTx(txIndex int) (any, error) {
+	if txIndex < 0 || txIndex >= len(c.plans) {
+		return nil, fmt.Errorf("tx index %d out of range", txIndex)
+	}
+	plan := &c.plans[txIndex]
+	plan.parseOnce.Do(func() {
+		plan.parsed, plan.parseErr = c.runtime.ParseTx(txIndex, plan.tx)
+	})
+	return plan.parsed, plan.parseErr
+}
+
+func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int, snapshotVersion parallel.ObjectVersion) (*txExecutionData, error) {
+	if txIndex < 0 || txIndex >= len(c.txs) {
+		return nil, fmt.Errorf("tx index %d out of range", txIndex)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	parsed, err := c.parseTx(txIndex)
+	if err != nil {
+		return nil, err
+	}
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		return nil, err
+	}
+	tx := c.txs[txIndex]
+	txState := c.acquireTxnState()
+	txState.Reset(c.runtime.BlockState, tx.Hash(), txIndex, workerID, snapshotVersion)
+	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, c.remainingGas.Load())
+	if err != nil {
+		c.releaseTxnState(txState)
+		return nil, err
+	}
+	return &txExecutionData{
+		txState:         txState,
+		exec:            exec,
+		workerID:        workerID,
+		snapshotVersion: snapshotVersion,
+	}, nil
+}
+
+func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExecutionData, workerID int) (bool, error) {
+	if txIndex < 0 || txIndex >= len(c.txs) {
+		return false, fmt.Errorf("tx index %d out of range", txIndex)
+	}
+	if data == nil {
+		return false, fmt.Errorf("tx %d has no execution data", txIndex)
+	}
+	return c.runtime.ValidateTx(ctx, txIndex, data.txState, data.snapshotVersion, workerID)
+}
+
+func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion) (*TxResult, error) {
+	if txIndex < 0 || txIndex >= len(c.txs) {
+		return nil, fmt.Errorf("tx index %d out of range", txIndex)
+	}
+	if data == nil || data.exec == nil {
+		return nil, fmt.Errorf("tx %d has no execution result to commit", txIndex)
+	}
+	if data.exec.Err != nil {
+		return &TxResult{Err: data.exec.Err}, nil
+	}
+	txGasLimit := c.txs[txIndex].Gas()
+	if txGasLimit > c.remainingGas.Load() {
+		return nil, fmt.Errorf("gas limit reached")
+	}
+	remainingAfter, err := c.consumeGas(data.exec.GasUsed)
+	if err != nil {
+		return nil, err
+	}
+	if err := data.txState.CommitTxn(version); err != nil {
+		return nil, err
+	}
+	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, c.initialGasLimit-remainingAfter)
+	return &TxResult{Receipt: receipt}, nil
+}
+
+func (c *executorCore) writeBack() error {
+	return c.runtime.WriteBack()
+}
+
+func (c *executorCore) releaseExecutionData(data *txExecutionData) {
+	if data == nil {
+		return
+	}
+	c.releaseTxnState(data.txState)
+}
+
+func (c *executorCore) acquireTxnState() parallel.TxnState {
+	return c.txStatePool.Get().(parallel.TxnState)
+}
+
+func (c *executorCore) releaseTxnState(txState parallel.TxnState) {
+	if txState == nil {
+		return
+	}
+	txState.Reset(nil, common.Hash{}, 0, 0, parallel.ERROR_VERSION)
+	c.txStatePool.Put(txState)
+}
+
+func (c *executorCore) initWorkerEVMs() error {
+	placeholder := c.runtime.TxnStateFactory(c.runtime.BlockState, common.Hash{}, 0, 0, parallel.ERROR_VERSION)
+	for workerID := range c.evmByWorker {
+		evm, err := c.runtime.NewWorkerEVM(workerID, placeholder)
+		if err != nil {
+			return err
+		}
+		c.evmByWorker[workerID] = evm
+	}
+	return nil
+}
+
+func (c *executorCore) acquireWorkerEVM(workerID int) (*vm.EVM, error) {
+	if workerID < 0 || workerID >= len(c.evmByWorker) {
+		return nil, fmt.Errorf("worker ID %d out of range [0,%d)", workerID, len(c.evmByWorker))
+	}
+	evm := c.evmByWorker[workerID]
+	if evm == nil {
+		return nil, fmt.Errorf("worker EVM for worker %d not initialized", workerID)
+	}
+	return evm, nil
+}
+
+func (c *executorCore) consumeGas(gasUsed uint64) (uint64, error) {
+	for {
+		remaining := c.remainingGas.Load()
+		if gasUsed > remaining {
+			return 0, fmt.Errorf("gas limit reached")
+		}
+		remainingAfter := remaining - gasUsed
+		if c.remainingGas.CompareAndSwap(remaining, remainingAfter) {
+			return remainingAfter, nil
+		}
+	}
+}

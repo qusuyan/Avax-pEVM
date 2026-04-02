@@ -146,16 +146,15 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 	execConfig := blockexecutor.Config{
 		Workers: cfg.ParallelExecutionWorkers,
 	}
-	driverFactory := stateProcessorExecutorDriverFactory{
-		config:          p.config,
-		chain:           p.bc,
-		block:           block,
-		statedb:         statedb,
-		vmCfg:           cfg,
-		txStateFactory:  resolveParallelTxnStateFactory(cfg),
-		parallelWorkers: cfg.ParallelExecutionWorkers,
-	}
-	executor, err := executorFactory(execConfig, driverFactory)
+	runtimeFactory := newStateProcessorExecutorRuntimeBuilder(
+		p.config,
+		p.bc,
+		block,
+		statedb,
+		cfg,
+		resolveParallelTxnStateFactory(cfg),
+	)
+	executor, err := executorFactory(execConfig, runtimeFactory)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -195,7 +194,7 @@ func resolveParallelTxnStateFactory(cfg vm.Config) parallel.TxnStateFactory {
 	if factory, ok := cfg.ParallelTxnStateType.(parallel.TxnStateFactory); ok {
 		return factory
 	}
-	return nil
+	return parallel.NewParallelDeltaTxnState
 }
 
 func resolveParallelExecutionFactory(cfg vm.Config) blockexecutor.Factory {

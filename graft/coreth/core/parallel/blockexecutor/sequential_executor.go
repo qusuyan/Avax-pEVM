@@ -4,31 +4,33 @@ import (
 	"context"
 	"time"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/types"
 )
 
 // SequentialExecutor executes transactions in strict tx-index order.
-// It shares the same Driver contract as parallel executors so state_processor
-// can switch executor implementations without changing driver logic.
 type SequentialExecutor struct {
-	driver Driver
+	core *executorCore
 }
 
-func NewSequentialExecutor(driver Driver) *SequentialExecutor {
-	return &SequentialExecutor{driver: driver}
+func NewSequentialExecutor(runtime *Runtime) (*SequentialExecutor, error) {
+	core, err := newExecutorCore(runtime, 1)
+	if err != nil {
+		return nil, err
+	}
+	return &SequentialExecutor{core: core}, nil
 }
 
 func (e *SequentialExecutor) Run(ctx context.Context) (RunResult, error) {
-	d := e.driver
-	txCount := d.TxCount()
+	txCount := e.core.txCount()
 	if txCount == 0 {
 		return RunResult{}, nil
 	}
 
 	receipts := make(types.Receipts, txCount)
-	workerCtx := WithWorkerID(ctx, 0)
 	firstExecutionTimes := make([]time.Duration, txCount)
 	blockStart := time.Now()
+	workerCtx := WithWorkerID(ctx, 0)
 
 	for i := 0; i < txCount; i++ {
 		if err := ctx.Err(); err != nil {
@@ -36,11 +38,14 @@ func (e *SequentialExecutor) Run(ctx context.Context) (RunResult, error) {
 		}
 
 		start := time.Now()
-		if err := d.Execute(workerCtx, i, 1); err != nil {
+		data, err := e.core.executeTx(workerCtx, 0, i, parallel.ERROR_VERSION)
+		if err != nil {
 			return RunResult{}, &TxIndexedError{Index: i, Err: err}
 		}
 		firstExecutionTimes[i] = time.Since(start)
-		result, err := d.Commit(i)
+		commitVersion := uint64(i)<<32 | uint64(1) // workerID=0, nonce=1 for sequential execution
+		result, err := e.core.commitTx(i, data, commitVersion)
+		e.core.releaseExecutionData(data)
 		if err != nil {
 			return RunResult{}, &TxIndexedError{Index: i, Err: err}
 		}
@@ -49,10 +54,10 @@ func (e *SequentialExecutor) Run(ctx context.Context) (RunResult, error) {
 		}
 		receipts[i] = result.Receipt
 	}
-	if err := d.WriteBack(); err != nil {
+
+	if err := e.core.writeBack(); err != nil {
 		return RunResult{}, err
 	}
-
 	return RunResult{
 		Receipts:            receipts,
 		FirstExecutionTimes: firstExecutionTimes,

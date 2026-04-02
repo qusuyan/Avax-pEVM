@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/types"
 )
 
@@ -33,47 +34,36 @@ type TxResult struct {
 	Err     error
 }
 
-// Driver abstracts block execution operations so scheduler logic can be reused
-// by multiple concrete executor designs.
-type Driver interface {
-	TxCount() int
-	Execute(ctx context.Context, txIndex int, nonce uint32) error
-	Validate(ctx context.Context, txIndex int) (bool, error)
-	Commit(txIndex int) (*TxResult, error)
-	WriteBack() error
-}
-
-type Builder interface {
-	NewLastWriterWinsDriver() (Driver, error)
-	NewMVCCDriver() (Driver, error)
-}
+type ExecutionResult = parallel.ExecutionResult
+type Runtime = parallel.Runtime
+type Builder = parallel.RuntimeBuilder
 
 type Config struct {
 	Workers int
 }
 
 func NewSequentialExecutorFactory(_ Config, b Builder) (Executor, error) {
-	d, err := b.NewLastWriterWinsDriver()
+	r, err := b.NewLastWriterWinsRuntime()
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialExecutor(d), nil
+	return NewSequentialExecutor(r)
 }
 
 func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, error) {
-	d, err := b.NewLastWriterWinsDriver()
+	r, err := b.NewLastWriterWinsRuntime()
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialValidateExecutor(cfg, d), nil
+	return NewSequentialValidateExecutor(cfg, r)
 }
 
 func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
-	d, err := b.NewMVCCDriver()
+	r, err := b.NewMVCCRuntime()
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialValidateExecutor(cfg, d), nil
+	return NewSequentialValidateExecutor(cfg, r)
 }
 
 func FactoryByType(executorType string) Factory {

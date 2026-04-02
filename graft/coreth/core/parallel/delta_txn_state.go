@@ -12,9 +12,9 @@ type DeltaTxnState struct {
 	*BaseTxnState
 }
 
-func NewDeltaTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) *DeltaTxnState {
+func NewDeltaTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion) *DeltaTxnState {
 	return &DeltaTxnState{
-		BaseTxnState: NewBaseTxnState(base, txHash, txIndex, workerID, nonce),
+		BaseTxnState: NewBaseTxnState(base, txHash, txIndex, workerID, snapshotVersion),
 	}
 }
 

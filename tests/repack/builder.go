@@ -18,7 +18,7 @@ import (
 	"github.com/ava-labs/libevm/core/vm"
 )
 
-const defaultRepackedBlockGapSeconds = 10
+const defaultRepackedBlockGapSeconds = 40
 
 // BuildOptions configures emitted repacked block materialization.
 type BuildOptions struct {
@@ -264,11 +264,11 @@ func (b *RepackBuilder) ProcessTx(tx *types.Transaction, sourceBlock uint64, seq
 	}
 	if emitted != nil {
 		out = append(out, emitted)
-		drained, _, err := b.drainPending()
+		refilled, err := b.refillPendingBlock()
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, drained...)
+		out = append(out, refilled...)
 	}
 	return out, nil
 }
@@ -288,7 +288,7 @@ func (b *RepackBuilder) EndSourceBlock() ([]*EmittedBlock, error) {
 	}
 	if emitted != nil {
 		out = append(out, emitted)
-		drained, _, err := b.drainPending()
+		drained, _, err := b.drainPendingFully()
 		if err != nil {
 			return nil, err
 		}
@@ -315,7 +315,7 @@ func (b *RepackBuilder) Finish() ([]*EmittedBlock, error) {
 		if emitted != nil {
 			out = append(out, emitted)
 			progressed = true
-			drained, drainedProgress, err := b.drainPending()
+			drained, drainedProgress, err := b.drainPendingFully()
 			if err != nil {
 				return nil, err
 			}
@@ -325,7 +325,7 @@ func (b *RepackBuilder) Finish() ([]*EmittedBlock, error) {
 				continue
 			}
 		}
-		drained, drainedProgress, err := b.drainPending()
+		drained, drainedProgress, err := b.drainPendingFully()
 		if err != nil {
 			return nil, err
 		}
@@ -352,7 +352,29 @@ func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, err
 	}, nil
 }
 
-func (b *RepackBuilder) drainPending() ([]*EmittedBlock, bool, error) {
+func (b *RepackBuilder) refillPendingBlock() ([]*EmittedBlock, error) {
+	var out []*EmittedBlock
+	for len(b.pending) > 0 {
+		entry := b.pending[0]
+		if !b.pendingFitsCurrentBlock(entry) {
+			break
+		}
+		emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
+		if err != nil {
+			return nil, err
+		}
+		if emitted != nil {
+			return nil, fmt.Errorf("unexpected emission while refilling pending into next block")
+		}
+		if !included {
+			break
+		}
+		b.pending = b.pending[1:]
+	}
+	return out, nil
+}
+
+func (b *RepackBuilder) drainPendingFully() ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
 	progressed := false
 	for len(b.pending) > 0 {
@@ -373,6 +395,21 @@ func (b *RepackBuilder) drainPending() ([]*EmittedBlock, bool, error) {
 		progressed = true
 	}
 	return out, progressed, nil
+}
+
+func (b *RepackBuilder) pendingFitsCurrentBlock(entry pendingEntry) bool {
+	if b == nil || b.builder == nil || b.builder.header == nil {
+		return false
+	}
+	if b.policy.Name() != "sequential_fill" {
+		return false
+	}
+	gasLimit := entry.tx.Gas()
+	if len(b.builder.txs) == 0 && b.builder.header.GasLimit < gasLimit {
+		return true
+	}
+	remainingGas := b.builder.header.GasLimit - b.builder.usedGas
+	return gasLimit <= remainingGas
 }
 
 func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, sequence uint64) (*EmittedBlock, bool, error) {

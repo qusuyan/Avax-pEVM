@@ -1,6 +1,10 @@
 package repack
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/ava-labs/libevm/log"
+)
 
 // SequentialFillPolicy preserves transaction order and fills blocks
 // sequentially. Admission is based on tx gas limit, while consumed capacity is
@@ -37,6 +41,7 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error)
 	gasLimit := cand.Tx.Gas()
 	gasUsed := cand.Metadata.EffectiveGas(gasLimit)
 	if len(p.current.Txs) == 0 && p.current.GasLimit < gasLimit {
+		log.Info("Including large singleton txn", "Gas", gasLimit)
 		p.current.GasLimit = gasLimit
 	}
 	remainingGas := p.current.GasLimit - p.usedGas

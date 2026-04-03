@@ -2,6 +2,8 @@ package repack
 
 import (
 	"fmt"
+
+	"github.com/ava-labs/libevm/log"
 )
 
 // ConflictAwarePolicy implements the queue-based greedy repacking proposal from
@@ -65,7 +67,10 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 		return PushResult{CandidateIncluded: false}, nil
 	}
 	// update gas limit if needed
-	p.current.GasLimit = newGasLimit
+	if newGasLimit > p.current.GasLimit {
+		log.Info("Including large singleton txn", "Gas", gasLimit)
+		p.current.GasLimit = newGasLimit
+	}
 	q := &p.queues[queueIdx]
 	start := q.gasUsed
 	packed := PackedTx{

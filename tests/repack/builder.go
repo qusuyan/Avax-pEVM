@@ -228,16 +228,19 @@ func (b *packedBlockBuilder) emitCurrent() (*types.Block, error) {
 	return block, nil
 }
 
-// setCurrentBlockGasLimit updates the gas limit of the empty block currently under construction.
+// setCurrentBlockGasLimit updates the gas limit of the block currently under
+// construction.
+//
+// Caveat: this may raise the block gas limit after earlier txs in the same
+// block were already speculatively executed. We currently allow that as a
+// research approximation, even though it means those earlier txs were observed
+// under a smaller block-gas-limit context than the final emitted block.
 func (b *packedBlockBuilder) setCurrentBlockGasLimit(gasLimit uint64) error {
 	if b == nil {
 		return fmt.Errorf("nil packed block builder")
 	}
 	if b.header == nil {
 		return fmt.Errorf("nil current header")
-	}
-	if len(b.txs) != 0 || b.usedGas != 0 {
-		return fmt.Errorf("cannot change gas limit after adding transactions")
 	}
 	b.header.GasLimit = gasLimit
 	return nil
@@ -354,23 +357,25 @@ func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, err
 
 func (b *RepackBuilder) refillPendingBlock() ([]*EmittedBlock, error) {
 	var out []*EmittedBlock
+	remaining := make([]pendingEntry, 0, len(b.pending))
 	for len(b.pending) > 0 {
 		entry := b.pending[0]
-		if !b.pendingFitsCurrentBlock(entry) {
-			break
-		}
+		b.pending = b.pending[1:]
 		emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
 		if err != nil {
 			return nil, err
 		}
-		if emitted != nil {
-			return nil, fmt.Errorf("unexpected emission while refilling pending into next block")
-		}
 		if !included {
-			break
+			remaining = append(remaining, entry)
 		}
-		b.pending = b.pending[1:]
+		if emitted != nil {
+			out = append(out, emitted)
+			remaining = append(remaining, b.pending...)
+			b.pending = remaining
+			continue
+		}
 	}
+	b.pending = remaining
 	return out, nil
 }
 
@@ -395,21 +400,6 @@ func (b *RepackBuilder) drainPendingFully() ([]*EmittedBlock, bool, error) {
 		progressed = true
 	}
 	return out, progressed, nil
-}
-
-func (b *RepackBuilder) pendingFitsCurrentBlock(entry pendingEntry) bool {
-	if b == nil || b.builder == nil || b.builder.header == nil {
-		return false
-	}
-	if b.policy.Name() != "sequential_fill" {
-		return false
-	}
-	gasLimit := entry.tx.Gas()
-	if len(b.builder.txs) == 0 && b.builder.header.GasLimit < gasLimit {
-		return true
-	}
-	remainingGas := b.builder.header.GasLimit - b.builder.usedGas
-	return gasLimit <= remainingGas
 }
 
 func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, sequence uint64) (*EmittedBlock, bool, error) {

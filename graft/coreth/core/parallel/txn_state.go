@@ -16,7 +16,7 @@ const (
 type TxnState interface {
 	vm.StateDB
 	Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion)
-	ReadSet() *TxReadSet
+	ValidateTxn(snapshotVersion ObjectVersion, validateWorkerID int) (bool, error)
 	CommitTxn(commitVersion ObjectVersion) error
 	GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash) []*types.Log
 }

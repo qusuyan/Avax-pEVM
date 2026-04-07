@@ -130,7 +130,7 @@ func NewSetup(b *testing.B, cfg Config, rng *rand.Rand) *Setup {
 	//   1..NumBlocks → benchmark block bIdx=blockIdx-1
 	contractDeployPerBlock := 30
 	numContractBlocks := (cfg.NumContracts + contractDeployPerBlock - 1) / contractDeployPerBlock
-	_, blocks, _, genErr := core.GenerateChainWithGenesis(gspec, engine, numContractBlocks+cfg.NumBlocks, 10,
+	_, blocks, _, genErr := core.GenerateChainWithGenesis(gspec, engine, numContractBlocks+cfg.NumBlocks, 60,
 		func(blockIdx int, bg *core.BlockGen) {
 			if blockIdx < numContractBlocks {
 				// Deploy block: each deployer deploys one BenchmarkStorage.

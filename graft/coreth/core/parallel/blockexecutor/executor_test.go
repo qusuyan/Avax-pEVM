@@ -101,17 +101,6 @@ func newTestRuntime(txCount int, recorder *runtimeRecorder) *Runtime {
 			recorder.mu.Unlock()
 			return &ExecutionResult{GasUsed: uint64(txIndex + 1)}, nil
 		},
-		ValidateTx: func(ctx context.Context, txIndex int, txState parallel.TxnState, snapshotVersion parallel.ObjectVersion, workerID int) (bool, error) {
-			recorder.mu.Lock()
-			defer recorder.mu.Unlock()
-			recorder.validateCalls[txIndex]++
-			recorder.validateWorkers[txIndex] = append(recorder.validateWorkers[txIndex], workerID)
-			if recorder.failValidateOnce[txIndex] {
-				delete(recorder.failValidateOnce, txIndex)
-				return false, nil
-			}
-			return true, nil
-		},
 		BuildReceipt: func(txIndex int, txState parallel.TxnState, exec *ExecutionResult, cumulativeGasUsed uint64) *types.Receipt {
 			recorder.mu.Lock()
 			recorder.commitOrder = append(recorder.commitOrder, txIndex)

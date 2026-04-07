@@ -28,8 +28,8 @@ import (
 )
 
 const (
-	microbenchScenarioEnv  = "PEVM_MICROBENCH_SCENARIO"
-	microbenchScenarioCSV  = "PEVM_MICROBENCH_SCENARIO_CSV"
+	microbenchScenarioEnv = "PEVM_MICROBENCH_SCENARIO"
+	microbenchScenarioCSV = "PEVM_MICROBENCH_SCENARIO_CSV"
 )
 
 type executorCase struct {
@@ -232,6 +232,7 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 		microbenchScenarioCSV+"="+rowPath,
 	)
 	output, err := cmd.CombinedOutput()
+	fmt.Printf("%s\n", output)
 	if err != nil {
 		b.Fatalf("subprocess benchmark failed for %q: %v\n%s", scenario.Name, err, output)
 	}

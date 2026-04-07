@@ -296,13 +296,6 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 	}
 }
 
-func TestTxnStateValidatePhase1AlwaysTrue(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1"), 1, 0, ERROR_VERSION)
-	if !tx.Validate() {
-		t.Fatalf("expected Validate() to return true in phase-1 direct wrapper")
-	}
-}
-
 func TestTxnStateLifecycleLastOpWins(t *testing.T) {
 	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2"), 3, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xdef")

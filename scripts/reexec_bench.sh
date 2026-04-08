@@ -58,6 +58,7 @@ fi
 echo "Running serial config: $SERIAL_CONFIG"
 if [[ -n "$STATE_DIR" ]]; then
   cp -r $STATE_DIR $WORK_DIR
+  chmod +w -R $WORK_DIR
 else
   mkdir $WORK_DIR
 fi
@@ -83,6 +84,7 @@ for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
     rm -rf $WORK_DIR
     if [[ -n "$STATE_DIR" ]]; then
       cp -r $STATE_DIR $WORK_DIR
+      chmod +w -R $WORK_DIR
     else
       mkdir $WORK_DIR
     fi
@@ -93,7 +95,7 @@ for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
       export CORETH_CPU_PPROF_FILE="$OUTPUT_DIR/$TEST_CONFIG-$WORKER_COUNT.prof"
     fi
 
-    taskset -c 0-7 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
+    taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
       --current-state-dir=$WORK_DIR \
       --block-dir=$BLOCK_DIR \
       --start-block=$START_BLOCK \

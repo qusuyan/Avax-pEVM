@@ -68,9 +68,9 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 		t.Fatalf("expected final tx to be included, got CandidateIncluded=%v", result.CandidateIncluded)
 	}
 
-	out, err := policy.Finish()
+	out, err := policy.ForceEmitCurrent()
 	if err != nil {
-		t.Fatalf("finish: %v", err)
+		t.Fatalf("force emit current: %v", err)
 	}
 	if out == nil {
 		t.Fatalf("expected final flush block, got nil")
@@ -86,7 +86,7 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 	}
 }
 
-func TestConflictAwarePolicyOversizedTxStartsFreshBlock(t *testing.T) {
+func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
 		Workers:         2,
 		GasLimit:        100,
@@ -120,7 +120,7 @@ func TestConflictAwarePolicyOversizedTxStartsFreshBlock(t *testing.T) {
 		t.Fatalf("expected oversized tx to be included in an empty queue, got CandidateIncluded=%v", result.CandidateIncluded)
 	}
 
-	out, err := policy.EndSourceBlock()
+	out, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("end source block 1: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 		t.Fatalf("expected second independent tx to be included without emission, got %+v", result)
 	}
 
-	out, err := policy.EndSourceBlock()
+	out, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("end source block: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 		t.Fatalf("expected second tx to be included without emission, got %+v", result)
 	}
 
-	out, err := policy.EndSourceBlock()
+	out, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("end source block: %v", err)
 	}

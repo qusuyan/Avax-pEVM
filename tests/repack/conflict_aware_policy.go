@@ -10,10 +10,9 @@ import (
 // the design doc. It operates only on speculative metadata and remains
 // isolated from the production miner path.
 type ConflictAwarePolicy struct {
-	constraints   Constraints
-	current       PackedBlock
-	queues        []queueState
-	visibleBlocks uint
+	constraints Constraints
+	current     PackedBlock
+	queues      []queueState
 }
 
 func (ConflictAwarePolicy) Name() string { return "conflict_aware" }
@@ -88,22 +87,7 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	return PushResult{CandidateIncluded: true}, nil
 }
 
-func (p *ConflictAwarePolicy) EndSourceBlock() (*PackedBlock, error) {
-	p.visibleBlocks++
-	if p.visibleBlocks < p.constraints.LookaheadBlocks {
-		return nil, nil
-	}
-	p.visibleBlocks = 0
-	if len(p.current.Txs) == 0 {
-		return nil, nil
-	}
-	block := p.current
-	block.SortByStartGas()
-	p.resetCurrent()
-	return &block, nil
-}
-
-func (p *ConflictAwarePolicy) Finish() (*PackedBlock, error) {
+func (p *ConflictAwarePolicy) ForceEmitCurrent() (*PackedBlock, error) {
 	if len(p.current.Txs) == 0 {
 		return nil, nil
 	}

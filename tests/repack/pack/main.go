@@ -137,6 +137,7 @@ func main() {
 		parent,
 		evm.BlockChain().Engine(),
 		policy,
+		constraints.LookaheadBlocks,
 		&repack.BuildOptions{
 			BlockWriter: writer,
 		},

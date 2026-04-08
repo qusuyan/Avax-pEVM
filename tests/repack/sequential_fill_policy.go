@@ -63,11 +63,7 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error)
 	return result, nil
 }
 
-func (p *SequentialFillPolicy) EndSourceBlock() (*PackedBlock, error) {
-	return nil, nil
-}
-
-func (p *SequentialFillPolicy) Finish() (*PackedBlock, error) {
+func (p *SequentialFillPolicy) ForceEmitCurrent() (*PackedBlock, error) {
 	return p.flush(), nil
 }
 

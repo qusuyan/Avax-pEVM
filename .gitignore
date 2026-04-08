@@ -26,6 +26,8 @@ tmp/
 
 .vscode*
 
+.gocache/
+
 *.pb*
 
 *cpu[0-9]*

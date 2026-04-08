@@ -11,8 +11,7 @@ type PushResult struct {
 type Policy interface {
 	Name() string
 	PushCandidate(candidate Candidate) (PushResult, error)
-	EndSourceBlock() (*PackedBlock, error)
-	Finish() (*PackedBlock, error)
+	ForceEmitCurrent() (*PackedBlock, error)
 	GasLimit() uint64
 	NumWorkers() uint64
 }

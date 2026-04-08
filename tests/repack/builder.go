@@ -16,9 +16,10 @@ import (
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
+	"github.com/ava-labs/libevm/log"
 )
 
-const defaultRepackedBlockGapSeconds = 40
+const defaultRepackedBlockGapSeconds = 600
 
 // BuildOptions configures emitted repacked block materialization.
 type BuildOptions struct {
@@ -30,11 +31,22 @@ type EmittedBlock struct {
 	Block  *types.Block
 }
 
+type packedBlockAssembler interface {
+	observeCandidate(executor *Executor, tx *types.Transaction, sourceBlock uint64, sequence uint64) (Candidate, error)
+	commitCandidate(candidate Candidate) error
+	setCurrentBlockGasLimit(gasLimit uint64) error
+	currentBlockGasLimit() uint64
+	emitCurrent() (*types.Block, error)
+	Close() error
+}
+
 type RepackBuilder struct {
-	executor *Executor
-	policy   Policy
-	builder  *packedBlockBuilder
-	pending  []pendingEntry
+	executor         *Executor
+	policy           Policy
+	builder          packedBlockAssembler
+	lookaheadBlocks  uint
+	sourceBlocksSeen uint
+	pending          []pendingEntry
 }
 
 type pendingEntry struct {
@@ -107,6 +119,7 @@ func NewRepackBuilder(
 	parent *types.Block,
 	engine consensus.Engine,
 	policy Policy,
+	lookaheadBlocks uint,
 	opts *BuildOptions,
 ) (*RepackBuilder, error) {
 	if policy == nil {
@@ -116,10 +129,14 @@ func NewRepackBuilder(
 	if err != nil {
 		return nil, err
 	}
+	if lookaheadBlocks == 0 {
+		lookaheadBlocks = 1
+	}
 	return &RepackBuilder{
-		executor: NewExecutor(sourceChain),
-		policy:   policy,
-		builder:  builder,
+		executor:        NewExecutor(sourceChain),
+		policy:          policy,
+		builder:         builder,
+		lookaheadBlocks: lookaheadBlocks,
 	}, nil
 }
 
@@ -246,6 +263,10 @@ func (b *packedBlockBuilder) setCurrentBlockGasLimit(gasLimit uint64) error {
 	return nil
 }
 
+func (b *packedBlockBuilder) currentBlockGasLimit() uint64 {
+	return b.header.GasLimit
+}
+
 func (b *RepackBuilder) ProcessTx(tx *types.Transaction, sourceBlock uint64, sequence uint64) ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil repack builder")
@@ -267,7 +288,7 @@ func (b *RepackBuilder) ProcessTx(tx *types.Transaction, sourceBlock uint64, seq
 	}
 	if emitted != nil {
 		out = append(out, emitted)
-		refilled, err := b.refillPendingBlock()
+		refilled, _, err := b.replayPendingFully()
 		if err != nil {
 			return nil, err
 		}
@@ -280,65 +301,21 @@ func (b *RepackBuilder) EndSourceBlock() ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil repack builder")
 	}
-	var out []*EmittedBlock
-	block, err := b.policy.EndSourceBlock()
-	if err != nil {
-		return nil, err
+	b.sourceBlocksSeen++
+	if b.lookaheadBlocks == 0 {
+		b.lookaheadBlocks = 1
 	}
-	emitted, err := b.emitPackedBlock(block)
-	if err != nil {
-		return nil, err
+	if b.sourceBlocksSeen%b.lookaheadBlocks != 0 {
+		return nil, nil
 	}
-	if emitted != nil {
-		out = append(out, emitted)
-		drained, _, err := b.drainPendingFully()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, drained...)
-	}
-	return out, nil
+	return b.drainCurrentAndPending(false)
 }
 
 func (b *RepackBuilder) Finish() ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil repack builder")
 	}
-	var out []*EmittedBlock
-	for {
-		progressed := false
-		block, err := b.policy.Finish()
-		if err != nil {
-			return nil, err
-		}
-		emitted, err := b.emitPackedBlock(block)
-		if err != nil {
-			return nil, err
-		}
-		if emitted != nil {
-			out = append(out, emitted)
-			progressed = true
-			drained, drainedProgress, err := b.drainPendingFully()
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, drained...)
-			progressed = progressed || drainedProgress
-			if progressed {
-				continue
-			}
-		}
-		drained, drainedProgress, err := b.drainPendingFully()
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, drained...)
-		progressed = progressed || drainedProgress
-		if !progressed {
-			break
-		}
-	}
-	return out, nil
+	return b.drainCurrentAndPending(true)
 }
 
 func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, error) {
@@ -349,57 +326,137 @@ func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, err
 	if err != nil {
 		return nil, err
 	}
+	if block == nil {
+		if len(packed.Txs) != 0 {
+			return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted empty block", len(packed.Txs))
+		}
+		return nil, nil
+	}
+	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len())
+	if len(packed.Txs) != block.Transactions().Len() {
+		return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted block tx count %d", len(packed.Txs), block.Transactions().Len())
+	}
+	// NOTE: We currently validate tx count only. Emitted tx order is the
+	// execution/commit order produced by the builder, not a reordering to match
+	// policy placements (e.g. StartGas ordering). Keep this limitation explicit
+	// for now to avoid silently depending on ordering equivalence.
 	return &EmittedBlock{
 		Packed: packed,
 		Block:  block,
 	}, nil
 }
 
-func (b *RepackBuilder) refillPendingBlock() ([]*EmittedBlock, error) {
+// replayPendingFully retries pending entries in passes until replay stalls.
+//
+// A "progress" step is either:
+// - including a previously pending tx into the current in-progress block, or
+// - emitting a block caused by policy push behavior while replaying pending txs.
+//
+// The method is intentionally non-forcing: if replay can place txs into the
+// current block but does not fill/emit it, it leaves that partial current block
+// open for subsequent normal processing.
+//
+// It returns:
+// - emitted blocks produced during replay,
+// - whether any replay progress occurred,
+// - an error if replay failed.
+func (b *RepackBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
-	remaining := make([]pendingEntry, 0, len(b.pending))
+	progressed := false
+	stagnantPasses := 0
 	for len(b.pending) > 0 {
-		entry := b.pending[0]
-		b.pending = b.pending[1:]
-		emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
+		passIncluded := false
+		passEmitted := false
+		remaining := make([]pendingEntry, 0, len(b.pending))
+		for _, entry := range b.pending {
+			emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
+			if err != nil {
+				return nil, false, err
+			}
+			if emitted != nil {
+				out = append(out, emitted)
+				progressed = true
+				passEmitted = true
+			}
+			if included {
+				progressed = true
+				passIncluded = true
+				continue
+			}
+			remaining = append(remaining, entry)
+		}
+		b.pending = remaining
+		if passIncluded {
+			stagnantPasses = 0
+			continue
+		}
+		// Allow one extra emission-only pass, so deferred txs can retry against
+		// the freshly started block context. If a second full pass still has no
+		// inclusions, consider replay stalled.
+		if passEmitted {
+			stagnantPasses++
+			if stagnantPasses < 2 {
+				continue
+			}
+		}
+		break
+	}
+	return out, progressed, nil
+}
+
+// drainCurrentAndPending force-emits policy current work and replays pending
+// entries until no further replay progress is possible.
+//
+// Each loop iteration:
+// 1) asks the policy to ForceEmitCurrent (if non-empty),
+// 2) materializes that packed block via emitPackedBlock,
+// 3) replays pending entries via replayPendingFully.
+//
+// This is used at lookahead boundaries and Finish to aggressively flush work.
+// In contrast, the normal ProcessTx path replays pending without forcing a
+// partial current block emission.
+//
+// When flushTail is false (lookahead boundaries), the method keeps the final
+// underfilled current block open once pending replay is exhausted so future
+// source blocks can continue filling it.
+func (b *RepackBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
+	var out []*EmittedBlock
+	block, err := b.policy.ForceEmitCurrent()
+	if err != nil {
+		return nil, err
+	}
+	emitted, err := b.emitPackedBlock(block)
+	if err != nil {
+		return nil, err
+	}
+	if emitted != nil {
+		out = append(out, emitted)
+	}
+	for {
+		drained, drainedProgress, err := b.replayPendingFully()
 		if err != nil {
 			return nil, err
 		}
-		if !included {
-			remaining = append(remaining, entry)
-		}
-		if emitted != nil {
-			out = append(out, emitted)
-			remaining = append(remaining, b.pending...)
-			b.pending = remaining
-			continue
-		}
-	}
-	b.pending = remaining
-	return out, nil
-}
-
-func (b *RepackBuilder) drainPendingFully() ([]*EmittedBlock, bool, error) {
-	var out []*EmittedBlock
-	progressed := false
-	for len(b.pending) > 0 {
-		entry := b.pending[0]
-		emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
-		if err != nil {
-			return nil, false, err
-		}
-		if emitted != nil {
-			out = append(out, emitted)
-			progressed = true
-			continue
-		}
-		if !included {
+		out = append(out, drained...)
+		if !drainedProgress {
 			break
 		}
-		b.pending = b.pending[1:]
-		progressed = true
+		if len(b.pending) == 0 && !flushTail {
+			break
+		}
+		block, err := b.policy.ForceEmitCurrent()
+		if err != nil {
+			return nil, err
+		}
+		emitted, err := b.emitPackedBlock(block)
+		if err != nil {
+			return nil, err
+		}
+		if emitted != nil {
+			out = append(out, emitted)
+		}
 	}
-	return out, progressed, nil
+	return out, nil
 }
 
 func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, sequence uint64) (*EmittedBlock, bool, error) {
@@ -421,7 +478,7 @@ func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, 
 	if !result.CandidateIncluded {
 		return nil, false, nil
 	}
-	if b.builder.header.GasLimit < candidate.Tx.Gas() {
+	if b.builder.currentBlockGasLimit() < candidate.Tx.Gas() {
 		if err := b.builder.setCurrentBlockGasLimit(candidate.Tx.Gas() * b.policy.NumWorkers()); err != nil {
 			return nil, false, err
 		}

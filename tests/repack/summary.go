@@ -71,7 +71,7 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 		b.summary.MaxPackedBlockGas = packedGasUsed
 	}
 	if utilizationGasLimit > 0 {
-		b.totalUtilization += float64(utilizationGasUsed+paddingGas) / float64(utilizationGasLimit)
+		b.totalUtilization += float64(utilizationGasUsed) / float64(utilizationGasLimit)
 	}
 }
 

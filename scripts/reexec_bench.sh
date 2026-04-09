@@ -8,15 +8,15 @@ TEST_CONFIGS=("firewood+parallel-sequential-validate-base" "firewood+parallel-se
 WORKERS=("1" "2" "4" "6" "8")
 OUTPUT_DIR="output/"
 
-OPTIONS=$(getopt -o b:s:p:a:b:c:o:w:f --long blocks:,snapshot:,path:,start:,end:,config:,output:,workers:,force,profile, -- "$@")
+OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:f --long blocks:,snapshot:,path:,start:,end:,config:,output:,workers:,force,profile, -- "$@")
 eval set -- "$OPTIONS"
 while true; do
   case "$1" in
     --blocks|-b)    BLOCK_DIR="$2";     shift 2 ;;
     --snapshot|-s)  STATE_DIR="$2";     shift 2 ;;
     --path|-p)      WORK_DIR="$2";      shift 2 ;;
-    --start|-a)     START_BLOCK="$2";   shift 2 ;;
-    --end|-b)       END_BLOCK="$2";     shift 2 ;;
+    --start|-x)     START_BLOCK="$2";   shift 2 ;;
+    --end|-y)       END_BLOCK="$2";     shift 2 ;;
     --config|-c)    CONFIG="$2";        shift 2 ;;
     --workers|-w)   NUM_WORKERS="$2";   shift 2 ;;
     --output|-o)    OUTPUT_DIR="$2";    shift 2 ;;
@@ -69,7 +69,7 @@ if [[ -n "$PROFILE" ]]; then
   export CORETH_CPU_PPROF_FILE="$OUTPUT_DIR/$SERIAL_CONFIG.prof"
 fi
 
-taskset -c 0-7 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
+taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
   --current-state-dir=$WORK_DIR \
   --block-dir=$BLOCK_DIR \
   --start-block=$START_BLOCK \

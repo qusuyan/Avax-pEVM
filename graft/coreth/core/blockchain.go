@@ -200,7 +200,6 @@ type cacheDiskTracker struct {
 	lastWriteCount uint64
 	lastRead       uint64
 	lastWrite      uint64
-	lastSample     time.Time
 }
 
 func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
@@ -249,7 +248,6 @@ func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
 		lastWriteCount: writeCount,
 		lastRead:       readBytes,
 		lastWrite:      writeBytes,
-		lastSample:     time.Now(),
 	}
 }
 
@@ -292,19 +290,17 @@ func diskIOCountersForDevice(device string) (uint64, uint64, uint64, uint64, str
 	return 0, 0, 0, 0, "", fmt.Errorf("no IO counters found for device %q", device)
 }
 
-func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, float64, float64, float64, float64, bool) {
+func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, bool) {
 	if t == nil {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 
 	readCount, writeCount, readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
 	if err != nil {
 		log.Error("Failed to sample cache disk IO counters", "device", t.device, "mountpoint", t.mountpoint, "err", err)
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 
-	now := time.Now()
-	elapsedSeconds := now.Sub(t.lastSample).Seconds()
 	readCountDelta := readCount - t.lastReadCount
 	writeCountDelta := writeCount - t.lastWriteCount
 	readDelta := readBytes - t.lastRead
@@ -314,15 +310,8 @@ func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, float64, fl
 	t.lastWriteCount = writeCount
 	t.lastRead = readBytes
 	t.lastWrite = writeBytes
-	t.lastSample = now
 
-	if elapsedSeconds <= 0 {
-		return readCountDelta, writeCountDelta, readDelta, writeDelta, 0, 0, 0, 0, true
-	}
-
-	return readCountDelta, writeCountDelta, readDelta, writeDelta,
-		float64(readCountDelta) / elapsedSeconds, float64(writeCountDelta) / elapsedSeconds,
-		float64(readDelta) / elapsedSeconds, float64(writeDelta) / elapsedSeconds, true
+	return readCountDelta, writeCountDelta, readDelta, writeDelta, true
 }
 
 func (t *cacheDiskTracker) ResetSampleStart() bool {
@@ -330,17 +319,14 @@ func (t *cacheDiskTracker) ResetSampleStart() bool {
 		return false
 	}
 
-	readCount, writeCount, readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
+	readCount, _, readBytes, _, _, err := diskIOCountersForDevice(t.device)
 	if err != nil {
 		log.Error("Failed to reset cache disk IO counters", "device", t.device, "mountpoint", t.mountpoint, "err", err)
 		return false
 	}
 
 	t.lastReadCount = readCount
-	t.lastWriteCount = writeCount
 	t.lastRead = readBytes
-	t.lastWrite = writeBytes
-	t.lastSample = time.Now()
 	return true
 }
 
@@ -515,16 +501,21 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 		return
 	}
 
-	readRequests, writeRequests, readBytes, writeBytes, readIOPS, writeIOPS, readBytesPerSecond, writeBytesPerSecond, ok := l.cacheDiskTracker.Sample()
+	readRequests, writeRequests, readBytes, writeBytes, ok := l.cacheDiskTracker.Sample()
 	if !ok {
 		readRequests = 0
 		writeRequests = 0
 		readBytes = 0
 		writeBytes = 0
-		readIOPS = 0
-		writeIOPS = 0
-		readBytesPerSecond = 0
-		writeBytesPerSecond = 0
+	}
+	var readIOPS, writeIOPS, readBytesPerSecond, writeBytesPerSecond float64
+	if execSeconds := execTime.Seconds(); execSeconds > 0 {
+		readIOPS = float64(readRequests) / execSeconds
+		readBytesPerSecond = float64(readBytes) / execSeconds
+	}
+	if writeSeconds := (execTime + validationTime + commitTime).Seconds(); writeSeconds > 0 {
+		writeIOPS = float64(writeRequests) / writeSeconds
+		writeBytesPerSecond = float64(writeBytes) / writeSeconds
 	}
 	cpuUtilization, ok := l.cpuTracker.Sample()
 	if !ok {

@@ -960,3 +960,119 @@ func TestDeltaTxnStateDeltaAfterSetUpdatesAbsoluteSetInPlace(t *testing.T) {
 		t.Fatalf("expected in-place absolute set balance 42, got %v", balance)
 	}
 }
+
+func TestBaseTxnStateResetClearsExecutionAttemptState(t *testing.T) {
+	base0 := &recordingBlockState{}
+	base1 := &recordingBlockState{}
+	txHash0 := common.HexToHash("0x1000")
+	txHash1 := common.HexToHash("0x2000")
+	addr := common.HexToAddress("0xabc")
+	slot := common.HexToHash("0x1")
+	snapshotVersion := ObjectVersion(17)
+
+	tx := NewBaseTxnState(base0, txHash0, 2, 0, 11)
+	tx.SetBalance(addr, uint256.NewInt(9))
+	_ = tx.GetState(addr, slot)
+	tx.AddRefund(5)
+	tx.AddAddressToAccessList(addr)
+	tx.SetTransientState(addr, slot, common.HexToHash("0xaa"))
+	tx.AddLog(&types.Log{Address: addr})
+	tx.AddPreimage(common.HexToHash("0x55"), []byte{0x01})
+	if snap := tx.Snapshot(); snap != 1 {
+		t.Fatalf("expected snapshot before reset, got %d", snap)
+	}
+
+	tx.Reset(base1, txHash1, 7, 1, snapshotVersion)
+
+	if tx.base != base1 {
+		t.Fatalf("expected reset to swap base state")
+	}
+	if tx.txHash != txHash1 {
+		t.Fatalf("expected reset tx hash %s, got %s", txHash1, tx.txHash)
+	}
+	if tx.txIndex != 7 {
+		t.Fatalf("expected reset tx index 7, got %d", tx.txIndex)
+	}
+	if tx.workerID != 1 {
+		t.Fatalf("expected reset worker id 1, got %d", tx.workerID)
+	}
+	if tx.snapshotVersion != snapshotVersion {
+		t.Fatalf("expected reset snapshot version %d, got %d", snapshotVersion, tx.snapshotVersion)
+	}
+	if len(tx.writeSet.accounts) != 0 {
+		t.Fatalf("expected write set to be cleared on reset, got %d accounts", len(tx.writeSet.accounts))
+	}
+	if len(tx.readSet.accounts) != 0 {
+		t.Fatalf("expected read set to be cleared on reset, got %d accounts", len(tx.readSet.accounts))
+	}
+	if tx.GetRefund() != 0 {
+		t.Fatalf("expected refund to reset to zero, got %d", tx.GetRefund())
+	}
+	if tx.AddressInAccessList(addr) {
+		t.Fatalf("expected access list to be cleared on reset")
+	}
+	if got := tx.GetTransientState(addr, slot); got != (common.Hash{}) {
+		t.Fatalf("expected transient state to be cleared on reset, got %s", got)
+	}
+	if got := tx.GetLogs(txHash1, 1, common.HexToHash("0x1")); len(got) != 0 {
+		t.Fatalf("expected logs to be cleared on reset, got %d", len(got))
+	}
+	if got := len(tx.Preimages()); got != 0 {
+		t.Fatalf("expected preimages to be cleared on reset, got %d", got)
+	}
+	if len(tx.snapshots) != 0 {
+		t.Fatalf("expected snapshot lineage to be cleared on reset, got %d", len(tx.snapshots))
+	}
+	if len(tx.journal) != 0 {
+		t.Fatalf("expected undo journal to be cleared on reset, got %d entries", len(tx.journal))
+	}
+
+	got := tx.GetState(addr, slot)
+	if got != common.HexToHash("0x99") {
+		t.Fatalf("expected reset state to read from new base, got %s", got)
+	}
+	if base1.lastReadAddr != addr || base1.lastReadKey != StorageKey(slot) {
+		t.Fatalf("expected post-reset reads to use new base state")
+	}
+}
+
+func TestDeltaTxnStateResetClearsAttemptLocalBalanceState(t *testing.T) {
+	base0 := &balanceRecordingBlockState{balance: uint256.NewInt(7)}
+	base1 := &balanceRecordingBlockState{balance: uint256.NewInt(20)}
+	addr := common.HexToAddress("0xabc")
+	txHash1 := common.HexToHash("0x3000")
+
+	tx := NewDeltaTxnState(base0, common.HexToHash("0x1234"), 2, 0, 11)
+	tx.AddBalance(addr, uint256.NewInt(5))
+	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(12)) != 0 {
+		t.Fatalf("unexpected first-attempt balance: %s", got)
+	}
+	if base0.readCount != 1 {
+		t.Fatalf("expected one base read during first attempt, got %d", base0.readCount)
+	}
+
+	tx.Reset(base1, txHash1, 5, 1, 23)
+
+	if tx.snapshotVersion != 23 {
+		t.Fatalf("expected reset snapshot version 23, got %d", tx.snapshotVersion)
+	}
+	if len(tx.writeSet.accounts) != 0 {
+		t.Fatalf("expected delta write set to be cleared on reset, got %d accounts", len(tx.writeSet.accounts))
+	}
+	if len(tx.readSet.accounts) != 0 {
+		t.Fatalf("expected delta read set to be cleared on reset, got %d accounts", len(tx.readSet.accounts))
+	}
+
+	if got := tx.GetBalance(addr); got.Cmp(uint256.NewInt(20)) != 0 {
+		t.Fatalf("expected reset attempt to read fresh base balance 20, got %s", got)
+	}
+	if base1.readCount != 1 {
+		t.Fatalf("expected one fresh base read after reset, got %d", base1.readCount)
+	}
+	write := tx.WriteSet().Get(addr, BalanceKey())
+	if write != nil {
+		if balance, ok := write.Balance(); !ok || balance.Cmp(uint256.NewInt(20)) != 0 {
+			t.Fatalf("expected post-reset normalized balance write 20, got %v", balance)
+		}
+	}
+}

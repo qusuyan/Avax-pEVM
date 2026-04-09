@@ -199,9 +199,8 @@ func (t *BaseTxnState) WriteSet() *TxWriteSet {
 	return t.writeSet
 }
 
-// Validate is a placeholder for phase-1 direct StateDB wrapping.
-func (t *BaseTxnState) Validate() bool {
-	return true
+func (t *BaseTxnState) ValidateTxn(snapshotVersion ObjectVersion, validateWorkerID int) (bool, error) {
+	return t.base.ValidateReadSet(t.readSet, snapshotVersion, validateWorkerID), nil
 }
 
 func (t *BaseTxnState) CommitTxn(commitVersion ObjectVersion) error {

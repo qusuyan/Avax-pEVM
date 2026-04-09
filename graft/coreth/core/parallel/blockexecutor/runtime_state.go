@@ -61,9 +61,6 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 	if runtimeCfg.ExecuteTx == nil {
 		return nil, fmt.Errorf("nil tx executor")
 	}
-	if runtimeCfg.ValidateTx == nil {
-		return nil, fmt.Errorf("nil tx validator")
-	}
 	if runtimeCfg.BuildReceipt == nil {
 		return nil, fmt.Errorf("nil receipt builder")
 	}
@@ -152,7 +149,7 @@ func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExec
 	if data == nil {
 		return false, fmt.Errorf("tx %d has no execution data", txIndex)
 	}
-	return c.runtime.ValidateTx(ctx, txIndex, data.txState, data.snapshotVersion, workerID)
+	return data.txState.ValidateTxn(data.snapshotVersion, workerID)
 }
 
 func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion) (*TxResult, error) {

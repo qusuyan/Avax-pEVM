@@ -16,7 +16,10 @@ const (
 type TxnState interface {
 	vm.StateDB
 	Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion)
-	ReadSet() *TxReadSet
+	// ValidateTxn re-resolves the recorded read set at the caller-supplied validation snapshot.
+	// This is intentionally not the original execution snapshot: validation should observe
+	// intervening commits that happened during speculative execution.
+	ValidateTxn(snapshotVersion ObjectVersion, validateWorkerID int) (bool, error)
 	CommitTxn(commitVersion ObjectVersion) error
 	GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash) []*types.Log
 }

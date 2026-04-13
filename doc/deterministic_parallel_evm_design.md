@@ -91,13 +91,11 @@ Each worker exposes a monotonic logical gas clock:
 - gas consumed by transactions already committed on that worker
 - plus the live gas consumed by the currently executing transaction
 
-This is why live inspection of `Contract.Gas` is still necessary. In particular, observing the current transaction's remaining gas allows peer workers to tell when a worker has advanced far enough to safely start its next task early, which is important for end-to-end latency.
-
-However, the scheduler should consume a worker-level monotonic signal, not arbitrary frame-local gas directly.
+The scheduler should consume a worker-level monotonic consumed-gas signal, not arbitrary frame-local gas directly.
 
 Conceptually:
 
-- `liveConsumed = txGasLimit - currentTopLevelRemainingGas`
+- `liveConsumed = currentTopLevelConsumedGas`
 - `workerGasConsumed = committedGas + liveConsumed`
 
 ### Requirements
@@ -107,6 +105,25 @@ The worker gas clock must be:
 - monotonic while a transaction is executing
 - stable while the worker is idle
 - visible to the executor before task scheduling decisions
+
+### Phase-3 Interface Direction
+
+Phase 3 should expose this signal as an explicit worker-facing API rather than asking the scheduler to inspect frame-local interpreter state directly.
+
+A reasonable shape is:
+
+- the EVM exposes a cumulative top-level consumed-gas counter for that worker EVM
+- the executor snapshots a per-run baseline when a transaction starts and uses deltas from that baseline as the live transaction progress signal
+- that value is readable concurrently by the executor while the worker is executing
+
+The important semantic point is that this signal tracks top-level transaction progress, including gas consumed by nested calls. It must not report only the currently active frame's local gas.
+
+One simple implementation strategy is to maintain a separate accumulated consumed-gas field instead of deriving progress only from `Contract.Gas`. In that model:
+
+- every `UseGas` in any frame contributes to one shared top-level consumed-gas counter
+- gas forwarded from a parent into a child frame is not itself treated as consumption
+- parent call-like opcodes count only their own non-forwarded gas charge
+- child execution advances the same shared counter as it burns gas
 
 ## Transaction Lifecycle
 
@@ -188,24 +205,31 @@ This is a strict rule. Execution must not perform best-effort reads against the 
 
 Validation is predecessor-based.
 
+Execution and validation intentionally use different cutoffs:
+
+- execution reads resolve against the transaction's fixed `startVersion`
+- validation re-resolves those same keys against the later validation snapshot
+
+The purpose of validation is to detect writes that committed after execution began but before the transaction is validated.
+
 For each recorded read:
 
-- resolve the newest version strictly less than the transaction's original `startVersion`
+- resolve the newest version strictly less than the validation snapshot
 - compare that predecessor version against the version observed during execution
 
 Validation succeeds only if every read still resolves to the same predecessor version.
 
 Validation fails if:
 
-- a newly committed write with version less than `startVersion` changes the predecessor visible to the transaction
+- a newly committed write with version less than the validation snapshot changes the predecessor visible to the transaction
 
 Validation does not fail merely because:
 
-- a newer write with version greater than or equal to `startVersion` exists
+- a newer write with version greater than or equal to the validation snapshot exists
 
-That newer write was never supposed to be visible to the transaction.
+That newer write is outside the validation cutoff being checked.
 
-Because `startVersion` is a strict cutoff, writes committed at the same gas point but ordered by `txIndex` are also excluded unless their committed version is strictly less than `startVersion`.
+Because the validation snapshot is also a strict cutoff, same-gas writes are included only if their committed version is strictly less than that validation snapshot.
 
 ## Re-Execution Rule
 
@@ -427,11 +451,11 @@ Tests to add in this phase:
 
 ### Phase 3: Expose Worker Gas Progress From EVM
 
-1. expose a worker-consumable monotonic gas signal for the currently executing top-level transaction
+1. expose a worker-consumable monotonic cumulative gas signal from the EVM, with worker code deriving per-run progress from baselines it records at run start
 2. define worker gas as:
    - gas consumed by already committed transactions on that worker
    - plus live gas consumed by the current top-level execution
-3. ensure the scheduler can observe this signal before task scheduling decisions
+3. ensure the scheduler can observe this signal before task scheduling decisions, with worker liveness owned by the scheduler rather than a separate EVM-side active flag
 
 Tests to add in this phase:
 
@@ -439,22 +463,7 @@ Tests to add in this phase:
 - worker gas is stable while the worker is idle
 - observed gas corresponds to top-level execution progress rather than arbitrary nested frame state
 
-### Phase 4: Add Scheduler-Owned Versioning Interfaces
-
-1. introduce an executor or scheduling-policy interface responsible for:
-   - sampling `startVersion`
-   - sampling `commitVersion`
-   - exposing worker gas clocks
-2. remove the assumption that the transaction state can derive a correct committed version by itself
-3. keep version assignment policy-specific so OCC and deterministic MVCC can coexist cleanly
-
-Tests to add in this phase:
-
-- `startVersion` is sampled as `(workerGasAtTaskStart, 0)`
-- `commitVersion` is sampled as `(workerGasAtCommit, txIndex)`
-- commit versions remain unique and deterministic even when multiple commits happen at the same gas value
-
-### Phase 5: Add Deterministic Scheduler
+### Phase 4: Add Deterministic Scheduler
 
 1. implement a new deterministic executor mode instead of changing the existing OCC executor semantics
 2. make workers choose between only:
@@ -464,7 +473,12 @@ Tests to add in this phase:
 4. enforce deterministic gating:
    - the worker with the least gas clock may schedule next
    - ties are broken by worker ID
-5. implement the validation availability rule:
+5. implement deterministic scheduler-owned version sampling:
+   - expose or consume worker gas clocks at the scheduler boundary
+   - sample `startVersion` as `(workerGasAtTaskStart, 0)`
+   - sample `commitVersion` as `(workerGasAtCommit, txIndex)`
+   - keep this policy specific to the deterministic scheduler so other schedulers can coexist unchanged
+6. implement the validation availability rule:
    - `V(i)` becomes available only when its blocking task finishes
    - the blocking task is either `E(i)` or `V(i-1)`
    - enable-and-handoff is atomic
@@ -473,11 +487,14 @@ Tests to add in this phase:
 
 - workers respect min-gas deterministic gating
 - validation has priority over execution
+- `startVersion` is sampled as `(workerGasAtTaskStart, 0)`
+- `commitVersion` is sampled as `(workerGasAtCommit, txIndex)`
+- commit versions remain unique and deterministic even when multiple commits happen at the same gas value
 - a newly enabled validation task is immediately handed to the worker that unblocked it
 - no other worker can race to observe that validation task as independently claimable
 - failed validation causes deterministic re-execution with a fresh snapshot
 
-### Phase 6: End-to-End Comparison And Regression Coverage
+### Phase 5: End-to-End Comparison And Regression Coverage
 
 1. compare sequential execution, existing OCC execution, and deterministic MVCC execution
 2. keep both experimental paths available for research and benchmarking
@@ -496,9 +513,8 @@ Tests to add in this phase:
 1. MVCC block state
 2. snapshot-aware transaction state
 3. worker gas exposure from EVM
-4. scheduler-owned versioning interface
-5. deterministic scheduler
-6. end-to-end comparison and regression coverage
+4. deterministic scheduler
+5. end-to-end comparison and regression coverage
 
 ## Open Questions
 

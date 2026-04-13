@@ -49,6 +49,13 @@ COLOR_CYCLE = [
     "#2f4b7c",
 ]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*", "<", ">", "h"]
+FONT_SIZES = {
+    "title": 22,
+    "axis_label": 18,
+    "tick_label": 16,
+    "legend": 16,
+    "legend_title": 17,
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -127,6 +134,16 @@ def executor_sort_key(executor: str) -> tuple[int, int, str]:
     return (1, int(worker_str[1:]), txn_state_type)
 
 
+def legend_label(executor: str) -> str:
+    if executor == "serial":
+        return "serial"
+
+    worker_str, _ = executor.split("-", 1)
+    worker_count = int(worker_str[1:])
+    worker_suffix = "worker" if worker_count == 1 else "workers"
+    return f"{worker_count} {worker_suffix}"
+
+
 def make_plot(
     subset: pd.DataFrame,
     x_column: str,
@@ -140,7 +157,7 @@ def make_plot(
     if subset.empty:
         return
 
-    fig, ax = plt.subplots(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(10, 4.8))
     executors = sorted(subset["executor"].unique(), key=executor_sort_key)
 
     for index, executor in enumerate(executors):
@@ -150,7 +167,7 @@ def make_plot(
         ax.plot(
             executor_rows[x_column],
             executor_rows[y_column],
-            label=executor,
+            label=legend_label(executor),
             color=color,
             marker=marker,
             linewidth=2,
@@ -164,12 +181,18 @@ def make_plot(
             alpha=0.12,
         )
 
-    ax.set_title(title)
-    ax.set_xlabel(x_label)
-    ax.set_ylabel(y_label)
+    ax.set_title(title, fontsize=FONT_SIZES["title"])
+    ax.set_xlabel(x_label, fontsize=FONT_SIZES["axis_label"])
+    ax.set_ylabel(y_label, fontsize=FONT_SIZES["axis_label"])
+    ax.tick_params(axis="both", labelsize=FONT_SIZES["tick_label"])
     ax.set_ylim(bottom=0)
     ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.5)
-    ax.legend(title="Executor", ncol=2)
+    ax.legend(
+        title="Workers",
+        ncol=2,
+        fontsize=FONT_SIZES["legend"],
+        title_fontsize=FONT_SIZES["legend_title"],
+    )
     fig.tight_layout()
     fig.savefig(output_path, dpi=200)
     plt.close(fig)

@@ -121,13 +121,14 @@ var (
 	acceptedBlockGasUsedCounter  = metrics.GetOrRegisterCounter("chain/block/gas/used/accepted", nil)
 	badBlockCounter              = metrics.GetOrRegisterCounter("chain/block/bad/count", nil)
 
-	txUnindexTimer        = metrics.GetOrRegisterCounter("chain/txs/unindex", nil)
-	acceptedTxsCounter    = metrics.GetOrRegisterCounter("chain/txs/accepted", nil)
-	processedTxsCounter   = metrics.GetOrRegisterCounter("chain/txs/processed", nil)
-	txFirstExecutionTimer = metrics.GetOrRegisterCounter("chain/txs/executions/first", nil)
-	txReexecutionTimer    = metrics.GetOrRegisterCounter("chain/txs/executions/reexec", nil)
-	txReexecutionCounter  = metrics.GetOrRegisterCounter("chain/txs/reexec/count", nil)
-	txFistExecFinishTimer = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-only", nil)
+	txUnindexTimer              = metrics.GetOrRegisterCounter("chain/txs/unindex", nil)
+	acceptedTxsCounter          = metrics.GetOrRegisterCounter("chain/txs/accepted", nil)
+	processedTxsCounter         = metrics.GetOrRegisterCounter("chain/txs/processed", nil)
+	txFirstExecutionTimer       = metrics.GetOrRegisterCounter("chain/txs/executions/first", nil)
+	txReexecutionTimer          = metrics.GetOrRegisterCounter("chain/txs/executions/reexec", nil)
+	txReexecutionFirstExecTimer = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-first", nil)
+	txReexecutionCounter        = metrics.GetOrRegisterCounter("chain/txs/reexec/count", nil)
+	txFistExecFinishTimer       = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-only", nil)
 
 	acceptedLogsCounter  = metrics.GetOrRegisterCounter("chain/logs/accepted", nil)
 	processedLogsCounter = metrics.GetOrRegisterCounter("chain/logs/processed", nil)
@@ -199,7 +200,6 @@ type cacheDiskTracker struct {
 	lastWriteCount uint64
 	lastRead       uint64
 	lastWrite      uint64
-	lastSample     time.Time
 }
 
 func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
@@ -248,7 +248,6 @@ func newCacheDiskTracker(chainDataDir string) *cacheDiskTracker {
 		lastWriteCount: writeCount,
 		lastRead:       readBytes,
 		lastWrite:      writeBytes,
-		lastSample:     time.Now(),
 	}
 }
 
@@ -291,19 +290,17 @@ func diskIOCountersForDevice(device string) (uint64, uint64, uint64, uint64, str
 	return 0, 0, 0, 0, "", fmt.Errorf("no IO counters found for device %q", device)
 }
 
-func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, float64, float64, float64, float64, bool) {
+func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, bool) {
 	if t == nil {
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 
 	readCount, writeCount, readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
 	if err != nil {
 		log.Error("Failed to sample cache disk IO counters", "device", t.device, "mountpoint", t.mountpoint, "err", err)
-		return 0, 0, 0, 0, 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 
-	now := time.Now()
-	elapsedSeconds := now.Sub(t.lastSample).Seconds()
 	readCountDelta := readCount - t.lastReadCount
 	writeCountDelta := writeCount - t.lastWriteCount
 	readDelta := readBytes - t.lastRead
@@ -313,15 +310,8 @@ func (t *cacheDiskTracker) Sample() (uint64, uint64, uint64, uint64, float64, fl
 	t.lastWriteCount = writeCount
 	t.lastRead = readBytes
 	t.lastWrite = writeBytes
-	t.lastSample = now
 
-	if elapsedSeconds <= 0 {
-		return readCountDelta, writeCountDelta, readDelta, writeDelta, 0, 0, 0, 0, true
-	}
-
-	return readCountDelta, writeCountDelta, readDelta, writeDelta,
-		float64(readCountDelta) / elapsedSeconds, float64(writeCountDelta) / elapsedSeconds,
-		float64(readDelta) / elapsedSeconds, float64(writeDelta) / elapsedSeconds, true
+	return readCountDelta, writeCountDelta, readDelta, writeDelta, true
 }
 
 func (t *cacheDiskTracker) ResetSampleStart() bool {
@@ -329,17 +319,14 @@ func (t *cacheDiskTracker) ResetSampleStart() bool {
 		return false
 	}
 
-	readCount, writeCount, readBytes, writeBytes, _, err := diskIOCountersForDevice(t.device)
+	readCount, _, readBytes, _, _, err := diskIOCountersForDevice(t.device)
 	if err != nil {
 		log.Error("Failed to reset cache disk IO counters", "device", t.device, "mountpoint", t.mountpoint, "err", err)
 		return false
 	}
 
 	t.lastReadCount = readCount
-	t.lastWriteCount = writeCount
 	t.lastRead = readBytes
-	t.lastWrite = writeBytes
-	t.lastSample = time.Now()
 	return true
 }
 
@@ -416,6 +403,7 @@ type blockTimingLogger struct {
 	reexecuteStart            int64
 	firstExecutionStart       int64
 	reexecutionTimeStart      int64
+	reexecutionFirstExecStart int64
 	firstExecutionFinishStart int64
 }
 
@@ -465,7 +453,7 @@ func newBlockTimingLoggerFromEnv(cacheDiskTracker *cacheDiskTracker, cpuTracker 
 		}
 	}
 	if shouldWriteHeader {
-		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,first_execution_finish_time_ns,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
+		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,reexecution_first_execution_time_ns,first_execution_finish_time_ns,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
 			log.Error("Failed to write per-block timing log header", "path", path, "err", err)
 			if closeErr := file.Close(); closeErr != nil {
 				log.Error("Failed to close per-block timing log file after header write failure", "path", path, "err", closeErr)
@@ -500,6 +488,7 @@ func (l *blockTimingLogger) StartSample() {
 	l.reexecuteStart = txReexecutionCounter.Snapshot().Count()
 	l.firstExecutionStart = txFirstExecutionTimer.Snapshot().Count()
 	l.reexecutionTimeStart = txReexecutionTimer.Snapshot().Count()
+	l.reexecutionFirstExecStart = txReexecutionFirstExecTimer.Snapshot().Count()
 	l.firstExecutionFinishStart = txFistExecFinishTimer.Snapshot().Count()
 }
 
@@ -512,16 +501,21 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 		return
 	}
 
-	readRequests, writeRequests, readBytes, writeBytes, readIOPS, writeIOPS, readBytesPerSecond, writeBytesPerSecond, ok := l.cacheDiskTracker.Sample()
+	readRequests, writeRequests, readBytes, writeBytes, ok := l.cacheDiskTracker.Sample()
 	if !ok {
 		readRequests = 0
 		writeRequests = 0
 		readBytes = 0
 		writeBytes = 0
-		readIOPS = 0
-		writeIOPS = 0
-		readBytesPerSecond = 0
-		writeBytesPerSecond = 0
+	}
+	var readIOPS, writeIOPS, readBytesPerSecond, writeBytesPerSecond float64
+	if execSeconds := execTime.Seconds(); execSeconds > 0 {
+		readIOPS = float64(readRequests) / execSeconds
+		readBytesPerSecond = float64(readBytes) / execSeconds
+	}
+	if writeSeconds := (execTime + validationTime + commitTime).Seconds(); writeSeconds > 0 {
+		writeIOPS = float64(writeRequests) / writeSeconds
+		writeBytesPerSecond = float64(writeBytes) / writeSeconds
 	}
 	cpuUtilization, ok := l.cpuTracker.Sample()
 	if !ok {
@@ -531,11 +525,12 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 	reexecutes := txReexecutionCounter.Snapshot().Count() - l.reexecuteStart
 	firstExecutionTime := txFirstExecutionTimer.Snapshot().Count() - l.firstExecutionStart
 	reexecutionTime := txReexecutionTimer.Snapshot().Count() - l.reexecutionTimeStart
+	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count() - l.reexecutionFirstExecStart
 	firstExecutionFinishTime := txFistExecFinishTimer.Snapshot().Count() - l.firstExecutionFinishStart
 
 	if _, err := fmt.Fprintf(
 		l.file,
-		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f\n",
+		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f\n",
 		block.NumberU64(),
 		block.Transactions().Len(),
 		execTime.Nanoseconds(),
@@ -544,6 +539,7 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 		reexecutes,
 		firstExecutionTime,
 		reexecutionTime,
+		reexecutionFirstExecTime,
 		firstExecutionFinishTime,
 		storageReadTime.Nanoseconds(),
 		readRequests,

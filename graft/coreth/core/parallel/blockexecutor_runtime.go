@@ -21,7 +21,6 @@ type Runtime struct {
 	NewWorkerEVM    func(workerID int, state vm.StateDB) (*vm.EVM, error)
 	ParseTx         func(txIndex int, tx *types.Transaction) (any, error)
 	ExecuteTx       func(ctx context.Context, workerID int, txIndex int, parsed any, txState TxnState, evm *vm.EVM, remainingGas uint64) (*ExecutionResult, error)
-	ValidateTx      func(ctx context.Context, txIndex int, txState TxnState, snapshotVersion ObjectVersion, workerID int) (bool, error)
 	BuildReceipt    func(txIndex int, txState TxnState, exec *ExecutionResult, cumulativeGasUsed uint64) *types.Receipt
 	WriteBack       func() error
 }
@@ -84,13 +83,7 @@ func (b DefaultRuntimeBuilder) newRuntime(blockState BlockState) (*Runtime, erro
 		NewWorkerEVM:    b.NewWorkerEVM,
 		ParseTx:         b.ParseTx,
 		ExecuteTx:       b.ExecuteTx,
-		ValidateTx: func(ctx context.Context, txIndex int, txState TxnState, snapshotVersion ObjectVersion, workerID int) (bool, error) {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			return blockState.ValidateReadSet(txState.ReadSet(), snapshotVersion, workerID), nil
-		},
-		BuildReceipt: b.BuildReceipt,
+		BuildReceipt:    b.BuildReceipt,
 		WriteBack: func() error {
 			return blockState.WriteBack(b.DeleteEmptyObjects)
 		},

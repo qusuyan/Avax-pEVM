@@ -139,31 +139,26 @@ func (p *StateProcessor) processSerial(block *types.Block, parent *types.Header,
 
 func (p *StateProcessor) processParallel(block *types.Block, parent *types.Header, statedb *state.StateDB, cfg vm.Config, executorFactory blockexecutor.Factory) (types.Receipts, []*types.Log, uint64, error) {
 	var (
-		header   = block.Header()
 		allLogs  []*types.Log
 		receipts types.Receipts
 	)
 
-	txHashes := make([]common.Hash, len(block.Transactions()))
-	for i, tx := range block.Transactions() {
-		txHashes[i] = tx.Hash()
+	execConfig := blockexecutor.Config{
+		Workers: cfg.ParallelExecutionWorkers,
 	}
-	blockState := parallel.NewStateDBLastWriterBlockState(statedb, txHashes, cfg.ParallelExecutionWorkers)
-	driver, err := newStateProcessorBlockExecutorDriver(
+	runtimeFactory := newStateProcessorExecutorRuntimeBuilder(
 		p.config,
 		p.bc,
 		block,
-		blockState,
+		statedb,
 		cfg,
 		resolveParallelTxnStateFactory(cfg),
 	)
+	executor, err := executorFactory(execConfig, runtimeFactory)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	executor := executorFactory(blockexecutor.Config{
-		Workers: cfg.ParallelExecutionWorkers,
-	})
-	result, err := executor.Run(stdctx.Background(), driver)
+	result, err := executor.Run(stdctx.Background())
 	if err != nil {
 		if txErr, ok := err.(*blockexecutor.TxIndexedError); ok &&
 			txErr.Index >= 0 && txErr.Index < len(block.Transactions()) {
@@ -186,10 +181,6 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 	if len(receipts) > 0 {
 		usedGas = receipts[len(receipts)-1].CumulativeGasUsed
 	}
-	deleteEmptyObjects := p.config.IsByzantium(header.Number) || p.config.IsEIP158(header.Number)
-	if err := blockState.WriteBack(deleteEmptyObjects); err != nil {
-		return nil, nil, 0, fmt.Errorf("failed to write back block state: %w", err)
-	}
 
 	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards)
 	if err := p.engine.Finalize(p.bc, block, parent, statedb, receipts); err != nil {
@@ -203,7 +194,7 @@ func resolveParallelTxnStateFactory(cfg vm.Config) parallel.TxnStateFactory {
 	if factory, ok := cfg.ParallelTxnStateType.(parallel.TxnStateFactory); ok {
 		return factory
 	}
-	return nil
+	return parallel.NewParallelDeltaTxnState
 }
 
 func resolveParallelExecutionFactory(cfg vm.Config) blockexecutor.Factory {

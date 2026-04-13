@@ -71,7 +71,7 @@ func TestResolveParallelTxnStateFactory(t *testing.T) {
 			cfg:  vm.Config{},
 			check: func(t *testing.T, factory parallel.TxnStateFactory) {
 				t.Helper()
-				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.DeltaTxnState); !ok {
+				if _, ok := factory(nil, common.Hash{}, 0, 0, parallel.ERROR_VERSION).(*parallel.DeltaTxnState); !ok {
 					t.Fatalf("expected DeltaTxnState factory by default")
 				}
 			},
@@ -81,7 +81,7 @@ func TestResolveParallelTxnStateFactory(t *testing.T) {
 			cfg:  vm.Config{ParallelTxnStateType: parallel.TxnStateFactory(parallel.NewParallelDeltaTxnState)},
 			check: func(t *testing.T, factory parallel.TxnStateFactory) {
 				t.Helper()
-				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.DeltaTxnState); !ok {
+				if _, ok := factory(nil, common.Hash{}, 0, 0, parallel.ERROR_VERSION).(*parallel.DeltaTxnState); !ok {
 					t.Fatalf("expected DeltaTxnState factory for delta config")
 				}
 			},
@@ -91,7 +91,7 @@ func TestResolveParallelTxnStateFactory(t *testing.T) {
 			cfg:  vm.Config{ParallelTxnStateType: parallel.TxnStateFactory(parallel.NewParallelBaseTxnState)},
 			check: func(t *testing.T, factory parallel.TxnStateFactory) {
 				t.Helper()
-				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.BaseTxnState); !ok {
+				if _, ok := factory(nil, common.Hash{}, 0, 0, parallel.ERROR_VERSION).(*parallel.BaseTxnState); !ok {
 					t.Fatalf("expected BaseTxnState factory for base config")
 				}
 			},
@@ -101,7 +101,7 @@ func TestResolveParallelTxnStateFactory(t *testing.T) {
 			cfg:  vm.Config{ParallelTxnStateType: 123},
 			check: func(t *testing.T, factory parallel.TxnStateFactory) {
 				t.Helper()
-				if _, ok := factory(nil, common.Hash{}, 0, 0, 0).(*parallel.DeltaTxnState); !ok {
+				if _, ok := factory(nil, common.Hash{}, 0, 0, parallel.ERROR_VERSION).(*parallel.DeltaTxnState); !ok {
 					t.Fatalf("expected DeltaTxnState fallback for invalid config")
 				}
 			},

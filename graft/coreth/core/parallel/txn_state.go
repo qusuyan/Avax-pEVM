@@ -15,21 +15,20 @@ const (
 
 type TxnState interface {
 	vm.StateDB
-	Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32)
+	Reset(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion)
 	ReadSet() *TxReadSet
-	WriteSet() *TxWriteSet
-	CommitTxn() error
+	CommitTxn(commitVersion ObjectVersion) error
 	GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash) []*types.Log
 }
 
-type TxnStateFactory func(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) TxnState
+type TxnStateFactory func(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion) TxnState
 
-func NewParallelBaseTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) TxnState {
-	return NewBaseTxnState(base, txHash, txIndex, workerID, nonce)
+func NewParallelBaseTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion) TxnState {
+	return NewBaseTxnState(base, txHash, txIndex, workerID, snapshotVersion)
 }
 
-func NewParallelDeltaTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, nonce uint32) TxnState {
-	return NewDeltaTxnState(base, txHash, txIndex, workerID, nonce)
+func NewParallelDeltaTxnState(base BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion ObjectVersion) TxnState {
+	return NewDeltaTxnState(base, txHash, txIndex, workerID, snapshotVersion)
 }
 
 func NormalizeTxnStateType(txnStateType string) string {

@@ -42,17 +42,17 @@ type changingStorageBlockState struct {
 	slot      common.Hash
 }
 
-func (b *recordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (b *recordingBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	b.lastReadAddr = addr
 	b.lastReadKey = key
 	if key.Kind == StateObjectStorage {
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x99")), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(addr, key, 0)
+	return (&testBlockState{}).Read(addr, key, 0, ERROR_VERSION)
 }
 
 func (b *recordingBlockState) Logs() []*types.Log { return nil }
@@ -63,7 +63,7 @@ func (b *recordingBlockState) AddLogs(int, []*types.Log) error { return nil }
 
 func (b *recordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *recordingBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *recordingBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (b *recordingBlockState) WriteBack(bool) error { return nil }
 
@@ -71,16 +71,16 @@ func (b *recordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOpt
 	return common.Hash{}, nil
 }
 
-func (b *balanceRecordingBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (b *balanceRecordingBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	if key.Kind == StateObjectBalance {
 		b.readCount++
 		return &VersionedValue{Value: NewBalanceSetValue(b.balance), Version: COMMITTED_VERSION}, nil
 	}
-	return (&testBlockState{}).Read(addr, key, 0)
+	return (&testBlockState{}).Read(addr, key, 0, ERROR_VERSION)
 }
 
 func (b *balanceRecordingBlockState) Logs() []*types.Log { return nil }
@@ -91,7 +91,9 @@ func (b *balanceRecordingBlockState) AddLogs(int, []*types.Log) error { return n
 
 func (b *balanceRecordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool {
+	return true
+}
 
 func (b *balanceRecordingBlockState) WriteBack(bool) error { return nil }
 
@@ -99,11 +101,11 @@ func (b *balanceRecordingBlockState) Commit(uint64, bool, ...stateconf.StateDBCo
 	return common.Hash{}, nil
 }
 
-func (b *changingStorageBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (b *changingStorageBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	if key.Kind == StateObjectStorage && addr == b.addr && key.Slot == b.slot {
 		b.readCount++
 		if b.readCount == 1 {
@@ -111,7 +113,7 @@ func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKe
 		}
 		return &VersionedValue{Value: NewStorageValue(common.HexToHash("0x2")), Version: 1}, nil
 	}
-	return (&testBlockState{}).Read(addr, key, 0)
+	return (&testBlockState{}).Read(addr, key, 0, ERROR_VERSION)
 }
 
 func (b *changingStorageBlockState) Logs() []*types.Log { return nil }
@@ -122,7 +124,7 @@ func (b *changingStorageBlockState) AddLogs(int, []*types.Log) error { return ni
 
 func (b *changingStorageBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *changingStorageBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *changingStorageBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (b *changingStorageBlockState) WriteBack(bool) error { return nil }
 
@@ -130,11 +132,11 @@ func (b *changingStorageBlockState) Commit(uint64, bool, ...stateconf.StateDBCom
 	return common.Hash{}, nil
 }
 
-func (testBlockState) Exists(common.Address, int) (*VersionedExistence, error) {
+func (testBlockState) Exists(common.Address, int, ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: false, Version: COMMITTED_VERSION}, nil
 }
 
-func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{Value: NewBalanceValue(uint256.NewInt(0)), Version: COMMITTED_VERSION}, nil
@@ -161,7 +163,7 @@ func (testBlockState) AddLogs(int, []*types.Log) error { return nil }
 
 func (testBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (testBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (testBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
 func (testBlockState) WriteBack(bool) error {
 	return nil
@@ -180,7 +182,7 @@ func requireWriteSetValue(t *testing.T, write *StateObjectValue, label string) *
 }
 
 func TestTxnStateReadOwnWrites(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	slot2 := common.HexToHash("0x3")
@@ -218,7 +220,7 @@ func TestTxnStateReadOwnWrites(t *testing.T) {
 }
 
 func TestTxnStateLazilyAllocatesAndReusesPerTxContainers(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	if tx.preimage != nil {
 		t.Fatalf("expected preimages to be allocated lazily")
 	}
@@ -275,7 +277,7 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	base := &changingStorageBlockState{addr: addr, slot: slot}
-	tx := NewBaseTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 
 	first := tx.GetCommittedState(addr, slot)
 	if first != common.HexToHash("0x1") {
@@ -297,14 +299,14 @@ func TestTxnStateGetCommittedStateIgnoresVersionChange(t *testing.T) {
 }
 
 func TestTxnStateValidatePhase1AlwaysTrue(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1"), 1, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1"), 1, 0, ERROR_VERSION)
 	if !tx.Validate() {
 		t.Fatalf("expected Validate() to return true in phase-1 direct wrapper")
 	}
 }
 
 func TestTxnStateLifecycleLastOpWins(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2"), 3, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2"), 3, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xdef")
 
 	tx.SelfDestruct(addr)
@@ -331,7 +333,7 @@ func TestTxnStateStorageCanonicalization(t *testing.T) {
 	defer state.TestOnlyClearRegisteredExtras()
 	state.RegisterExtras(transformTestHooks{})
 
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	value := common.HexToHash("0x55")
@@ -356,7 +358,7 @@ func TestTxnStateStorageReadUsesCanonicalizedKey(t *testing.T) {
 	state.RegisterExtras(transformTestHooks{})
 
 	base := &recordingBlockState{}
-	tx := NewBaseTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 	slot := common.HexToHash("0x2")
 	transformedSlot := state.TransformStateKey(addr, slot)
@@ -371,7 +373,7 @@ func TestTxnStateStorageReadUsesCanonicalizedKey(t *testing.T) {
 }
 
 func TestTxnStateSnapshotIndices(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	if snap := tx.Snapshot(); snap != 1 {
@@ -394,7 +396,7 @@ func TestTxnStateSnapshotIndices(t *testing.T) {
 }
 
 func TestTxnStateRevertToSnapshotRestoresWriteSetAndTxnLocalData(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1111"), 7, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1111"), 7, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabcd")
 	slot := common.HexToHash("0x1")
 	log1 := &types.Log{Address: addr}
@@ -455,7 +457,7 @@ func TestTxnStateRevertToSnapshotRestoresWriteSetAndTxnLocalData(t *testing.T) {
 }
 
 func TestTxnStateRevertToSnapshotRestoresWritesRemovedByCreateAccount(t *testing.T) {
-	tx := NewBaseTxnState(&recordingBlockState{}, common.HexToHash("0x5555"), 6, 0, 0)
+	tx := NewBaseTxnState(&recordingBlockState{}, common.HexToHash("0x5555"), 6, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xcafe")
 	slot := common.HexToHash("0x9")
 
@@ -491,7 +493,7 @@ func TestTxnStateRevertToSnapshotRestoresWritesRemovedByCreateAccount(t *testing
 }
 
 func TestTxnStateRevertToSnapshotRestoresPreviousCodeAndHash(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x7778"), 8, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x7778"), 8, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xacdc")
 	code1 := []byte{0x60, 0x01}
 	code2 := []byte{0x60, 0x02, 0x60, 0x03}
@@ -514,7 +516,7 @@ func TestTxnStateRevertToSnapshotRestoresPreviousCodeAndHash(t *testing.T) {
 }
 
 func TestTxnStateRevertToSnapshotRestoresBalanceOverwrittenBySelfDestruct(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x6666"), 7, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x6666"), 7, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xbead")
 
 	tx.SetBalance(addr, uint256.NewInt(25))
@@ -534,7 +536,7 @@ func TestTxnStateRevertToSnapshotRestoresBalanceOverwrittenBySelfDestruct(t *tes
 }
 
 func TestTxnStateUndoJournalNestedLifecycleSnapshots(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x7777"), 8, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x7777"), 8, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xaaaa")
 	slot1 := common.HexToHash("0x1")
 	slot2 := common.HexToHash("0x2")
@@ -595,7 +597,7 @@ func TestTxnStateUndoJournalNestedLifecycleSnapshots(t *testing.T) {
 }
 
 func TestTxnStateUndoJournalRevertToZeroAfterMixedMutations(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x8888"), 9, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x8888"), 9, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xbbbb")
 	slot := common.HexToHash("0x3")
 
@@ -650,7 +652,7 @@ func TestTxnStateUndoJournalRevertToZeroAfterMixedMutations(t *testing.T) {
 }
 
 func TestTxnStateRevertToZeroSnapshotResetsTrackedState(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2222"), 3, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x2222"), 3, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0x1234")
 	slot := common.HexToHash("0x7")
 
@@ -694,7 +696,7 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 	addr1 := common.HexToAddress("0xabc")
 	addr2 := common.HexToAddress("0xdef")
 
-	txn := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	txn := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	txn.AddAddressToAccessList(addr1)
 
 	snapshot1 := txn.Snapshot()
@@ -750,7 +752,7 @@ func TestTxnStateSnapshotRevertPreservesSnapshotLineage(t *testing.T) {
 }
 
 func TestTxnStateSubRefundDefersPanicUntilCommit(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x3333"), 4, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x3333"), 4, 0, ERROR_VERSION)
 
 	tx.SubRefund(1)
 
@@ -772,11 +774,11 @@ func TestTxnStateSubRefundDefersPanicUntilCommit(t *testing.T) {
 		}
 	}()
 
-	_ = tx.CommitTxn()
+	_ = tx.CommitTxn(ERROR_VERSION)
 }
 
 func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x4444"), 5, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x4444"), 5, 0, ERROR_VERSION)
 
 	snap := tx.Snapshot()
 	tx.SubRefund(1)
@@ -789,13 +791,13 @@ func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
 	if tx.refundPanic != "" {
 		t.Fatalf("expected refund panic to be cleared after revert, got %q", tx.refundPanic)
 	}
-	if err := tx.CommitTxn(); err != nil {
+	if err := tx.CommitTxn(ERROR_VERSION); err != nil {
 		t.Fatalf("expected commit to succeed after reverting recorded refund panic: %v", err)
 	}
 }
 
 func TestTxnExistsCreatAfterDestruct(t *testing.T) {
-	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewBaseTxnState(testBlockState{}, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.CreateAccount(addr)
@@ -817,7 +819,7 @@ func TestTxnExistsCreatAfterDestruct(t *testing.T) {
 
 func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(7)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.AddBalance(addr, uint256.NewInt(5))
@@ -854,7 +856,7 @@ func TestDeltaTxnStateAddBalanceDoesNotReadBaseUntilGetBalance(t *testing.T) {
 
 func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(10)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.AddBalance(addr, uint256.NewInt(7))
@@ -884,7 +886,7 @@ func TestDeltaTxnStateMergesOpposingDeltasAndSnapshotRevert(t *testing.T) {
 
 func TestDeltaTxnStateDestructOverwritesDeltaWithZeroSet(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(10)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.AddBalance(addr, uint256.NewInt(5))
@@ -898,7 +900,7 @@ func TestDeltaTxnStateDestructOverwritesDeltaWithZeroSet(t *testing.T) {
 
 func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(99)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.SelfDestruct(addr)
@@ -923,7 +925,7 @@ func TestDeltaTxnStateDestructedAccountGetBalanceDoesNotReadBase(t *testing.T) {
 
 func TestDeltaTxnStateExactOpposingDeltasDropBalanceWrite(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(10)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.AddBalance(addr, uint256.NewInt(5))
@@ -942,7 +944,7 @@ func TestDeltaTxnStateExactOpposingDeltasDropBalanceWrite(t *testing.T) {
 
 func TestDeltaTxnStateSetBalanceAfterDeltaCollapsesToAbsoluteSet(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(10)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.AddBalance(addr, uint256.NewInt(5))
@@ -956,7 +958,7 @@ func TestDeltaTxnStateSetBalanceAfterDeltaCollapsesToAbsoluteSet(t *testing.T) {
 
 func TestDeltaTxnStateDeltaAfterSetUpdatesAbsoluteSetInPlace(t *testing.T) {
 	base := &balanceRecordingBlockState{balance: uint256.NewInt(10)}
-	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, 0)
+	tx := NewDeltaTxnState(base, common.HexToHash("0x1234"), 2, 0, ERROR_VERSION)
 	addr := common.HexToAddress("0xabc")
 
 	tx.SetBalance(addr, uint256.NewInt(40))

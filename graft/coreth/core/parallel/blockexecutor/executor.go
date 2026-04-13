@@ -5,15 +5,17 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/types"
 )
 
 const (
-	ExecutorTypeSequential         = "sequential"
-	ExecutorTypeSequentialValidate = "sequential-validate"
+	ExecutorTypeSequential             = "sequential"
+	ExecutorTypeSequentialValidate     = "sequential-validate"
+	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
 )
 
-type Factory func(cfg Config) Executor
+type Factory func(cfg Config, b Builder) (Executor, error)
 
 type RunResult struct {
 	Receipts            types.Receipts
@@ -24,7 +26,7 @@ type RunResult struct {
 }
 
 type Executor interface {
-	Run(ctx context.Context, d Driver) (RunResult, error)
+	Run(ctx context.Context) (RunResult, error)
 }
 
 type TxResult struct {
@@ -32,31 +34,44 @@ type TxResult struct {
 	Err     error
 }
 
-// Driver abstracts block execution operations so scheduler logic can be reused
-// by multiple concrete executor designs.
-type Driver interface {
-	TxCount() int
-	Execute(ctx context.Context, txIndex int, nonce uint32) error
-	Validate(ctx context.Context, txIndex int) (bool, error)
-	Commit(txIndex int) (*TxResult, error)
-}
+type ExecutionResult = parallel.ExecutionResult
+type Runtime = parallel.Runtime
+type Builder = parallel.RuntimeBuilder
 
 type Config struct {
 	Workers int
 }
 
-func NewSequentialExecutorFactory(Config) Executor {
-	return NewSequentialExecutor()
+func NewSequentialExecutorFactory(_ Config, b Builder) (Executor, error) {
+	r, err := b.NewLastWriterWinsRuntime()
+	if err != nil {
+		return nil, err
+	}
+	return NewSequentialExecutor(r)
 }
 
-func NewSequentialValidateExecutorFactory(cfg Config) Executor {
-	return NewSequentialValidateExecutor(cfg)
+func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewLastWriterWinsRuntime()
+	if err != nil {
+		return nil, err
+	}
+	return NewSequentialValidateExecutor(cfg, r)
+}
+
+func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewMVCCRuntime()
+	if err != nil {
+		return nil, err
+	}
+	return NewSequentialValidateExecutor(cfg, r)
 }
 
 func FactoryByType(executorType string) Factory {
 	switch executorType {
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
+	case ExecutorTypeSequentialValidateMVCC:
+		return NewSequentialValidateMVCCExecutorFactory
 	case ExecutorTypeSequential:
 		return NewSequentialExecutorFactory
 	default:

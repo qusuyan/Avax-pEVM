@@ -13,11 +13,11 @@ type benchmarkBalanceBlockState struct {
 	balance *uint256.Int
 }
 
-func (b *benchmarkBalanceBlockState) Exists(addr common.Address, _ int) (*VersionedExistence, error) {
+func (b *benchmarkBalanceBlockState) Exists(addr common.Address, _ int, _ ObjectVersion) (*VersionedExistence, error) {
 	return &VersionedExistence{Exists: true, Version: COMMITTED_VERSION}, nil
 }
 
-func (b *benchmarkBalanceBlockState) Read(addr common.Address, key AccountFieldKey, _ int) (*VersionedValue, error) {
+func (b *benchmarkBalanceBlockState) Read(addr common.Address, key AccountFieldKey, _ int, _ ObjectVersion) (*VersionedValue, error) {
 	switch key.Kind {
 	case StateObjectBalance:
 		return &VersionedValue{Value: NewBalanceSetValue(b.balance), Version: COMMITTED_VERSION}, nil
@@ -44,7 +44,9 @@ func (b *benchmarkBalanceBlockState) AddLogs(int, []*types.Log) error { return n
 
 func (b *benchmarkBalanceBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
 
-func (b *benchmarkBalanceBlockState) ValidateReadSet(*TxReadSet, int) bool { return true }
+func (b *benchmarkBalanceBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool {
+	return true
+}
 
 func (b *benchmarkBalanceBlockState) WriteBack(bool) error { return nil }
 
@@ -63,12 +65,12 @@ func BenchmarkTxnStateBalanceTransferSequence(b *testing.B) {
 	txHash := common.HexToHash("0x1234")
 
 	b.Run("base", func(b *testing.B) {
-		tx := NewBaseTxnState(baseState, txHash, 0, 0, 0)
+		tx := NewBaseTxnState(baseState, txHash, 0, 0, ERROR_VERSION)
 		b.ReportAllocs()
 		b.ResetTimer()
 
 		for i := 0; i < b.N; i++ {
-			tx.Reset(baseState, txHash, 0, 0, uint32(i))
+			tx.Reset(baseState, txHash, 0, 0, ERROR_VERSION)
 			_ = tx.GetBalance(addr1)
 			tx.SubBalance(addr1, subAmount)
 			tx.AddBalance(addr2, addAmount)
@@ -78,12 +80,12 @@ func BenchmarkTxnStateBalanceTransferSequence(b *testing.B) {
 	})
 
 	b.Run("delta", func(b *testing.B) {
-		tx := NewDeltaTxnState(baseState, txHash, 0, 0, 0)
+		tx := NewDeltaTxnState(baseState, txHash, 0, 0, ERROR_VERSION)
 		b.ReportAllocs()
 		b.ResetTimer()
 
 		for i := 0; i < b.N; i++ {
-			tx.Reset(baseState, txHash, 0, 0, uint32(i))
+			tx.Reset(baseState, txHash, 0, 0, ERROR_VERSION)
 			_ = tx.GetBalance(addr1)
 			tx.SubBalance(addr1, subAmount)
 			tx.AddBalance(addr2, addAmount)

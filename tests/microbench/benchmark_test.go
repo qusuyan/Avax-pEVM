@@ -1,7 +1,9 @@
 package microbench
 
 import (
+	crand "crypto/rand"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -11,7 +13,9 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
@@ -89,7 +93,8 @@ func BenchmarkParallelEVM(b *testing.B) {
 	}
 
 	scenarios := buildBenchmarkScenarios()
-	file, err := os.Create("benchmark_results.csv")
+	experimentDir := createBenchmarkExperimentDir(b)
+	file, err := os.Create(filepath.Join(experimentDir, "benchmark_results.csv"))
 	if err != nil {
 		b.Fatalf("failed to create CSV file: %v", err)
 	}
@@ -112,7 +117,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 	for _, scenario := range scenarios {
 		scenario := scenario
 		b.Run(scenario.Name, func(b *testing.B) {
-			runBenchmarkInSubprocess(b, scenario, writer)
+			runBenchmarkInSubprocess(b, scenario, writer, experimentDir)
 		})
 	}
 }
@@ -135,7 +140,8 @@ func buildBenchmarkScenarios() []benchmarkScenario {
 	operations := []opCase{
 		{"read", ReadOnly},
 		{"write", WriteOnly},
-		{"rw", ReadWrite},
+		// Note: since gas computation requires reading the state, write-only workloads behave exactly like read-write
+		// {"rw", ReadWrite},
 	}
 
 	zipfSVals := []float64{0.0, 0.5, 1.0, 1.5, 2.0}
@@ -209,7 +215,7 @@ func runSingleScenarioBenchmark(b *testing.B, encoded string) {
 	runBenchmark(b, scenario.Config, scenario.OpName, writer)
 }
 
-func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *csv.Writer) {
+func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *csv.Writer, experimentDir string) {
 	b.Helper()
 
 	encoded, err := json.Marshal(scenario)
@@ -223,6 +229,7 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 	}
 
 	rowPath := filepath.Join(b.TempDir(), "scenario.csv")
+	logPath := benchmarkLogPath(b, experimentDir, scenario.Name)
 	args := []string{"-test.run=^$", "-test.bench=^BenchmarkParallelEVM$"}
 	args = append(args, forwardedBenchmarkArgs()...)
 	cmd := exec.Command(exe, args...)
@@ -232,14 +239,16 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 		microbenchScenarioCSV+"="+rowPath,
 	)
 	output, err := cmd.CombinedOutput()
-	fmt.Printf("%s\n", output)
+	if writeErr := os.WriteFile(logPath, output, 0o644); writeErr != nil {
+		b.Fatalf("failed to write benchmark log for %q to %q: %v", scenario.Name, logPath, writeErr)
+	}
 	if err != nil {
-		b.Fatalf("subprocess benchmark failed for %q: %v\n%s", scenario.Name, err, output)
+		b.Fatalf("subprocess benchmark failed for %q: %v (log: %s)", scenario.Name, err, logPath)
 	}
 
 	row, err := readSingleCSVRow(rowPath)
 	if err != nil {
-		b.Fatalf("failed to read scenario CSV for %q: %v\n%s", scenario.Name, err, output)
+		b.Fatalf("failed to read scenario CSV for %q: %v (log: %s)", scenario.Name, err, logPath)
 	}
 	if err := writer.Write(row); err != nil {
 		b.Fatalf("failed to append scenario CSV row for %q: %v", scenario.Name, err)
@@ -248,6 +257,37 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 	if err := writer.Error(); err != nil {
 		b.Fatalf("failed to flush combined CSV after %q: %v", scenario.Name, err)
 	}
+}
+
+func createBenchmarkExperimentDir(tb testing.TB) string {
+	tb.Helper()
+
+	experimentDir := filepath.Join(mustGetwd(tb), "experiment-"+randomExperimentID(tb))
+	if err := os.MkdirAll(filepath.Join(experimentDir, "logs"), 0o755); err != nil {
+		tb.Fatalf("failed to create benchmark experiment directory %q: %v", experimentDir, err)
+	}
+	return experimentDir
+}
+
+func benchmarkLogPath(tb testing.TB, experimentDir, scenarioName string) string {
+	tb.Helper()
+
+	return filepath.Join(experimentDir, "logs", sanitizeBenchmarkFilename(scenarioName)+".log")
+}
+
+func randomExperimentID(tb testing.TB) string {
+	tb.Helper()
+
+	buf := make([]byte, 4)
+	if _, err := crand.Read(buf); err != nil {
+		tb.Fatalf("failed to generate experiment id: %v", err)
+	}
+	return time.Now().UTC().Format("20060102-150405") + "-" + hex.EncodeToString(buf)
+}
+
+func sanitizeBenchmarkFilename(name string) string {
+	replacer := strings.NewReplacer("/", "__", "\\", "__", " ", "_")
+	return replacer.Replace(name)
 }
 
 func forwardedBenchmarkArgs() []string {

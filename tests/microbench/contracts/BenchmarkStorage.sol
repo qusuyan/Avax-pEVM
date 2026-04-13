@@ -18,10 +18,15 @@ contract BenchmarkStorage {
 
     /**
      * @dev Write `value` to each slot in `slotIds`.
-     *      Pure SSTORE per slot — produces write-write conflicts when multiple
-     *      transactions target the same slot ID. Under last-writer-wins semantics
-     *      this does not cause parallel retries, but does stress the write-set
-     *      merge path.
+     *      Uses a direct SSTORE per slot and does not perform an explicit SLOAD
+     *      in contract code. However, EVM gas accounting for SSTORE still reads
+     *      the current and committed slot values, so this is not a truly pure
+     *      write path at the state-engine level.
+     *
+     *      This pattern still produces logical write-write conflicts when
+     *      multiple transactions target the same slot ID. Under last-writer-wins
+     *      semantics this does not cause parallel retries, but does stress the
+     *      write-set merge path.
      *
      * Minimum gas: 21_000 + numSlots * 22_100  (cold SSTORE to zero → non-zero)
      */
@@ -30,7 +35,13 @@ contract BenchmarkStorage {
         uint256 value
     ) external payable {
         for (uint256 i = 0; i < slotIds.length; i++) {
-            _slots[slotIds[i]] = value;
+            uint256 slotId = slotIds[i];
+            assembly ("memory-safe") {
+                // mapping key slot = keccak256(abi.encode(slotId, _slots.slot))
+                mstore(0x00, slotId)
+                mstore(0x20, _slots.slot)
+                sstore(keccak256(0x00, 0x40), value)
+            }
         }
     }
 

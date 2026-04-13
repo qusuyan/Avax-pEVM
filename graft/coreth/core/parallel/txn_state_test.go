@@ -1034,7 +1034,7 @@ func TestDeltaTxnStateSequentialBlockStateMatchesDirectStateDBMutations(t *testi
 	tx.AddBalance(created, uint256.NewInt(5))
 	tx.SetNonce(created, 1)
 	tx.SetState(created, slot1, common.HexToHash("0xbb"))
-	if err := tx.CommitTxn(); err != nil {
+	if err := tx.CommitTxn(ERROR_VERSION); err != nil {
 		t.Fatalf("failed to commit txn state: %v", err)
 	}
 
@@ -1089,7 +1089,7 @@ func TestDeltaTxnStateSequentialBlockStateExactOpposingDeltasAreNoOp(t *testing.
 	tx := NewDeltaTxnState(NewSequentialBlockState(txBacked), common.HexToHash("0x2222"), 7, 0, 0)
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SubBalance(addr, uint256.NewInt(5))
-	if err := tx.CommitTxn(); err != nil {
+	if err := tx.CommitTxn(ERROR_VERSION); err != nil {
 		t.Fatalf("failed to commit txn state: %v", err)
 	}
 
@@ -1124,6 +1124,9 @@ func assertSequentialStateEquivalent(t *testing.T, want *state.StateDB, got *sta
 	}
 	if gotRoot, wantRoot := got.IntermediateRoot(true), want.IntermediateRoot(true); gotRoot != wantRoot {
 		t.Fatalf("unexpected intermediate root: got %s want %s", gotRoot, wantRoot)
+	}
+}
+
 func TestBaseTxnStateResetClearsExecutionAttemptState(t *testing.T) {
 	base0 := &recordingBlockState{}
 	base1 := &recordingBlockState{}

@@ -722,6 +722,7 @@ func (b *StateDBMVCCBlockState) WriteBack(deleteEmptyObjects bool) error {
 		}
 	}
 
+	b.baseline.accumulateDurations(b.statedb)
 	b.statedb.FinaliseHelper(deleteEmptyObjects, false)
 	return nil
 }

@@ -179,3 +179,14 @@ func (c *stateReaderCache) nilOutReader(workerID int) {
 		c.readers[workerID] = nil
 	}
 }
+
+func (c *stateReaderCache) accumulateDurations(statedb *state.StateDB) {
+	if c == nil || statedb == nil {
+		return
+	}
+	for _, reader := range c.readers {
+		if reader != nil {
+			reader.AccumulateDurations(statedb)
+		}
+	}
+}

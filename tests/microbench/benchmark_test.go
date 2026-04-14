@@ -236,7 +236,6 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = mustGetwd(b)
 	cmd.Env = append(os.Environ(),
-		"GOMAXPROCS="+strconv.Itoa(benchmarkGOMAXPROCSTarget(scenario.Config.NumWorkers)),
 		microbenchScenarioEnv+"="+string(encoded),
 		microbenchScenarioCSV+"="+rowPath,
 	)

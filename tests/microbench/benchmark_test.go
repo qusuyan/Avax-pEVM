@@ -188,6 +188,7 @@ func buildBenchmarkScenarios() []benchmarkScenario {
 
 func runSingleScenarioBenchmark(b *testing.B, encoded string) {
 	var scenario benchmarkScenario
+	fmt.Printf("scenario: %s\n", encoded)
 	if err := json.Unmarshal([]byte(encoded), &scenario); err != nil {
 		b.Fatalf("failed to decode %s: %v", microbenchScenarioEnv, err)
 	}
@@ -230,7 +231,7 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 
 	rowPath := filepath.Join(b.TempDir(), "scenario.csv")
 	logPath := benchmarkLogPath(b, experimentDir, scenario.Name)
-	args := []string{"-test.run=^$", "-test.bench=^BenchmarkParallelEVM$"}
+	args := []string{"-test.run=^$", "-test.bench=^BenchmarkParallelEVM$", "-test.benchtime=1x", "-test.count=1"}
 	args = append(args, forwardedBenchmarkArgs()...)
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = mustGetwd(b)
@@ -272,7 +273,17 @@ func createBenchmarkExperimentDir(tb testing.TB) string {
 func benchmarkLogPath(tb testing.TB, experimentDir, scenarioName string) string {
 	tb.Helper()
 
-	return filepath.Join(experimentDir, "logs", sanitizeBenchmarkFilename(scenarioName)+".log")
+	logName := fmt.Sprintf("%s__n_%d.log", sanitizeBenchmarkFilename(scenarioName), benchmarkIterationCount(tb))
+	return filepath.Join(experimentDir, "logs", logName)
+}
+
+func benchmarkIterationCount(tb testing.TB) int {
+	tb.Helper()
+
+	if b, ok := tb.(*testing.B); ok {
+		return b.N
+	}
+	return 1
 }
 
 func randomExperimentID(tb testing.TB) string {
@@ -298,9 +309,7 @@ func forwardedBenchmarkArgs() []string {
 			continue
 		case hasTestFlagPrefix(arg, "-test.run="), hasTestFlagPrefix(arg, "-test.bench="):
 			continue
-		case hasTestFlagPrefix(arg, "-test.benchtime="),
-			hasTestFlagPrefix(arg, "-test.count="),
-			hasTestFlagPrefix(arg, "-test.timeout="),
+		case hasTestFlagPrefix(arg, "-test.timeout="),
 			hasTestFlagPrefix(arg, "-test.cpu="),
 			hasTestFlagPrefix(arg, "-test.parallel="),
 			hasTestFlagPrefix(arg, "-test.v="):

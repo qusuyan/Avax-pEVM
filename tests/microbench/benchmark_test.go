@@ -109,7 +109,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec"}
+	header := []string{"num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec", "first_execution_time_ms", "reexecution_time_ms", "reexecution_first_exec_time_ms", "first_execution_finish_time_ms"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
@@ -236,6 +236,7 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = mustGetwd(b)
 	cmd.Env = append(os.Environ(),
+		"GOMAXPROCS="+strconv.Itoa(benchmarkGOMAXPROCSTarget(scenario.Config.NumWorkers)),
 		microbenchScenarioEnv+"="+string(encoded),
 		microbenchScenarioCSV+"="+rowPath,
 	)
@@ -258,6 +259,14 @@ func runBenchmarkInSubprocess(b *testing.B, scenario benchmarkScenario, writer *
 	if err := writer.Error(); err != nil {
 		b.Fatalf("failed to flush combined CSV after %q: %v", scenario.Name, err)
 	}
+}
+
+func benchmarkGOMAXPROCSTarget(numWorkers int) int {
+	target := 1
+	if numWorkers > 0 {
+		target = numWorkers
+	}
+	return target
 }
 
 func createBenchmarkExperimentDir(tb testing.TB) string {
@@ -368,6 +377,10 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	var cumulativeValidationTime int64
 	var cumulativeCommitTime int64
 	var cumulativeReexec int64
+	var cumulativeFirstExecutionTime int64
+	var cumulativeReexecutionTime int64
+	var cumulativeReexecutionFirstExecTime int64
+	var cumulativeFirstExecutionFinishTime int64
 
 	for i := 0; i < b.N; i++ {
 		chainDataDir := setup.ChainDataDir(i)
@@ -407,7 +420,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		}
 
 		b.StopTimer()
-		execTime, validationTime, commitTime, reexec := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
@@ -416,6 +429,10 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		cumulativeValidationTime += validationTime
 		cumulativeCommitTime += commitTime
 		cumulativeReexec += reexec
+		cumulativeFirstExecutionTime += firstExecutionTime
+		cumulativeReexecutionTime += reexecutionTime
+		cumulativeReexecutionFirstExecTime += reexecutionFirstExecTime
+		cumulativeFirstExecutionFinishTime += firstExecutionFinishTime
 		chain.Stop()
 		if chainDataDir != "" {
 			if err := os.RemoveAll(chainDataDir); err != nil {
@@ -429,12 +446,22 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	validationTime := float64(0)
 	commitTime := float64(0)
 	reexecute := float64(0)
+	firstExecutionTime := float64(0)
+	reexecutionTime := float64(0)
+	reexecutionFirstExecTime := float64(0)
+	firstExecutionFinishTime := float64(0)
 	if b.N > 0 {
 		latencyPerOp = b.Elapsed().Nanoseconds() / int64(b.N)
 		execTime = float64(cumulativeExecTime) / float64(b.N)
 		validationTime = float64(cumulativeValidationTime) / float64(b.N)
 		commitTime = float64(cumulativeCommitTime) / float64(b.N)
 		reexecute = float64(cumulativeReexec) / float64(b.N)
+		firstExecutionTime = float64(cumulativeFirstExecutionTime) / float64(b.N*cfg.NumBlocks*cfg.TxsPerBlock)
+		if cumulativeReexec > 0 {
+			reexecutionTime = float64(cumulativeReexecutionTime) / float64(cumulativeReexec)
+			reexecutionFirstExecTime = float64(cumulativeReexecutionFirstExecTime) / float64(cumulativeReexec)
+			firstExecutionFinishTime = float64(cumulativeFirstExecutionFinishTime) / float64(cumulativeReexec)
+		}
 	}
 
 	if err := writer.Write([]string{
@@ -449,6 +476,10 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		strconv.FormatFloat(validationTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(commitTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(reexecute, 'f', 2, 64),
+		strconv.FormatFloat(firstExecutionTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(reexecutionTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(reexecutionFirstExecTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(firstExecutionFinishTime/1e6, 'f', 3, 64),
 	}); err != nil {
 		b.Fatalf("failed to write CSV row: %v", err)
 	}
@@ -528,10 +559,7 @@ func BenchmarkProfileParallelEVM(b *testing.B) {
 }
 
 func setBenchmarkGOMAXPROCS(numWorkers int) func() {
-	target := 1
-	if numWorkers > 0 {
-		target = numWorkers
-	}
+	target := benchmarkGOMAXPROCSTarget(numWorkers)
 	if override := os.Getenv("PEVM_BENCH_GOMAXPROCS"); override != "" {
 		if parsed, err := strconv.Atoi(override); err == nil && parsed > 0 {
 			target = parsed
@@ -555,6 +583,13 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 		b.Fatalf("[os.Create](https://go.dev) error: %v", err)
 	}
 	defer f.Close()
+
+	// TODO: Validate correctness - did we exclude setup blocks?
+	numBlocks := len(setup.BenchmarkBlocks)
+	txsPerBlock := 0
+	if numBlocks > 0 {
+		txsPerBlock = len(setup.BenchmarkBlocks[0].Transactions())
+	}
 
 	for i := 0; i < b.N; i++ {
 		chainDataDir := setup.ChainDataDir(i)
@@ -601,11 +636,19 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 		b.StopTimer()
 		pprof.StopCPUProfile()
-		execTime, validationTime, commitTime, reexec := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		b.ReportMetric(float64(reexec), "reexec")
+		if numBlocks > 0 && txsPerBlock > 0 {
+			b.ReportMetric(float64(firstExecutionTime)/float64(numBlocks*txsPerBlock)/1e6, "firstExecTimeMs")
+		}
+		if reexec > 0 {
+			b.ReportMetric(float64(reexecutionTime)/float64(reexec)/1e6, "reexecTimeMs")
+			b.ReportMetric(float64(reexecutionFirstExecTime)/float64(reexec)/1e6, "reexecFirstExecTimeMs")
+			b.ReportMetric(float64(firstExecutionFinishTime)/float64(reexec)/1e6, "firstExecFinishTimeMs")
+		}
 		chain.Stop()
 		if chainDataDir != "" {
 			if err := os.RemoveAll(chainDataDir); err != nil {

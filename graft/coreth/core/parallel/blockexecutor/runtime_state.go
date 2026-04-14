@@ -27,11 +27,6 @@ type txExecutionData struct {
 	snapshotVersion parallel.ObjectVersion
 }
 
-type txExecutionSlot struct {
-	state atomic.Uint32
-	data  atomic.Pointer[txExecutionData]
-}
-
 type executorCore struct {
 	runtime         *Runtime
 	txs             types.Transactions

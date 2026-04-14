@@ -2622,7 +2622,7 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 	return nil
 }
 
-func ReportStats() (int64, int64, int64, int64) {
+func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64) {
 	accountReadTime := accountReadTimer.Snapshot()
 	storageReadTime := storageReadTimer.Snapshot()
 	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
@@ -2646,7 +2646,11 @@ func ReportStats() (int64, int64, int64, int64) {
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
 	reexecCount := txReexecutionCounter.Snapshot().Count()
-	return execTime, validationTime, commitTime, reexecCount
+	firstExecutionTime := txFirstExecutionTimer.Snapshot().Count()
+	reexecutionTime := txReexecutionTimer.Snapshot().Count()
+	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count()
+	firstExecutionFinishTime := txFistExecFinishTimer.Snapshot().Count()
+	return execTime, validationTime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime
 }
 
 func ClearStats() {
@@ -2669,4 +2673,8 @@ func ClearStats() {
 	blockWriteTimer.Clear()
 
 	txReexecutionCounter.Clear()
+	txFirstExecutionTimer.Clear()
+	txReexecutionTimer.Clear()
+	txReexecutionFirstExecTimer.Clear()
+	txFistExecFinishTimer.Clear()
 }

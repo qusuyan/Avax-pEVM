@@ -124,14 +124,16 @@ func (c *stateReaderCache) getOrCreateStorageEntry(addr common.Address, slot com
 }
 
 func (c *stateReaderCache) getOrLoadAccountCache(addr common.Address, workerID int) (*state.ParallelAccountCache, error) {
+	// Validate workerID before touching the cache. An invalid ID must not
+	// poison the entry for subsequent callers that supply a valid ID.
+	reader, err := c.stateReaderForWorker(workerID)
+	if err != nil {
+		return nil, err
+	}
 	entry, loaded := c.getOrCreateAccountCacheEntry(addr)
 	if loaded {
 		<-entry.ready
 		return entry.value, entry.err
-	}
-	reader, err := c.stateReaderForWorker(workerID)
-	if err != nil {
-		return nil, err
 	}
 	cache, err := reader.GetAccount(addr)
 	entry.value = cache
@@ -161,6 +163,8 @@ func (c *stateReaderCache) getOrLoadStorage(addr common.Address, slot common.Has
 	}
 	reader, err := c.stateReaderForWorker(workerID)
 	if err != nil {
+		entry.err = err
+		close(entry.ready)
 		return nil, err
 	}
 	value, err := reader.GetState(addr, account.Data.Root, slot)

@@ -3,6 +3,7 @@ package blockexecutor
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -13,6 +14,7 @@ const (
 	ExecutorTypeSequential             = "sequential"
 	ExecutorTypeSequentialValidate     = "sequential-validate"
 	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
+	ExecutorTypeDeterministicMVCC      = "deterministic-mvcc"
 )
 
 type Factory func(cfg Config, b Builder) (Executor, error)
@@ -66,8 +68,18 @@ func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, 
 	return NewSequentialValidateExecutor(cfg, r)
 }
 
+func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewMVCCRuntime()
+	if err != nil {
+		return nil, err
+	}
+	return NewDeterministicExecutor(cfg, r)
+}
+
 func FactoryByType(executorType string) Factory {
 	switch executorType {
+	case ExecutorTypeDeterministicMVCC:
+		return NewDeterministicMVCCExecutorFactory
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
 	case ExecutorTypeSequentialValidateMVCC:
@@ -92,3 +104,13 @@ func (e *TxIndexedError) Error() string {
 }
 
 func (e *TxIndexedError) Unwrap() error { return e.Err }
+
+type slotState struct {
+	state atomic.Uint64
+	_     [7]uint64 // padding to avoid false sharing
+}
+
+type slotData struct {
+	data atomic.Pointer[txExecutionData]
+	_    [7]uint64 // padding to avoid false sharing
+}

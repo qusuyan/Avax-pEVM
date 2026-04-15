@@ -21,10 +21,9 @@ type txPlan struct {
 }
 
 type txExecutionData struct {
-	txState         parallel.TxnState
-	exec            *ExecutionResult
-	workerID        int
-	snapshotVersion parallel.ObjectVersion
+	txState  parallel.TxnState
+	exec     *ExecutionResult
+	workerID int
 }
 
 type executorCore struct {
@@ -130,21 +129,23 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	return &txExecutionData{
-		txState:         txState,
-		exec:            exec,
-		workerID:        workerID,
-		snapshotVersion: snapshotVersion,
+		txState:  txState,
+		exec:     exec,
+		workerID: workerID,
 	}, nil
 }
 
-func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExecutionData, workerID int) (bool, error) {
+func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExecutionData, workerID int, validationSnapshotVersion parallel.ObjectVersion) (bool, error) {
 	if txIndex < 0 || txIndex >= len(c.txs) {
 		return false, fmt.Errorf("tx index %d out of range", txIndex)
 	}
 	if data == nil {
 		return false, fmt.Errorf("tx %d has no execution data", txIndex)
 	}
-	return data.txState.ValidateTxn(data.snapshotVersion, workerID)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return data.txState.ValidateTxn(validationSnapshotVersion, workerID)
 }
 
 func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion) (*TxResult, error) {
@@ -216,6 +217,20 @@ func (c *executorCore) acquireWorkerEVM(workerID int) (*vm.EVM, error) {
 		return nil, fmt.Errorf("worker EVM for worker %d not initialized", workerID)
 	}
 	return evm, nil
+}
+
+func (c *executorCore) workerCount() int {
+	return len(c.evmByWorker)
+}
+
+// workerGasConsumed exposes the worker EVM's cumulative top-level gas signal to
+// schedulers that need to make deterministic task-selection decisions.
+func (c *executorCore) workerGasConsumed(workerID int) (uint64, error) {
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		return 0, err
+	}
+	return evm.TopLevelGasConsumed(), nil
 }
 
 func (c *executorCore) consumeGas(gasUsed uint64) (uint64, error) {

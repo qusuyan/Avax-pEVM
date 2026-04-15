@@ -18,16 +18,6 @@ const (
 	slotClaimed
 )
 
-type slotState struct {
-	state atomic.Uint64
-	_     [7]uint64 // padding to avoid false sharing
-}
-
-type slotData struct {
-	data atomic.Pointer[txExecutionData]
-	_    [7]uint64 // padding to avoid false sharing
-}
-
 type slotDurations struct {
 	firstExecution       time.Duration
 	firstExecutionFinish time.Duration
@@ -114,12 +104,12 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 
 			if e.slotState[committed].state.CompareAndSwap(slotReady, slotClaimed) {
 				data := e.slotData[committed].data.Load()
-				valid, err := e.core.validateTx(workerCtx, committed, data, workerID)
+				commitVersion := uint64(committed)<<32 | uint64(1) // nonce=TxnID+1 for parallel execution
+				valid, err := e.core.validateTx(workerCtx, committed, data, workerID, parallel.ObjectVersion(commitVersion))
 				if err != nil {
 					storeErr(&TxIndexedError{Index: committed, Err: err})
 					return
 				}
-				commitVersion := uint64(committed)<<32 | uint64(1) // nonce=TxnID+1 for parallel execution
 				if valid {
 					result, err := e.core.commitTx(committed, data, commitVersion)
 					e.slotData[committed].data.Store(nil)

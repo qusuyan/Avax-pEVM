@@ -2622,7 +2622,7 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 	return nil
 }
 
-func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64) {
+func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64, int64) {
 	accountReadTime := accountReadTimer.Snapshot()
 	storageReadTime := storageReadTimer.Snapshot()
 	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
@@ -2641,7 +2641,8 @@ func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64) {
 	triedbCommitTime := triedbCommitTimer.Snapshot()
 	blockWriteTime := blockWriteTimer.Snapshot()
 
-	execTime := accountReadTime.Count() + storageReadTime.Count() + snapshotAccountReadTime.Count() + snapshotStorageReadTime.Count() + blockExecTime.Count()
+	parallelReaderTime := accountReadTime.Count() + storageReadTime.Count() + snapshotAccountReadTime.Count() + snapshotStorageReadTime.Count()
+	execTime := parallelReaderTime + blockExecTime.Count()
 	validationTime := accountHashTime.Count() + storageHashTime.Count() + accountUpdateTime.Count() + storageUpdateTime.Count() + blockValidationTime.Count()
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
@@ -2650,7 +2651,7 @@ func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64) {
 	reexecutionTime := txReexecutionTimer.Snapshot().Count()
 	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count()
 	firstExecutionFinishTime := txFistExecFinishTimer.Snapshot().Count()
-	return execTime, validationTime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime
+	return execTime, validationTime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime
 }
 
 func ClearStats() {

@@ -124,14 +124,14 @@ func (c *stateReaderCache) getOrCreateStorageEntry(addr common.Address, slot com
 }
 
 func (c *stateReaderCache) getOrLoadAccountCache(addr common.Address, workerID int) (*state.ParallelAccountCache, error) {
-	reader, err := c.stateReaderForWorker(workerID)
-	if err != nil {
-		return nil, err
-	}
 	entry, loaded := c.getOrCreateAccountCacheEntry(addr)
 	if loaded {
 		<-entry.ready
 		return entry.value, entry.err
+	}
+	reader, err := c.stateReaderForWorker(workerID)
+	if err != nil {
+		return nil, err
 	}
 	cache, err := reader.GetAccount(addr)
 	entry.value = cache
@@ -143,10 +143,6 @@ func (c *stateReaderCache) getOrLoadAccountCache(addr common.Address, workerID i
 func (c *stateReaderCache) getOrLoadStorage(addr common.Address, slot common.Hash, workerID int) (*common.Hash, error) {
 	if value, ok := c.loadStorageCache(addr, slot); ok {
 		return value, nil
-	}
-	reader, err := c.stateReaderForWorker(workerID)
-	if err != nil {
-		return nil, err
 	}
 	entry, loaded := c.getOrCreateStorageEntry(addr, slot)
 	if loaded {
@@ -162,6 +158,10 @@ func (c *stateReaderCache) getOrLoadStorage(addr common.Address, slot common.Has
 	if account == nil || account.Data == nil {
 		close(entry.ready)
 		return nil, nil
+	}
+	reader, err := c.stateReaderForWorker(workerID)
+	if err != nil {
+		return nil, err
 	}
 	value, err := reader.GetState(addr, account.Data.Root, slot)
 	if err != nil {

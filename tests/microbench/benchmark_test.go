@@ -29,6 +29,7 @@ import (
 	"github.com/ava-labs/libevm/core/rawdb"
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/log"
+	"github.com/ava-labs/libevm/metrics"
 )
 
 const (
@@ -213,6 +214,7 @@ func runSingleScenarioBenchmark(b *testing.B, encoded string) {
 		}
 	}()
 
+	metrics.EnabledExpensive = true
 	runBenchmark(b, scenario.Config, scenario.OpName, writer)
 }
 
@@ -380,6 +382,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	var cumulativeReexecutionTime int64
 	var cumulativeReexecutionFirstExecTime int64
 	var cumulativeFirstExecutionFinishTime int64
+	var cumulativeParallelReaderTime int64
 
 	for i := 0; i < b.N; i++ {
 		chainDataDir := setup.ChainDataDir(i)
@@ -419,11 +422,12 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		}
 
 		b.StopTimer()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		b.ReportMetric(float64(reexec), "reexec")
+		b.ReportMetric(float64(parallelReaderTime)/1e6, "parallelReaderTimeMs")
 		cumulativeExecTime += execTime
 		cumulativeValidationTime += validationTime
 		cumulativeCommitTime += commitTime
@@ -432,6 +436,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		cumulativeReexecutionTime += reexecutionTime
 		cumulativeReexecutionFirstExecTime += reexecutionFirstExecTime
 		cumulativeFirstExecutionFinishTime += firstExecutionFinishTime
+		cumulativeParallelReaderTime += parallelReaderTime
 		chain.Stop()
 		if chainDataDir != "" {
 			if err := os.RemoveAll(chainDataDir); err != nil {
@@ -449,12 +454,14 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	reexecutionTime := float64(0)
 	reexecutionFirstExecTime := float64(0)
 	firstExecutionFinishTime := float64(0)
+	parallelReaderTime := float64(0)
 	if b.N > 0 {
 		latencyPerOp = b.Elapsed().Nanoseconds() / int64(b.N)
 		execTime = float64(cumulativeExecTime) / float64(b.N)
 		validationTime = float64(cumulativeValidationTime) / float64(b.N)
 		commitTime = float64(cumulativeCommitTime) / float64(b.N)
 		reexecute = float64(cumulativeReexec) / float64(b.N)
+		parallelReaderTime = float64(cumulativeParallelReaderTime) / float64(b.N*cfg.NumBlocks*cfg.TxsPerBlock)
 		firstExecutionTime = float64(cumulativeFirstExecutionTime) / float64(b.N*cfg.NumBlocks*cfg.TxsPerBlock)
 		if cumulativeReexec > 0 {
 			reexecutionTime = float64(cumulativeReexecutionTime) / float64(cumulativeReexec)
@@ -479,6 +486,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		strconv.FormatFloat(reexecutionTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(reexecutionFirstExecTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(firstExecutionFinishTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(parallelReaderTime/1e6, 'f', 3, 64),
 	}); err != nil {
 		b.Fatalf("failed to write CSV row: %v", err)
 	}
@@ -635,13 +643,14 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 		b.StopTimer()
 		pprof.StopCPUProfile()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		b.ReportMetric(float64(reexec), "reexec")
 		if numBlocks > 0 && txsPerBlock > 0 {
 			b.ReportMetric(float64(firstExecutionTime)/float64(numBlocks*txsPerBlock)/1e6, "firstExecTimeMs")
+			b.ReportMetric(float64(parallelReaderTime)/float64(numBlocks*txsPerBlock)/1e6, "parallelReaderTimeMs")
 		}
 		if reexec > 0 {
 			b.ReportMetric(float64(reexecutionTime)/float64(reexec)/1e6, "reexecTimeMs")

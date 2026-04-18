@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-"""Generate microbenchmark comparison plots from benchmark_results.csv."""
+"""Generate microbenchmark comparison plots from benchmark result CSV files."""
 
 from __future__ import annotations
 
@@ -26,6 +26,13 @@ EXPECTED_COLUMNS = [
     "validate_time_ms",
     "commit_time_ms",
     "reexec",
+]
+OPTIONAL_TIMING_COLUMNS = [
+    "first_execution_time_ms",
+    "reexecution_time_ms",
+    "reexecution_first_exec_time_ms",
+    "first_execution_finish_time_ms",
+    "reader_time_ms",
 ]
 
 PRIMARY_METRIC_COLUMN = "exec_time_ms"
@@ -88,13 +95,29 @@ def load_results(csv_path: Path) -> pd.DataFrame:
         missing_str = ", ".join(missing)
         raise ValueError(f"{csv_path} is missing expected columns: {missing_str}")
 
-    frame = frame.loc[:, EXPECTED_COLUMNS].copy()
+    retained_columns = EXPECTED_COLUMNS + [
+        column for column in OPTIONAL_TIMING_COLUMNS if column in frame.columns
+    ]
+    frame = frame.loc[:, retained_columns].copy()
     frame["num_keys"] = frame["num_keys"].astype(int)
     frame["txs_per_block"] = frame["txs_per_block"].astype(int)
     frame["zipf"] = frame["zipf"].astype(float)
     frame["num_workers"] = frame["num_workers"].astype(int)
     frame["txn_state_type"] = frame["txn_state_type"].fillna("")
     frame["executor"] = frame.apply(format_executor, axis=1)
+    if {
+        "reexecution_first_exec_time_ms",
+        "reexecution_time_ms",
+    }.issubset(frame.columns):
+        frame["reexecution_speedup_vs_first_execution"] = (
+            frame["reexecution_first_exec_time_ms"] / frame["reexecution_time_ms"]
+        )
+        invalid_speedup = (
+            frame["reexecution_time_ms"].isna()
+            | (frame["reexecution_time_ms"] <= 0)
+            | frame["reexecution_first_exec_time_ms"].isna()
+        )
+        frame.loc[invalid_speedup, "reexecution_speedup_vs_first_execution"] = pd.NA
     return frame
 
 
@@ -107,23 +130,37 @@ def format_executor(row: pd.Series) -> str:
 
 
 def aggregate_results(frame: pd.DataFrame) -> pd.DataFrame:
-    grouped = (
-        frame.groupby(
-            ["num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "executor"],
-            as_index=False,
+    aggregations: dict[str, tuple[str, str]] = {
+        "samples": (PRIMARY_METRIC_COLUMN, "size"),
+        "exec_time_ms_std": (PRIMARY_METRIC_COLUMN, "std"),
+        "exec_time_ms_mean": ("exec_time_ms", "mean"),
+        "validate_time_ms_mean": ("validate_time_ms", "mean"),
+        "commit_time_ms_mean": ("commit_time_ms", "mean"),
+        "reexec_std": ("reexec", "std"),
+        "reexec_mean": ("reexec", "mean"),
+    }
+    for column in OPTIONAL_TIMING_COLUMNS:
+        if column in frame.columns:
+            aggregations[f"{column}_std"] = (column, "std")
+            aggregations[f"{column}_mean"] = (column, "mean")
+    if "reexecution_speedup_vs_first_execution" in frame.columns:
+        aggregations["reexecution_speedup_vs_first_execution_std"] = (
+            "reexecution_speedup_vs_first_execution",
+            "std",
         )
-        .agg(
-            samples=(PRIMARY_METRIC_COLUMN, "size"),
-            exec_time_ms_std=(PRIMARY_METRIC_COLUMN, "std"),
-            exec_time_ms_mean=("exec_time_ms", "mean"),
-            validate_time_ms_mean=("validate_time_ms", "mean"),
-            commit_time_ms_mean=("commit_time_ms", "mean"),
-            reexec_std=("reexec", "std"),
-            reexec_mean=("reexec", "mean"),
+        aggregations["reexecution_speedup_vs_first_execution_mean"] = (
+            "reexecution_speedup_vs_first_execution",
+            "mean",
         )
-    )
-    grouped["exec_time_ms_std"] = grouped["exec_time_ms_std"].fillna(0.0)
-    grouped["reexec_std"] = grouped["reexec_std"].fillna(0.0)
+
+    grouped = frame.groupby(
+        ["num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "executor"],
+        as_index=False,
+    ).agg(**aggregations)
+
+    std_columns = [column for column in grouped.columns if column.endswith("_std")]
+    for column in std_columns:
+        grouped[column] = grouped[column].fillna(0.0)
     return grouped
 
 
@@ -144,6 +181,22 @@ def legend_label(executor: str) -> str:
     return f"{worker_count} {worker_suffix}"
 
 
+def executor_style(executor: str) -> tuple[str, str]:
+    if executor == "serial":
+        return ("#444444", "o")
+
+    worker_str, txn_state_type = executor.split("-", 1)
+    worker_count = int(worker_str[1:])
+    color = COLOR_CYCLE[(worker_count - 1) % len(COLOR_CYCLE)]
+
+    txn_state_markers = {
+        "base": "s",
+        "delta": "^",
+    }
+    marker = txn_state_markers.get(txn_state_type, MARKERS[(worker_count - 1) % len(MARKERS)])
+    return (color, marker)
+
+
 def make_plot(
     subset: pd.DataFrame,
     x_column: str,
@@ -162,8 +215,7 @@ def make_plot(
 
     for index, executor in enumerate(executors):
         executor_rows = subset.loc[subset["executor"] == executor].sort_values(x_column)
-        color = COLOR_CYCLE[index % len(COLOR_CYCLE)]
-        marker = MARKERS[index % len(MARKERS)]
+        color, marker = executor_style(executor)
         ax.plot(
             executor_rows[x_column],
             executor_rows[y_column],
@@ -252,6 +304,27 @@ def generate_plots(aggregated: pd.DataFrame, output_dir: Path) -> list[Path]:
                     )
                     created.append(reexec_zipf_plot)
 
+                    if "reexecution_speedup_vs_first_execution_mean" in zipf_subset.columns:
+                        reexec_speedup_zipf_plot = (
+                            output_dir
+                            / f"op_{op}_keys_{num_keys}_{txn_state_type}_reexec_speedup_zipf_sweep_tpb_200.png"
+                        )
+                        make_plot(
+                            subset=zipf_subset.loc[
+                                zipf_subset["reexecution_speedup_vs_first_execution_mean"].notna()
+                            ],
+                            x_column="zipf",
+                            y_column="reexecution_speedup_vs_first_execution_mean",
+                            y_std_column="reexecution_speedup_vs_first_execution_std",
+                            x_label="Zipfian value",
+                            y_label="Reexecution speedup vs first execution (x)",
+                            title=(
+                                f"{op} | {num_keys} keys | {txn_state_type} | 200 txns/block | reexec speedup"
+                            ),
+                            output_path=reexec_speedup_zipf_plot,
+                        )
+                        created.append(reexec_speedup_zipf_plot)
+
                 txs_subset = aggregated.loc[
                     (aggregated["num_keys"] == num_keys)
                     & (aggregated["op"] == op)
@@ -293,6 +366,27 @@ def generate_plots(aggregated: pd.DataFrame, output_dir: Path) -> list[Path]:
                         output_path=reexec_txs_plot,
                     )
                     created.append(reexec_txs_plot)
+
+                    if "reexecution_speedup_vs_first_execution_mean" in txs_subset.columns:
+                        reexec_speedup_txs_plot = (
+                            output_dir
+                            / f"op_{op}_keys_{num_keys}_{txn_state_type}_reexec_speedup_txs_per_block_sweep_zipf_1_0.png"
+                        )
+                        make_plot(
+                            subset=txs_subset.loc[
+                                txs_subset["reexecution_speedup_vs_first_execution_mean"].notna()
+                            ],
+                            x_column="txs_per_block",
+                            y_column="reexecution_speedup_vs_first_execution_mean",
+                            y_std_column="reexecution_speedup_vs_first_execution_std",
+                            x_label="Transactions per block",
+                            y_label="Reexecution speedup vs first execution (x)",
+                            title=(
+                                f"{op} | {num_keys} keys | {txn_state_type} | zipf=1.0 | reexec speedup"
+                            ),
+                            output_path=reexec_speedup_txs_plot,
+                        )
+                        created.append(reexec_speedup_txs_plot)
 
     return created
 

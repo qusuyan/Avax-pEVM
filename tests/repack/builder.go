@@ -196,7 +196,7 @@ func (b *packedBlockBuilder) commitCandidate(candidate Candidate) error {
 	if candidate.receipt == nil {
 		return fmt.Errorf("candidate %s missing receipt", candidate.Tx.Hash())
 	}
-	if err := candidate.txState.CommitTxn(); err != nil {
+	if err := candidate.txState.CommitTxn(candidate.Sequence); err != nil {
 		return fmt.Errorf("commit candidate %s: %w", candidate.Tx.Hash(), err)
 	}
 	b.txs = append(b.txs, candidate.Tx)

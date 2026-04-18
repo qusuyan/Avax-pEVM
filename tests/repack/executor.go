@@ -46,7 +46,7 @@ func (e *Executor) ObserveCandidate(
 	}
 
 	signer := types.MakeSigner(e.bc.Config(), header.Number, header.Time)
-	txState := parallel.NewDeltaTxnState(blockState, tx.Hash(), int(sequence), 0, 0)
+	txState := parallel.NewDeltaTxnState(blockState, tx.Hash(), int(sequence), 0, parallel.ERROR_VERSION)
 	receipt, err := e.execute(uint(txIndex), evm, header, txState, usedGas, tx, signer)
 	if err != nil {
 		return Candidate{}, fmt.Errorf("execute tx %s for metadata: %w", tx.Hash(), err)

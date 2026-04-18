@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft. This document captures the current design for task 1 only: a deterministic EVM for executing the transactions in a fixed block. It does not yet cover the full block-construction algorithm from a transaction set.
+Done. This document captures the finished core design for task 1: a deterministic EVM for executing the transactions in a fixed block. It does not cover the full block-construction algorithm from a transaction set.
 
 ## Goal
 
@@ -29,7 +29,6 @@ This design does not yet cover:
 
 - the new algorithm that turns a transaction set into a chain of blocks
 - the final per-worker gas admission model for block construction
-- replacing the existing non-MVCC block state
 
 ## High-Level Model
 
@@ -161,17 +160,6 @@ The driver should be responsible for:
 
 This keeps version ownership in exactly one place. The driver should not invent snapshot or commit versions on its own, because doing so spreads deterministic ordering logic across two layers.
 
-### Current Phase-2 Implementation Note
-
-The long-term target remains worker-gas-based version assignment.
-
-However, until the full worker gas clock and scheduling rules are wired through end-to-end, phase 2 should still keep the ownership boundary above:
-
-- the executor assigns versions
-- the driver consumes them
-
-In the current implementation, that means the executor may temporarily assign versions from a monotonic committed-gas frontier that is globally ordered by canonical commit order. This preserves MVCC append ordering while keeping the API and responsibility split aligned with the eventual worker-clock design.
-
 ### Start Version
 
 When a worker is allowed to schedule a transaction execution task:
@@ -270,13 +258,7 @@ This retry behavior is deterministic because both visibility and scheduling are 
 
 ## Block State Design
 
-### Existing State
-
-The current block state should remain unchanged.
-
-### New State
-
-Add a new MVCC block-state implementation alongside the current implementation.
+Use an MVCC block-state implementation.
 
 The new implementation must support:
 
@@ -407,8 +389,8 @@ This prevents races where one worker makes a validation task available at the sa
 For task 1, the driver should support:
 
 - worker-scoped gas clock sampling
-- `startVersion` assignment
-- `commitVersion` assignment
+- executor-provided `startVersion` consumption
+- executor-provided `commitVersion` consumption
 - deterministic interaction with the MVCC block state
 - atomic enable-and-handoff of validation+commit tasks
 
@@ -432,7 +414,7 @@ This project is intended to keep both:
 - the existing OCC path
 - the new deterministic MVCC path described in this document
 
-The deterministic work should therefore be added alongside the current implementation rather than replacing it.
+The deterministic work should therefore be added alongside the current implementation so the two approaches can be compared directly.
 
 ### Phase 1: Add MVCC Block State
 

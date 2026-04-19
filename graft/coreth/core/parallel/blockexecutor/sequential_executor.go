@@ -13,8 +13,8 @@ type SequentialExecutor struct {
 	core *executorCore
 }
 
-func NewSequentialExecutor(runtime *Runtime) (*SequentialExecutor, error) {
-	core, err := newExecutorCore(runtime, 1)
+func newSequentialExecutor(runtime *Runtime) (*SequentialExecutor, error) {
+	core, err := newExecutorCore(runtime, 1, newSharedGasAdmission(runtime.BlockGasLimit))
 	if err != nil {
 		return nil, err
 	}

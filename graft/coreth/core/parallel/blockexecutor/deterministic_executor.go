@@ -36,12 +36,12 @@ type DeterministicExecutor struct {
 	txExecData  []slotData
 }
 
-func NewDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicExecutor, error) {
+func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicExecutor, error) {
 	workers := cfg.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
-	core, err := newExecutorCore(runtimeCfg, workers)
+	core, err := newExecutorCore(runtimeCfg, workers, newPerWorkerGasAdmission(workers, runtimeCfg.BlockGasLimit))
 	if err != nil {
 		return nil, err
 	}

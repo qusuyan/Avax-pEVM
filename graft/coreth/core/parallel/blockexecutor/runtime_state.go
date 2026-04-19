@@ -26,6 +26,87 @@ type txExecutionData struct {
 	workerID int
 }
 
+type gasAdmission interface {
+	RemainingGas(workerID int) (uint64, error)
+	ConsumeGas(workerID int, gasUsed uint64) (uint64, error)
+}
+
+type sharedGasAdmission struct {
+	remaining atomic.Uint64
+}
+
+func newSharedGasAdmission(initialGas uint64) *sharedGasAdmission {
+	admission := &sharedGasAdmission{}
+	admission.remaining.Store(initialGas)
+	return admission
+}
+
+func (g *sharedGasAdmission) RemainingGas(_ int) (uint64, error) {
+	return g.remaining.Load(), nil
+}
+
+func (g *sharedGasAdmission) ConsumeGas(_ int, gasUsed uint64) (uint64, error) {
+	for {
+		remaining := g.remaining.Load()
+		if gasUsed > remaining {
+			return 0, fmt.Errorf("gas limit reached")
+		}
+		remainingAfter := remaining - gasUsed
+		if g.remaining.CompareAndSwap(remaining, remainingAfter) {
+			return remainingAfter, nil
+		}
+	}
+}
+
+type perWorkerGasAdmission struct {
+	remaining []atomic.Uint64
+}
+
+func newPerWorkerGasAdmission(workerCount int, initialGas uint64) *perWorkerGasAdmission {
+	if workerCount <= 0 {
+		workerCount = 1
+	}
+	admission := &perWorkerGasAdmission{
+		remaining: make([]atomic.Uint64, workerCount),
+	}
+	for i := range admission.remaining {
+		admission.remaining[i].Store(initialGas)
+	}
+	return admission
+}
+
+func (g *perWorkerGasAdmission) RemainingGas(workerID int) (uint64, error) {
+	slot, err := g.slot(workerID)
+	if err != nil {
+		return 0, err
+	}
+	return slot.Load(), nil
+}
+
+func (g *perWorkerGasAdmission) ConsumeGas(workerID int, gasUsed uint64) (uint64, error) {
+	slot, err := g.slot(workerID)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		remaining := slot.Load()
+		if gasUsed > remaining {
+			return 0, fmt.Errorf("gas limit reached")
+		}
+		remainingAfter := remaining - gasUsed
+		if slot.CompareAndSwap(remaining, remainingAfter) {
+			return remainingAfter, nil
+		}
+	}
+}
+
+func (g *perWorkerGasAdmission) slot(workerID int) (*atomic.Uint64, error) {
+	if workerID < 0 || workerID >= len(g.remaining) {
+		return nil, fmt.Errorf("worker ID %d out of range [0,%d)", workerID, len(g.remaining))
+	}
+	return &g.remaining[workerID], nil
+}
+
 type executorCore struct {
 	runtime         *Runtime
 	txs             types.Transactions
@@ -33,13 +114,11 @@ type executorCore struct {
 	evmByWorker     []*vm.EVM
 	txStatePool     sync.Pool
 	initialGasLimit uint64
-	remainingGas    atomic.Uint64
+	gasAdmission    gasAdmission
+	cumulativeGas   atomic.Uint64
 }
 
-func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error) {
-	if runtimeCfg == nil {
-		return nil, fmt.Errorf("nil runtime")
-	}
+func newExecutorCore(runtimeCfg *Runtime, workerCount int, gasAdmission gasAdmission) (*executorCore, error) {
 	if runtimeCfg.BlockState == nil {
 		return nil, fmt.Errorf("nil block state")
 	}
@@ -61,6 +140,9 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 	if runtimeCfg.WriteBack == nil {
 		return nil, fmt.Errorf("nil writeback callback")
 	}
+	if gasAdmission == nil {
+		return nil, fmt.Errorf("nil gas admission controller")
+	}
 
 	normalizedWorkers := workerCount
 	if normalizedWorkers <= 0 {
@@ -76,6 +158,7 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 		plans:           make([]txPlan, len(runtimeCfg.Txs)),
 		evmByWorker:     make([]*vm.EVM, normalizedWorkers),
 		initialGasLimit: runtimeCfg.BlockGasLimit,
+		gasAdmission:    gasAdmission,
 	}
 	for i := range runtimeCfg.Txs {
 		core.plans[i].tx = runtimeCfg.Txs[i]
@@ -86,7 +169,6 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 	if err := core.initWorkerEVMs(); err != nil {
 		return nil, err
 	}
-	core.remainingGas.Store(runtimeCfg.BlockGasLimit)
 	return core, nil
 }
 
@@ -123,7 +205,12 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 	tx := c.txs[txIndex]
 	txState := c.acquireTxnState()
 	txState.Reset(c.runtime.BlockState, tx.Hash(), txIndex, workerID, snapshotVersion)
-	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, c.remainingGas.Load())
+	remainingGas, err := c.remainingGas(workerID)
+	if err != nil {
+		c.releaseTxnState(txState)
+		return nil, err
+	}
+	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
 	if err != nil {
 		c.releaseTxnState(txState)
 		return nil, err
@@ -159,17 +246,21 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 		return &TxResult{Err: data.exec.Err}, nil
 	}
 	txGasLimit := c.txs[txIndex].Gas()
-	if txGasLimit > c.remainingGas.Load() {
-		return nil, fmt.Errorf("gas limit reached")
-	}
-	remainingAfter, err := c.consumeGas(data.exec.GasUsed)
+	remainingGas, err := c.remainingGas(data.workerID)
 	if err != nil {
 		return nil, err
 	}
+	if txGasLimit > remainingGas {
+		return nil, fmt.Errorf("gas limit reached")
+	}
+	if _, err := c.consumeGas(data.workerID, data.exec.GasUsed); err != nil {
+		return nil, err
+	}
+	cumulativeGasUsed := c.cumulativeGas.Add(data.exec.GasUsed)
 	if err := data.txState.CommitTxn(version); err != nil {
 		return nil, err
 	}
-	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, c.initialGasLimit-remainingAfter)
+	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, cumulativeGasUsed)
 	return &TxResult{Receipt: receipt}, nil
 }
 
@@ -233,15 +324,26 @@ func (c *executorCore) workerGasConsumed(workerID int) (uint64, error) {
 	return evm.TopLevelGasConsumed(), nil
 }
 
-func (c *executorCore) consumeGas(gasUsed uint64) (uint64, error) {
-	for {
-		remaining := c.remainingGas.Load()
-		if gasUsed > remaining {
-			return 0, fmt.Errorf("gas limit reached")
-		}
-		remainingAfter := remaining - gasUsed
-		if c.remainingGas.CompareAndSwap(remaining, remainingAfter) {
-			return remainingAfter, nil
-		}
+func (c *executorCore) remainingGas(workerID int) (uint64, error) {
+	return c.gasAdmission.RemainingGas(workerID)
+}
+
+func (c *executorCore) remainingGasFromContext(ctx context.Context) (uint64, error) {
+	workerID, ok := WorkerIDFromContext(ctx)
+	if !ok {
+		return 0, fmt.Errorf("worker ID missing from context")
 	}
+	return c.remainingGas(workerID)
+}
+
+func (c *executorCore) consumeGas(workerID int, gasUsed uint64) (uint64, error) {
+	return c.gasAdmission.ConsumeGas(workerID, gasUsed)
+}
+
+func (c *executorCore) consumeGasFromContext(ctx context.Context, gasUsed uint64) (uint64, error) {
+	workerID, ok := WorkerIDFromContext(ctx)
+	if !ok {
+		return 0, fmt.Errorf("worker ID missing from context")
+	}
+	return c.consumeGas(workerID, gasUsed)
 }

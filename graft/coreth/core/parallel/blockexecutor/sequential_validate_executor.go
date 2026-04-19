@@ -38,12 +38,12 @@ type SequentialValidateExecutor struct {
 	slotData  []slotData
 }
 
-func NewSequentialValidateExecutor(cfg Config, runtimeCfg *Runtime) (*SequentialValidateExecutor, error) {
+func newSequentialValidateExecutor(cfg Config, runtimeCfg *Runtime) (*SequentialValidateExecutor, error) {
 	workers := cfg.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
-	core, err := newExecutorCore(runtimeCfg, workers)
+	core, err := newExecutorCore(runtimeCfg, workers, newSharedGasAdmission(runtimeCfg.BlockGasLimit))
 	if err != nil {
 		return nil, err
 	}

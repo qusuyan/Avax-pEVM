@@ -49,7 +49,10 @@ func NewSequentialExecutorFactory(_ Config, b Builder) (Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialExecutor(r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newSequentialExecutor(r)
 }
 
 func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, error) {
@@ -57,7 +60,10 @@ func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, erro
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialValidateExecutor(cfg, r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newSequentialValidateExecutor(cfg, r)
 }
 
 func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
@@ -65,7 +71,10 @@ func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, 
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialValidateExecutor(cfg, r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newSequentialValidateExecutor(cfg, r)
 }
 
 func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
@@ -73,7 +82,10 @@ func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error
 	if err != nil {
 		return nil, err
 	}
-	return NewDeterministicExecutor(cfg, r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newDeterministicExecutor(cfg, r)
 }
 
 func FactoryByType(executorType string) Factory {

@@ -97,6 +97,14 @@ var (
 			"parallel-execution-type": "sequential-validate",
 			"parallel-txn-state-type": "delta"
 		}`,
+		"parallel-deterministic-mvcc-base": `{
+			"parallel-execution-type": "deterministic-mvcc",
+			"parallel-txn-state-type": "base"
+		}`,
+		"parallel-deterministic-mvcc-delta": `{
+			"parallel-execution-type": "deterministic-mvcc",
+			"parallel-txn-state-type": "delta"
+		}`,
 	}
 
 	configNameArg  string
@@ -151,7 +159,7 @@ func init() {
 	predefinedConfigKeys := slices.Collect(maps.Keys(predefinedConfigs))
 	slices.Sort(predefinedConfigKeys)
 	predefinedConfigOptionsStr := fmt.Sprintf("[%s]", strings.Join(predefinedConfigKeys, ", "))
-	flag.StringVar(&configNameArg, configKey, defaultConfigKey, fmt.Sprintf("Specifies the predefined config to use for the VM. Options include %s. Multiple presets can be composed with '+', for example firewood+parallel-sequential-validate-delta.", predefinedConfigOptionsStr))
+	flag.StringVar(&configNameArg, configKey, defaultConfigKey, fmt.Sprintf("Specifies the predefined config to use for the VM. Options include %s. Multiple presets can be composed with '+', for example firewood+parallel-deterministic-mvcc-delta.", predefinedConfigOptionsStr))
 	flag.StringVar(&runnerTypeArg, "runner", "dev", "Type/label of the runner executing this test. Added as a metric label and to the benchmark name for grouping results.")
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")

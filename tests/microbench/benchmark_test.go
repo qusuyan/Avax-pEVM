@@ -39,6 +39,7 @@ const (
 
 type executorCase struct {
 	name         string
+	executorType string
 	workers      int
 	txnStateType string
 }
@@ -69,24 +70,26 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// BenchmarkParallelEVM measures parallel vs serial EVM execution across a
-// matrix of conflict scenarios. Each b.N iteration creates a fresh chain,
-// inserts the deploy block (outside the timer), then inserts NumBlocks
-// benchmark blocks (inside the timer), so deployment overhead is excluded.
+// BenchmarkParallelEVM measures serial, OCC, and deterministic-MVCC EVM
+// execution across a matrix of conflict scenarios. Each b.N iteration creates
+// a fresh chain, inserts the deploy block outside the timer, then inserts
+// NumBlocks benchmark blocks inside the timer so deployment overhead is
+// excluded.
 //
 // Sub-benchmark naming:
 //
-//	BenchmarkParallelEVM/{executor}/op_{op}/contracts_{c}/zipf_{z}/keys_{k}/keyspertx_{kpt}
+//	BenchmarkParallelEVM/{executor}/numkeys_{k}/txperblock_{tpb}/zipf_{z}/op_{op}
 //
 // Sweep axes:
-//   - executor:     serial, parallel_w2, parallel_w4, parallel_w6, parallel_w8
-//   - operation:    write (WriteOnly), rw (ReadWrite)
-//   - zipfS:        0.0, 0.5, 0.8, 1.0 (0=uniform; 1=skew toward contract 0)
-//   - numKeys:      1, 10, 100   		(keys available per contract)
-//   - keysPerTx:    1, 5      			(keys accessed per transaction)
-//   - txsPerBlock:  20, 60, 100		(transactions per block; higher = more opportunity for parallelism)
+//   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta},
+//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta}
+//   - operation: read (ReadOnly), write (WriteOnly)
+//   - zipfS: 0.0, 0.5, 1.0, 1.5, 2.0
+//   - numKeys: 1, 1000
+//   - txsPerBlock: 20, 60, 100, 200, 300
 //
-// Fixed: TxsPerBlock=20, NumBlocks=5.
+// Fixed per scenario: NumContracts=10000, KeysPerTx=5, NumBlocks=200,
+// StateScheme=Firewood.
 func BenchmarkParallelEVM(b *testing.B) {
 	if encoded := os.Getenv(microbenchScenarioEnv); encoded != "" {
 		runSingleScenarioBenchmark(b, encoded)
@@ -110,7 +113,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"num_keys", "txs_per_block", "zipf", "op", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec", "first_execution_time_ms", "reexecution_time_ms", "reexecution_first_exec_time_ms", "first_execution_finish_time_ms"}
+	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec", "first_execution_time_ms", "reexecution_time_ms", "reexecution_first_exec_time_ms", "first_execution_finish_time_ms", "parallel_reader_time_ms"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
@@ -125,17 +128,27 @@ func BenchmarkParallelEVM(b *testing.B) {
 
 func buildBenchmarkScenarios() []benchmarkScenario {
 	executors := []executorCase{
-		{"serial", 0, ""}, // serial execution with default (serial) txn state
-		{"parallel_w1_base", 1, parallel.TxnStateTypeBase},
-		{"parallel_w1_delta", 1, parallel.TxnStateTypeDelta},
-		{"parallel_w2_base", 2, parallel.TxnStateTypeBase},
-		{"parallel_w2_delta", 2, parallel.TxnStateTypeDelta},
-		{"parallel_w4_base", 4, parallel.TxnStateTypeBase},
-		{"parallel_w4_delta", 4, parallel.TxnStateTypeDelta},
-		{"parallel_w6_base", 6, parallel.TxnStateTypeBase},
-		{"parallel_w6_delta", 6, parallel.TxnStateTypeDelta},
-		{"parallel_w8_base", 8, parallel.TxnStateTypeBase},
-		{"parallel_w8_delta", 8, parallel.TxnStateTypeDelta},
+		{name: blockexecutor.ExecutorTypeSequential, executorType: blockexecutor.ExecutorTypeSequential, workers: 0, txnStateType: ""},
+		{name: "sequential-validate_w1_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: parallel.TxnStateTypeBase},
+		{name: "sequential-validate_w1_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w1_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: parallel.TxnStateTypeBase},
+		{name: "deterministic-mvcc_w1_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w2_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: parallel.TxnStateTypeBase},
+		{name: "sequential-validate_w2_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w2_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: parallel.TxnStateTypeBase},
+		{name: "deterministic-mvcc_w2_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w4_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: parallel.TxnStateTypeBase},
+		{name: "sequential-validate_w4_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w4_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: parallel.TxnStateTypeBase},
+		{name: "deterministic-mvcc_w4_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w6_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: parallel.TxnStateTypeBase},
+		{name: "sequential-validate_w6_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w6_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: parallel.TxnStateTypeBase},
+		{name: "deterministic-mvcc_w6_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w8_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: parallel.TxnStateTypeBase},
+		{name: "sequential-validate_w8_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w8_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: parallel.TxnStateTypeBase},
+		{name: "deterministic-mvcc_w8_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: parallel.TxnStateTypeDelta},
 	}
 
 	operations := []opCase{
@@ -172,6 +185,7 @@ func buildBenchmarkScenarios() []benchmarkScenario {
 					for _, exec := range executors {
 						cfg := baseCfg
 						cfg.NumWorkers = exec.workers
+						cfg.ExecutorType = exec.executorType
 						cfg.TxnStateType = exec.txnStateType
 						scenarios = append(scenarios, benchmarkScenario{
 							Name:   exec.name + "/" + scenarioName,
@@ -475,6 +489,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		strconv.Itoa(cfg.TxsPerBlock),
 		strconv.FormatFloat(cfg.ZipfS, 'f', 1, 64),
 		opName,
+		cfg.executorType(),
 		strconv.Itoa(cfg.NumWorkers),
 		cfg.TxnStateType,
 		strconv.FormatInt(latencyPerOp, 10),
@@ -671,8 +686,17 @@ func buildVMConfig(cfg Config) vm.Config {
 	if cfg.NumWorkers == 0 {
 		return vm.Config{} // default serial executor
 	}
+	var executorFactory blockexecutor.Factory
+	switch cfg.executorType() {
+	case blockexecutor.ExecutorTypeSequentialValidate:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory)
+	case blockexecutor.ExecutorTypeDeterministicMVCC:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory)
+	default:
+		panic(fmt.Sprintf("unsupported benchmark executor type %q", cfg.executorType()))
+	}
 	return vm.Config{
-		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory),
+		ParallelExecutionType:    executorFactory,
 		ParallelExecutionWorkers: cfg.NumWorkers,
 		ParallelTxnStateType:     parallel.TxnStateFactoryByType(cfg.TxnStateType),
 	}

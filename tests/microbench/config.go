@@ -1,5 +1,7 @@
 package microbench
 
+import "github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
+
 // defaultGasLimit is the genesis block gas limit. Cortina hard-caps the
 // actual block gas limit at 15_000_000 regardless of this value.
 const defaultGasLimit = 300_000_000
@@ -61,6 +63,10 @@ type Config struct {
 	// NumWorkers is the number of parallel execution workers (0 = serial).
 	NumWorkers int
 
+	// ExecutorType selects the executor implementation used when NumWorkers > 0.
+	// If empty, benchmarks default to the existing OCC executor.
+	ExecutorType string
+
 	// TxnStateType selects the type of speculative txn state used by parallel executors.
 	TxnStateType string
 
@@ -82,4 +88,14 @@ func (c Config) gasLimit() uint64 {
 		return defaultGasLimit
 	}
 	return c.GasLimit
+}
+
+func (c Config) executorType() string {
+	if c.NumWorkers == 0 {
+		return blockexecutor.ExecutorTypeSequential
+	}
+	if c.ExecutorType == "" {
+		return blockexecutor.ExecutorTypeSequentialValidate
+	}
+	return c.ExecutorType
 }

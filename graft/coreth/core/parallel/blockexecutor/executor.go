@@ -117,9 +117,24 @@ func (e *TxIndexedError) Error() string {
 
 func (e *TxIndexedError) Unwrap() error { return e.Err }
 
-type slotState struct {
-	state atomic.Uint64
-	_     [7]uint64 // padding to avoid false sharing
+// slotMeta stores per-transaction scheduler state.
+//
+// The same struct is shared by both schedulers, but the invariants are
+// executor-specific:
+//   - sequential-validate primarily treats state as a ready/claimed/idle marker
+//   - deterministic additionally requires the packed completion positions below
+//     to be published before state transitions that expose the slot to peers
+//
+// In the deterministic executor:
+//   - execCompletionPos stores the packed (workerGas, workerID) position at which
+//     execution finished
+//   - commitCompletionPos stores the packed (workerGas, workerID) position at
+//     which validation/commit finished
+type slotMeta struct {
+	state               atomic.Uint64
+	execCompletionPos   atomic.Uint64
+	commitCompletionPos atomic.Uint64
+	_                   [5]uint64 // padding to avoid false sharing
 }
 
 type slotData struct {

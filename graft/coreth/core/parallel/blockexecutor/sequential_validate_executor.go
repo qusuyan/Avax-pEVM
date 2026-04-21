@@ -16,6 +16,7 @@ const (
 	slotIdle uint64 = iota
 	slotReady
 	slotClaimed
+	slotCommitted
 )
 
 type slotDurations struct {
@@ -32,10 +33,10 @@ type slotDurations struct {
 // 3) strictly sequential validation/commit by tx index
 // 4) direct re-execute+commit on validation failure
 type SequentialValidateExecutor struct {
-	cfg       Config
-	core      *executorCore
-	slotState []slotState
-	slotData  []slotData
+	cfg      Config
+	core     *executorCore
+	slotMeta []slotMeta
+	slotData []slotData
 }
 
 func newSequentialValidateExecutor(cfg Config, runtimeCfg *Runtime) (*SequentialValidateExecutor, error) {
@@ -48,10 +49,10 @@ func newSequentialValidateExecutor(cfg Config, runtimeCfg *Runtime) (*Sequential
 		return nil, err
 	}
 	return &SequentialValidateExecutor{
-		cfg:       cfg,
-		core:      core,
-		slotState: make([]slotState, core.txCount()),
-		slotData:  make([]slotData, core.txCount()),
+		cfg:      cfg,
+		core:     core,
+		slotMeta: make([]slotMeta, core.txCount()),
+		slotData: make([]slotData, core.txCount()),
 	}, nil
 }
 
@@ -97,57 +98,57 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 				storeErr(err)
 				return
 			}
-			committed := int(nextValidateToCommit.Load())
-			if committed >= txCount {
+			nextToValidate := int(nextValidateToCommit.Load())
+			if nextToValidate >= txCount {
 				return
 			}
 
-			if e.slotState[committed].state.CompareAndSwap(slotReady, slotClaimed) {
-				data := e.slotData[committed].data.Load()
-				commitVersion := uint64(committed)<<32 | uint64(1) // nonce=TxnID+1 for parallel execution
-				valid, err := e.core.validateTx(workerCtx, committed, data, workerID, parallel.ObjectVersion(commitVersion))
+			if e.slotMeta[nextToValidate].state.CompareAndSwap(slotReady, slotClaimed) {
+				data := e.slotData[nextToValidate].data.Load()
+				commitVersion := uint64(nextToValidate)<<32 | uint64(1) // low bits reserve a fixed non-zero commit slot for validation
+				valid, err := e.core.validateTx(workerCtx, nextToValidate, data, workerID, parallel.ObjectVersion(commitVersion))
 				if err != nil {
-					storeErr(&TxIndexedError{Index: committed, Err: err})
+					storeErr(&TxIndexedError{Index: nextToValidate, Err: err})
 					return
 				}
 				if valid {
-					result, err := e.core.commitTx(committed, data, commitVersion)
-					e.slotData[committed].data.Store(nil)
-					e.slotState[committed].state.Store(slotIdle)
+					result, err := e.core.commitTx(nextToValidate, data, commitVersion)
+					e.slotData[nextToValidate].data.Store(nil)
+					e.slotMeta[nextToValidate].state.Store(slotIdle)
 					e.core.releaseExecutionData(data)
 					if err != nil {
-						storeErr(&TxIndexedError{Index: committed, Err: err})
+						storeErr(&TxIndexedError{Index: nextToValidate, Err: err})
 						return
 					}
 					if result.Err != nil {
-						storeErr(&TxIndexedError{Index: committed, Err: result.Err})
+						storeErr(&TxIndexedError{Index: nextToValidate, Err: result.Err})
 						return
 					}
-					receipts[committed] = result.Receipt
+					receipts[nextToValidate] = result.Receipt
 				} else {
 					start := time.Now()
-					reexecData, err := e.core.executeTx(workerCtx, workerID, committed, parallel.ERROR_VERSION)
+					reexecData, err := e.core.executeTx(workerCtx, workerID, nextToValidate, parallel.ERROR_VERSION)
 					if err != nil {
-						storeErr(&TxIndexedError{Index: committed, Err: err})
+						storeErr(&TxIndexedError{Index: nextToValidate, Err: err})
 						return
 					}
-					old := e.slotData[committed].data.Swap(reexecData)
+					old := e.slotData[nextToValidate].data.Swap(reexecData)
 					e.core.releaseExecutionData(old)
-					durations[committed].reExecution = time.Since(start)
-					durations[committed].reExecCount = 1
-					result, err := e.core.commitTx(committed, reexecData, commitVersion)
-					e.slotData[committed].data.Store(nil)
-					e.slotState[committed].state.Store(slotIdle)
+					durations[nextToValidate].reExecution = time.Since(start)
+					durations[nextToValidate].reExecCount = 1
+					result, err := e.core.commitTx(nextToValidate, reexecData, commitVersion)
+					e.slotData[nextToValidate].data.Store(nil)
+					e.slotMeta[nextToValidate].state.Store(slotIdle)
 					e.core.releaseExecutionData(reexecData)
 					if err != nil {
-						storeErr(&TxIndexedError{Index: committed, Err: err})
+						storeErr(&TxIndexedError{Index: nextToValidate, Err: err})
 						return
 					}
 					if result.Err != nil {
-						storeErr(&TxIndexedError{Index: committed, Err: result.Err})
+						storeErr(&TxIndexedError{Index: nextToValidate, Err: result.Err})
 						return
 					}
-					receipts[committed] = result.Receipt
+					receipts[nextToValidate] = result.Receipt
 				}
 				nextValidateToCommit.Add(1)
 				continue
@@ -169,7 +170,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 			durations[i].firstExecution = time.Since(start)
 			durations[i].firstExecutionFinish = time.Since(blockStart)
 			e.slotData[i].data.Store(data)
-			e.slotState[i].state.Store(slotReady)
+			e.slotMeta[i].state.Store(slotReady)
 		}
 	}
 

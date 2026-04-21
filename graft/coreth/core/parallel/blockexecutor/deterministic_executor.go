@@ -12,7 +12,8 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 )
 
-const deterministicVersionIndexShift = 32
+const deterministicVersionIndexShift = 16
+const deterministicVersionIndexLimit = 1 << deterministicVersionIndexShift
 
 func startVersionForWorkerGas(workerGas uint64) parallel.ObjectVersion {
 	return parallel.ObjectVersion(workerGas << deterministicVersionIndexShift)
@@ -22,18 +23,33 @@ func commitVersionForWorkerGas(workerGas uint64, txIndex int) parallel.ObjectVer
 	return parallel.ObjectVersion(workerGas<<deterministicVersionIndexShift | uint64(txIndex+1))
 }
 
-func workerGasFromVersion(version parallel.ObjectVersion) uint64 {
-	return uint64(version) >> deterministicVersionIndexShift
+func workerPositionForGas(workerGas uint64, workerID int) uint64 {
+	return workerGas<<deterministicVersionIndexShift | uint64(workerID)
+}
+
+type deterministicTask uint8
+
+const (
+	deterministicTaskNone deterministicTask = iota
+	deterministicTaskExecute
+	deterministicTaskValidate
+)
+
+type deterministicClaim struct {
+	task         deterministicTask
+	txIndex      int
+	startVersion parallel.ObjectVersion
+	data         *txExecutionData
 }
 
 // DeterministicExecutor implements the deterministic MVCC scheduler described
 // in the design doc. It keeps the existing sequential-validation executor
 // intact as a separate research path.
 type DeterministicExecutor struct {
-	cfg         Config
-	core        *executorCore
-	txExecState []slotState
-	txExecData  []slotData
+	cfg        Config
+	core       *executorCore
+	txMeta     []slotMeta
+	txExecData []slotData
 }
 
 func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicExecutor, error) {
@@ -41,15 +57,21 @@ func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicEx
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
+	if workers >= deterministicVersionIndexLimit {
+		return nil, fmt.Errorf("worker count %d exceeds deterministic packing limit %d", workers, deterministicVersionIndexLimit)
+	}
+	if len(runtimeCfg.Txs) >= deterministicVersionIndexLimit {
+		return nil, fmt.Errorf("tx count %d exceeds deterministic packing limit %d", len(runtimeCfg.Txs), deterministicVersionIndexLimit)
+	}
 	core, err := newExecutorCore(runtimeCfg, workers, newPerWorkerGasAdmission(workers, runtimeCfg.BlockGasLimit))
 	if err != nil {
 		return nil, err
 	}
 	return &DeterministicExecutor{
-		cfg:         cfg,
-		core:        core,
-		txExecState: make([]slotState, core.txCount()),
-		txExecData:  make([]slotData, core.txCount()),
+		cfg:        cfg,
+		core:       core,
+		txMeta:     make([]slotMeta, core.txCount()),
+		txExecData: make([]slotData, core.txCount()),
 	}, nil
 }
 
@@ -64,12 +86,11 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	}
 
 	var (
-		nextExecToIssue      atomic.Uint64
-		nextValidateToCommit atomic.Uint64
-		runErr               atomic.Pointer[error]
-		stop                 atomic.Bool
-		wg                   sync.WaitGroup
-		workerDone           = make([]atomic.Bool, workers)
+		nextExecToIssue atomic.Uint64
+		runErr          atomic.Pointer[error]
+		stop            atomic.Bool
+		wg              sync.WaitGroup
+		workerDone      = make([]atomic.Bool, workers)
 	)
 
 	receipts := make(types.Receipts, txCount)
@@ -80,6 +101,10 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		if err == nil {
 			return
 		}
+		// After the first fatal error we only preserve that triggering error and
+		// signal all workers to stop. The executor does not try to keep
+		// speculative slot state meaningful after failure, as long as shutdown is
+		// coordinated and the original error is returned.
 		errCopy := err
 		runErr.CompareAndSwap(nil, &errCopy)
 		stop.Store(true)
@@ -91,41 +116,35 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 			workerDone[workerID].Store(true)
 		}()
 		workerCtx := WithWorkerID(ctx, workerID)
-		for {
-			ok, err := e.waitForWorkerTurn(ctx, workerID, &stop, &nextValidateToCommit, workerDone)
-			if err != nil {
-				storeErr(err)
-				return
-			}
-			if !ok {
-				return
-			}
-			issued, startVersion, err := e.claimExecutionTask(workerID, &nextExecToIssue)
-			if err != nil {
-				storeErr(err)
-				return
-			}
-			if issued < 0 {
-				return
-			}
-			start := time.Now()
-			data, err := e.core.executeTx(workerCtx, workerID, issued, startVersion)
-			if err != nil {
-				storeErr(&TxIndexedError{Index: issued, Err: err})
-				return
-			}
-			durations[issued].firstExecution = time.Since(start)
-			durations[issued].firstExecutionFinish = time.Since(blockStart)
-			e.txExecData[issued].data.Store(data)
+		previousTask := deterministicTaskNone
+		previousTx := -1
 
-			if nextValidateToCommit.Load() == uint64(issued) {
-				if err := e.runValidationChain(workerCtx, workerID, issued, data, &stop, &nextValidateToCommit, workerDone, receipts, durations); err != nil {
+		for {
+			claim, err := e.acquireNextTask(ctx, workerID, previousTask, previousTx, &stop, &nextExecToIssue, workerDone)
+			if err != nil {
+				storeErr(err)
+				return
+			}
+			switch claim.task {
+			case deterministicTaskNone:
+				return
+			case deterministicTaskValidate:
+				err := e.runValidationTask(workerCtx, workerID, claim.txIndex, claim.data, receipts, durations)
+				if err != nil {
 					storeErr(err)
 					return
 				}
-				continue
+				previousTask = deterministicTaskValidate
+				previousTx = claim.txIndex
+			case deterministicTaskExecute:
+				err := e.runExecutionTask(workerCtx, workerID, claim.txIndex, claim.startVersion, durations, blockStart)
+				if err != nil {
+					storeErr(err)
+					return
+				}
+				previousTask = deterministicTaskExecute
+				previousTx = claim.txIndex
 			}
-			e.txExecState[issued].state.Store(slotReady)
 		}
 	}
 
@@ -138,8 +157,14 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	if err := runErr.Load(); err != nil {
 		return RunResult{}, *err
 	}
-	if got := int(nextValidateToCommit.Load()); got != txCount {
-		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", got, txCount)
+	committed := 0
+	for i := 0; i < txCount; i++ {
+		if e.txMeta[i].state.Load() == slotCommitted {
+			committed++
+		}
+	}
+	if committed != txCount {
+		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", committed, txCount)
 	}
 	if err := e.core.writeBack(); err != nil {
 		return RunResult{}, err
@@ -165,52 +190,107 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	}, nil
 }
 
-func (e *DeterministicExecutor) waitForWorkerTurn(ctx context.Context, workerID int, stop *atomic.Bool, nextValidateToCommit *atomic.Uint64, workerDone []atomic.Bool) (bool, error) {
-	for {
-		if stop.Load() {
-			return false, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if int(nextValidateToCommit.Load()) >= e.core.txCount() {
-			return false, nil
-		}
-		ok, err := e.workerCanSchedule(workerID, workerDone)
-		if err != nil {
-			return false, err
-		}
-		if ok {
-			return true, nil
-		}
-		runtime.Gosched()
-	}
-}
-
-func (e *DeterministicExecutor) waitForValidationTurn(ctx context.Context, workerID int, stop *atomic.Bool, workerDone []atomic.Bool) (bool, error) {
-	for {
-		if stop.Load() {
-			return false, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		ok, err := e.workerCanSchedule(workerID, workerDone)
-		if err != nil {
-			return false, err
-		}
-		if ok {
-			return true, nil
-		}
-		runtime.Gosched()
-	}
-}
-
-func (e *DeterministicExecutor) workerCanSchedule(workerID int, workerDone []atomic.Bool) (bool, error) {
+func (e *DeterministicExecutor) acquireNextTask(
+	ctx context.Context,
+	workerID int,
+	previousTask deterministicTask,
+	previousTx int,
+	stop *atomic.Bool,
+	nextExecToIssue *atomic.Uint64,
+	workerDone []atomic.Bool,
+) (deterministicClaim, error) {
 	selfGas, err := e.core.workerGasConsumed(workerID)
 	if err != nil {
-		return false, err
+		return deterministicClaim{}, err
 	}
+	currentPosition := workerPositionForGas(selfGas, workerID)
+
+	for {
+		if stop.Load() {
+			return deterministicClaim{task: deterministicTaskNone}, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return deterministicClaim{}, err
+		}
+
+		validateTx, shouldValidate, err := e.nextValidationCandidateForWorker(currentPosition, previousTask, previousTx)
+		if err != nil {
+			return deterministicClaim{}, err
+		}
+		if shouldValidate {
+			// Validation is claimed directly from the ready slot so ownership is
+			// decided by the lock-free state transition, not by a separate queue.
+			data, claimed, err := e.tryClaimValidationTask(validateTx)
+			if err != nil {
+				return deterministicClaim{}, err
+			}
+			if claimed {
+				return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx, data: data}, nil
+			}
+			runtime.Gosched()
+			continue
+		}
+
+		ok, err := e.isLeastGasWorker(workerID, selfGas, workerDone)
+		if err != nil {
+			return deterministicClaim{}, err
+		}
+		if ok {
+			// Re-check validation after winning the least-gas race so we do not
+			// miss a validation that became eligible between the first probe and
+			// the final execution claim.
+			validateTx, shouldValidate, err := e.nextValidationCandidateForWorker(currentPosition, previousTask, previousTx)
+			if err != nil {
+				return deterministicClaim{}, err
+			}
+			if shouldValidate {
+				data, claimed, err := e.tryClaimValidationTask(validateTx)
+				if err != nil {
+					return deterministicClaim{}, err
+				}
+				if claimed {
+					return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx, data: data}, nil
+				}
+				runtime.Gosched()
+				continue
+			}
+			issued, startVersion, claimed, err := e.tryClaimExecutionTask(selfGas, nextExecToIssue)
+			if err != nil {
+				return deterministicClaim{}, err
+			}
+			if claimed {
+				return deterministicClaim{task: deterministicTaskExecute, txIndex: issued, startVersion: startVersion}, nil
+			}
+			return deterministicClaim{task: deterministicTaskNone}, nil
+		}
+		runtime.Gosched()
+	}
+}
+
+// nextValidationCandidateForWorker reports whether the current worker may
+// continue directly into one specific validation task implied by its previous
+// task context.
+func (e *DeterministicExecutor) nextValidationCandidateForWorker(currentPosition uint64, previousTask deterministicTask, previousTx int) (int, bool, error) {
+	switch previousTask {
+	case deterministicTaskExecute:
+		// After executing tx i, the same worker may validate i once tx i-1 has
+		// committed at an earlier packed worker position.
+		ok, err := e.predecessorCommittedBefore(previousTx, currentPosition)
+		return previousTx, ok, err
+	case deterministicTaskValidate:
+		nextTxIndex := previousTx + 1
+		// After validating tx i, the same worker may validate i+1 once i+1 has
+		// already finished execution at an earlier packed worker position.
+		ok, err := e.successorReadyBefore(nextTxIndex, currentPosition)
+		return nextTxIndex, ok, err
+	default:
+		return -1, false, nil
+	}
+}
+
+// isLeastGasWorker reports whether this worker currently wins the deterministic
+// least-gas tie-break among workers that have not exited.
+func (e *DeterministicExecutor) isLeastGasWorker(workerID int, selfGas uint64, workerDone []atomic.Bool) (bool, error) {
 	for otherID := 0; otherID < e.core.workerCount(); otherID++ {
 		if otherID == workerID {
 			continue
@@ -229,90 +309,141 @@ func (e *DeterministicExecutor) workerCanSchedule(workerID int, workerDone []ato
 	return true, nil
 }
 
-func (e *DeterministicExecutor) claimExecutionTask(
-	workerID int,
-	nextExecToIssue *atomic.Uint64,
-) (int, uint64, error) {
-	issued := int(nextExecToIssue.Add(1) - 1)
-	if issued >= e.core.txCount() {
-		return -1, 0, nil
+func (e *DeterministicExecutor) predecessorCommittedBefore(txIndex int, workerPosition uint64) (bool, error) {
+	if txIndex < 0 || txIndex >= e.core.txCount() {
+		return false, fmt.Errorf("tx index %d out of range", txIndex)
 	}
-	workerGas, err := e.core.workerGasConsumed(workerID)
-	if err != nil {
-		return -1, 0, err
+	if txIndex == 0 {
+		return true, nil
 	}
-	startVersion := startVersionForWorkerGas(workerGas)
-	return issued, startVersion, nil
+	if e.txMeta[txIndex-1].state.Load() != slotCommitted {
+		return false, nil
+	}
+	return e.txMeta[txIndex-1].commitCompletionPos.Load() <= workerPosition, nil
 }
 
-func (e *DeterministicExecutor) runValidationChain(
+func (e *DeterministicExecutor) successorReadyBefore(txIndex int, workerPosition uint64) (bool, error) {
+	if txIndex < 0 || txIndex >= e.core.txCount() {
+		return false, nil
+	}
+	if e.txMeta[txIndex].state.Load() != slotReady {
+		return false, nil
+	}
+	return e.txMeta[txIndex].execCompletionPos.Load() <= workerPosition, nil
+}
+
+func (e *DeterministicExecutor) tryClaimExecutionTask(
+	workerGas uint64,
+	nextExecToIssue *atomic.Uint64,
+) (int, parallel.ObjectVersion, bool, error) {
+	issued := int(nextExecToIssue.Add(1) - 1)
+	if issued >= e.core.txCount() {
+		return -1, 0, false, nil
+	}
+	startVersion := startVersionForWorkerGas(workerGas)
+	return issued, startVersion, true, nil
+}
+
+func (e *DeterministicExecutor) tryClaimValidationTask(txIndex int) (*txExecutionData, bool, error) {
+	if txIndex < 0 || txIndex >= e.core.txCount() {
+		return nil, false, nil
+	}
+	if !e.txMeta[txIndex].state.CompareAndSwap(slotReady, slotClaimed) {
+		return nil, false, nil
+	}
+	data := e.txExecData[txIndex].data.Load()
+	if data == nil {
+		e.txMeta[txIndex].state.Store(slotReady)
+		return nil, false, fmt.Errorf("tx %d ready without execution data", txIndex)
+	}
+	return data, true, nil
+}
+
+func (e *DeterministicExecutor) runExecutionTask(
+	ctx context.Context,
+	workerID int,
+	txIndex int,
+	startVersion parallel.ObjectVersion,
+	durations []slotDurations,
+	blockStart time.Time,
+) error {
+	start := time.Now()
+	data, err := e.core.executeTx(ctx, workerID, txIndex, startVersion)
+	if err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	durations[txIndex].firstExecution = time.Since(start)
+	durations[txIndex].firstExecutionFinish = time.Since(blockStart)
+
+	// Publish both the execution boundary and execution data before marking the
+	// transaction ready so peers never observe slotReady with partial state.
+	workerGas, err := e.core.workerGasConsumed(workerID)
+	if err != nil {
+		e.core.releaseExecutionData(data)
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
+	e.txExecData[txIndex].data.Store(data)
+	e.txMeta[txIndex].state.Store(slotReady)
+	return nil
+}
+
+func (e *DeterministicExecutor) runValidationTask(
 	ctx context.Context,
 	workerID int,
 	txIndex int,
 	data *txExecutionData,
-	stop *atomic.Bool,
-	nextValidateToCommit *atomic.Uint64,
-	workerDone []atomic.Bool,
 	receipts types.Receipts,
 	durations []slotDurations,
 ) error {
-	for {
-		workerGas, err := e.core.workerGasConsumed(workerID)
-		if err != nil {
-			return &TxIndexedError{Index: txIndex, Err: err}
-		}
-		commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
-		valid, err := e.core.validateTx(ctx, txIndex, data, workerID, commitVersion)
-		if err != nil {
-			return &TxIndexedError{Index: txIndex, Err: err}
-		}
-		if !valid {
-			start := time.Now()
-			reexecData, err := e.core.executeTx(ctx, workerID, txIndex, commitVersion)
-			if err != nil {
-				return &TxIndexedError{Index: txIndex, Err: err}
-			}
-			old := e.txExecData[txIndex].data.Swap(reexecData)
-			e.core.releaseExecutionData(old)
-			data = reexecData
-			durations[txIndex].reExecution = time.Since(start)
-			durations[txIndex].reExecCount++
-			workerGas, err = e.core.workerGasConsumed(workerID)
-			if err != nil {
-				return &TxIndexedError{Index: txIndex, Err: err}
-			}
-			commitVersion = commitVersionForWorkerGas(workerGas, txIndex)
-		}
-		ok, err := e.waitForValidationTurn(ctx, workerID, stop, workerDone)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return nil
-		}
-		result, err := e.core.commitTx(txIndex, data, commitVersion)
-		e.txExecData[txIndex].data.Store(nil)
-		e.txExecState[txIndex].state.Store(slotIdle)
-		e.core.releaseExecutionData(data)
-		if err != nil {
-			return &TxIndexedError{Index: txIndex, Err: err}
-		}
-		if result.Err != nil {
-			return &TxIndexedError{Index: txIndex, Err: result.Err}
-		}
-		receipts[txIndex] = result.Receipt
-		nextTxIndex := txIndex + 1
-		if nextTxIndex >= e.core.txCount() {
-			nextValidateToCommit.Store(uint64(nextTxIndex))
-			return nil
-		}
-		nextValidateToCommit.Store(uint64(nextTxIndex))
-		if !e.txExecState[nextTxIndex].state.CompareAndSwap(slotReady, slotClaimed) {
-			return nil
-		}
-		txIndex = nextTxIndex
-		data = e.txExecData[txIndex].data.Load()
+	workerGas, err := e.core.workerGasConsumed(workerID)
+	if err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
+	valid, err := e.core.validateTx(ctx, txIndex, data, workerID, commitVersion)
+	if err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	if !valid {
+		start := time.Now()
+		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, commitVersion)
+		if err != nil {
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		// Refresh the execution boundary before replacing the execution data so
+		// any later validation observes the re-executed ordering metadata.
+		workerGas, err = e.core.workerGasConsumed(workerID)
+		if err != nil {
+			e.core.releaseExecutionData(reexecData)
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
+		old := e.txExecData[txIndex].data.Swap(reexecData)
+		e.core.releaseExecutionData(old)
+		data = reexecData
+		durations[txIndex].reExecution = time.Since(start)
+		durations[txIndex].reExecCount++
+		commitVersion = commitVersionForWorkerGas(workerGas, txIndex)
+	}
+
+	result, err := e.core.commitTx(txIndex, data, commitVersion)
+	e.txExecData[txIndex].data.Store(nil)
+	e.core.releaseExecutionData(data)
+	if err != nil {
+		e.txMeta[txIndex].state.Store(slotReady)
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	if result.Err != nil {
+		e.txMeta[txIndex].state.Store(slotReady)
+		return &TxIndexedError{Index: txIndex, Err: result.Err}
+	}
+	// Publish the commit boundary before exposing the committed state so
+	// successors never observe slotCommitted without its ordering metadata.
+	e.txMeta[txIndex].commitCompletionPos.Store(workerPositionForGas(workerGas, workerID))
+	e.txMeta[txIndex].state.Store(slotCommitted)
+	receipts[txIndex] = result.Receipt
+	return nil
 }
 
 var _ Executor = (*DeterministicExecutor)(nil)

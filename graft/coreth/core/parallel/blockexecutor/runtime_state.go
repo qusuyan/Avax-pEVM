@@ -335,7 +335,7 @@ func (c *executorCore) AddTopLevelGas(workerID int, delta uint64) error {
 	if err != nil {
 		return err
 	}
-	evm.AddTopLevelGasConsumed(delta)
+	evm.ConsumeTopLevelGas(delta)
 	return nil
 }
 

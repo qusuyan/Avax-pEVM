@@ -55,11 +55,11 @@ func (b *recordingBlockState) Read(addr common.Address, key AccountFieldKey, _ i
 
 func (b *recordingBlockState) Logs() []*types.Log { return nil }
 
-func (b *recordingBlockState) ApplyWriteSet(int, ObjectVersion, *TxWriteSet) error { return nil }
+func (b *recordingBlockState) ApplyWriteSet(int, ObjectVersion, int, *TxWriteSet) error { return nil }
 
-func (b *recordingBlockState) AddLogs(int, []*types.Log) error { return nil }
+func (b *recordingBlockState) AddLogs(int, int, []*types.Log) error { return nil }
 
-func (b *recordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+func (b *recordingBlockState) AddPreimages(int, int, map[common.Hash][]byte) error { return nil }
 
 func (b *recordingBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
@@ -83,11 +83,15 @@ func (b *balanceRecordingBlockState) Read(addr common.Address, key AccountFieldK
 
 func (b *balanceRecordingBlockState) Logs() []*types.Log { return nil }
 
-func (b *balanceRecordingBlockState) ApplyWriteSet(int, ObjectVersion, *TxWriteSet) error { return nil }
+func (b *balanceRecordingBlockState) ApplyWriteSet(int, ObjectVersion, int, *TxWriteSet) error {
+	return nil
+}
 
-func (b *balanceRecordingBlockState) AddLogs(int, []*types.Log) error { return nil }
+func (b *balanceRecordingBlockState) AddLogs(int, int, []*types.Log) error { return nil }
 
-func (b *balanceRecordingBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+func (b *balanceRecordingBlockState) AddPreimages(int, int, map[common.Hash][]byte) error {
+	return nil
+}
 
 func (b *balanceRecordingBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool {
 	return true
@@ -116,11 +120,15 @@ func (b *changingStorageBlockState) Read(addr common.Address, key AccountFieldKe
 
 func (b *changingStorageBlockState) Logs() []*types.Log { return nil }
 
-func (b *changingStorageBlockState) ApplyWriteSet(int, ObjectVersion, *TxWriteSet) error { return nil }
+func (b *changingStorageBlockState) ApplyWriteSet(int, ObjectVersion, int, *TxWriteSet) error {
+	return nil
+}
 
-func (b *changingStorageBlockState) AddLogs(int, []*types.Log) error { return nil }
+func (b *changingStorageBlockState) AddLogs(int, int, []*types.Log) error { return nil }
 
-func (b *changingStorageBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+func (b *changingStorageBlockState) AddPreimages(int, int, map[common.Hash][]byte) error {
+	return nil
+}
 
 func (b *changingStorageBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
@@ -155,11 +163,11 @@ func (testBlockState) Read(_ common.Address, key AccountFieldKey, _ int, _ Objec
 
 func (testBlockState) Logs() []*types.Log { return nil }
 
-func (testBlockState) ApplyWriteSet(int, ObjectVersion, *TxWriteSet) error { return nil }
+func (testBlockState) ApplyWriteSet(int, ObjectVersion, int, *TxWriteSet) error { return nil }
 
-func (testBlockState) AddLogs(int, []*types.Log) error { return nil }
+func (testBlockState) AddLogs(int, int, []*types.Log) error { return nil }
 
-func (testBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+func (testBlockState) AddPreimages(int, int, map[common.Hash][]byte) error { return nil }
 
 func (testBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool { return true }
 
@@ -765,7 +773,7 @@ func TestTxnStateSubRefundDefersPanicUntilCommit(t *testing.T) {
 		}
 	}()
 
-	_ = tx.CommitTxn(ERROR_VERSION)
+	_ = tx.CommitTxn(ERROR_VERSION, 0)
 }
 
 func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
@@ -782,7 +790,7 @@ func TestTxnStateRevertToSnapshotClearsRecordedRefundPanic(t *testing.T) {
 	if tx.refundPanic != "" {
 		t.Fatalf("expected refund panic to be cleared after revert, got %q", tx.refundPanic)
 	}
-	if err := tx.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("expected commit to succeed after reverting recorded refund panic: %v", err)
 	}
 }

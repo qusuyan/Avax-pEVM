@@ -400,34 +400,33 @@ func (e *DeterministicExecutor) runValidationTask(
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
-	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
-	valid, err := e.core.validateTx(ctx, txIndex, data, workerID, commitVersion)
+	validateVersion := commitVersionForWorkerGas(workerGas, txIndex)
+	valid, err := e.core.validateTx(ctx, txIndex, data, workerID, validateVersion)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
 	if !valid {
 		start := time.Now()
-		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, commitVersion)
+		// reexecution without resampling read version - since there will not be any concurrent writes
+		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, validateVersion)
 		if err != nil {
 			return &TxIndexedError{Index: txIndex, Err: err}
 		}
-		// Refresh the execution boundary before replacing the execution data so
-		// any later validation observes the re-executed ordering metadata.
-		workerGas, err = e.core.workerGasConsumed(workerID)
-		if err != nil {
-			e.core.releaseExecutionData(reexecData)
-			return &TxIndexedError{Index: txIndex, Err: err}
-		}
-		e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 		old := e.txExecData[txIndex].data.Swap(reexecData)
 		e.core.releaseExecutionData(old)
 		data = reexecData
 		durations[txIndex].reExecution = time.Since(start)
 		durations[txIndex].reExecCount++
-		commitVersion = commitVersionForWorkerGas(workerGas, txIndex)
 	}
 
-	result, err := e.core.commitTx(txIndex, data, commitVersion)
+	// Re-sample after validation to incorporate any gas charged during
+	// ValidateReadSet before computing the final commit version.
+	workerGas, err = e.core.workerGasConsumed(workerID)
+	if err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
+	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
 	e.txExecData[txIndex].data.Store(nil)
 	e.core.releaseExecutionData(data)
 	if err != nil {
@@ -437,6 +436,14 @@ func (e *DeterministicExecutor) runValidationTask(
 	if result.Err != nil {
 		e.txMeta[txIndex].state.Store(slotReady)
 		return &TxIndexedError{Index: txIndex, Err: result.Err}
+	}
+	// Re-sample after commit to incorporate gas charged during ApplyWriteSet,
+	// AddLogs, and AddPreimages, so successors see the correct commit boundary.
+	workerGas, err = e.core.workerGasConsumed(workerID)
+	if err != nil {
+		e.txMeta[txIndex].state.Store(slotCommitted)
+		receipts[txIndex] = result.Receipt
+		return &TxIndexedError{Index: txIndex, Err: err}
 	}
 	// Publish the commit boundary before exposing the committed state so
 	// successors never observe slotCommitted without its ordering metadata.

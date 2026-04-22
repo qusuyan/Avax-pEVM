@@ -20,7 +20,7 @@ func newMVCCBlockStateForTest(t *testing.T, txHashes []common.Hash, workerCount 
 	if err != nil {
 		t.Fatalf("failed to create state db: %v", err)
 	}
-	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount)
+	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount, nil)
 }
 
 func newSeededMVCCBlockStateForTest(t *testing.T, seed func(*state.StateDB), txHashes []common.Hash, workerCount int) *StateDBMVCCBlockState {
@@ -43,7 +43,7 @@ func newSeededMVCCBlockStateForTest(t *testing.T, seed func(*state.StateDB), txH
 	if err != nil {
 		t.Fatalf("failed to recreate state db from root: %v", err)
 	}
-	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount)
+	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount, nil)
 }
 
 func testMVCCVersion(gas uint64, txOrder uint32) ObjectVersion {
@@ -62,13 +62,13 @@ func TestStateDBMVCCBlockStateReadAtVersionReturnsNewestPredecessor(t *testing.T
 	ws0 := NewTxWriteSet()
 	ws0.CreateAccount(addr)
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1111"))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply first write-set: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x2222"))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply second write-set: %v", err)
 	}
 
@@ -109,13 +109,13 @@ func TestStateDBMVCCBlockStateSameGasVersionsOrderedByTxIndex(t *testing.T) {
 	ws0 := NewTxWriteSet()
 	ws0.CreateAccount(addr)
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xaaaa"))))
-	if err := blockState.ApplyWriteSet(0, testMVCCVersion(7, 1), ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, testMVCCVersion(7, 1), 0, ws0); err != nil {
 		t.Fatalf("failed to apply first same-gas write-set: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xbbbb"))))
-	if err := blockState.ApplyWriteSet(1, testMVCCVersion(7, 2), ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, testMVCCVersion(7, 2), 0, ws1); err != nil {
 		t.Fatalf("failed to apply second same-gas write-set: %v", err)
 	}
 
@@ -162,7 +162,7 @@ func TestStateDBMVCCBlockStateValidateReadSetFailsWhenNewPredecessorAppears(t *t
 	ws0 := NewTxWriteSet()
 	ws0.CreateAccount(addr)
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1111"))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply initial write-set: %v", err)
 	}
 
@@ -176,7 +176,7 @@ func TestStateDBMVCCBlockStateValidateReadSetFailsWhenNewPredecessorAppears(t *t
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x2222"))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply predecessor-changing write-set: %v", err)
 	}
 
@@ -197,7 +197,7 @@ func TestStateDBMVCCBlockStateValidateReadSetIgnoresWritesAtOrAfterSnapshot(t *t
 	ws0 := NewTxWriteSet()
 	ws0.CreateAccount(addr)
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1111"))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply initial write-set: %v", err)
 	}
 
@@ -211,7 +211,7 @@ func TestStateDBMVCCBlockStateValidateReadSetIgnoresWritesAtOrAfterSnapshot(t *t
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x2222"))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply later write-set: %v", err)
 	}
 
@@ -233,13 +233,13 @@ func TestStateDBMVCCBlockStateReadResolvesMergedBalanceDeltaAgainstCommittedStat
 
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(3))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply first balance delta: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(1))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply second balance delta: %v", err)
 	}
 
@@ -269,13 +269,13 @@ func TestStateDBMVCCBlockStateWriteBackMaterializesMergedBalanceDelta(t *testing
 
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(3))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply first balance delta: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(1))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply second balance delta: %v", err)
 	}
 
@@ -304,13 +304,13 @@ func TestStateDBMVCCBlockStateRecreatedAccountReadsResetNonBalanceState(t *testi
 
 	ws0 := NewTxWriteSet()
 	ws0.DestructAccount(addr)
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply destruct write-set: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.CreateAccount(addr)
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply recreate write-set: %v", err)
 	}
 
@@ -365,7 +365,7 @@ func TestStateDBMVCCBlockStateDeletedAccountReadsRetainPriorNonBalanceState(t *t
 
 	ws0 := NewTxWriteSet()
 	ws0.DestructAccount(addr)
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply destruct write-set: %v", err)
 	}
 
@@ -420,7 +420,7 @@ func TestStateDBMVCCBlockStateCreateThenDeleteStillExposesCreatedState(t *testin
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, NonceKey(), testStateObjectValuePtr(NewNonceValue(3)))
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xaaaa"))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply pre-create write-set: %v", err)
 	}
 
@@ -429,13 +429,13 @@ func TestStateDBMVCCBlockStateCreateThenDeleteStillExposesCreatedState(t *testin
 	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(11))))
 	ws1.Set(addr, NonceKey(), testStateObjectValuePtr(NewNonceValue(7)))
 	ws1.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xbeef"))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply create write-set: %v", err)
 	}
 
 	ws2 := NewTxWriteSet()
 	ws2.DestructAccount(addr)
-	if err := blockState.ApplyWriteSet(2, 30, ws2); err != nil {
+	if err := blockState.ApplyWriteSet(2, 30, 0, ws2); err != nil {
 		t.Fatalf("failed to apply delete write-set: %v", err)
 	}
 
@@ -489,19 +489,19 @@ func TestStateDBMVCCBlockStateCreateWithoutFieldWritesStillFencesPreCreateState(
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, NonceKey(), testStateObjectValuePtr(NewNonceValue(3)))
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xaaaa"))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply pre-create write-set: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.CreateAccount(addr)
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply create-only write-set: %v", err)
 	}
 
 	ws2 := NewTxWriteSet()
 	ws2.DestructAccount(addr)
-	if err := blockState.ApplyWriteSet(2, 30, ws2); err != nil {
+	if err := blockState.ApplyWriteSet(2, 30, 0, ws2); err != nil {
 		t.Fatalf("failed to apply delete write-set: %v", err)
 	}
 
@@ -555,14 +555,14 @@ func TestStateDBMVCCBlockStateWriteBackMaterializesLatestVisibleState(t *testing
 	ws0.CreateAccount(addr)
 	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(3))))
 	ws0.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1111"))))
-	if err := blockState.ApplyWriteSet(0, 10, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 10, 0, ws0); err != nil {
 		t.Fatalf("failed to apply first write-set: %v", err)
 	}
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(8))))
 	ws1.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x2222"))))
-	if err := blockState.ApplyWriteSet(1, 20, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
 		t.Fatalf("failed to apply second write-set: %v", err)
 	}
 

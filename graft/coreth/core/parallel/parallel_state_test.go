@@ -33,7 +33,7 @@ func TestCreateExisting(t *testing.T) {
 	tdb := triedb.NewDatabase(db, nil)
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	txnHashes := []common.Hash{txnHash0, txnHash1}
-	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1, nil)
 
 	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
 	balance := uint256.NewInt(1000)
@@ -44,7 +44,7 @@ func TestCreateExisting(t *testing.T) {
 	txnState0.CreateAccount(addr)
 	txnState0.SetBalance(addr, balance)
 	txnState0.SetState(addr, state_key, state_value)
-	if err := txnState0.CommitTxn(ERROR_VERSION); err != nil {
+	if err := txnState0.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit txn 0: %v", err)
 	}
 
@@ -56,7 +56,7 @@ func TestCreateExisting(t *testing.T) {
 	if actual := txnState1.GetState(addr, state_key); actual.Cmp(common.Hash{}) != 0 {
 		t.Fatalf("unexpected state value for recreated account: got %s, want %s", actual, common.Hash{})
 	}
-	if err := txnState1.CommitTxn(ERROR_VERSION); err != nil {
+	if err := txnState1.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit txn 1: %v", err)
 	}
 }
@@ -68,7 +68,7 @@ func TestWriteToDestructedAccountShouldNotRecreate(t *testing.T) {
 	tdb := triedb.NewDatabase(db, nil)
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	txnHashes := []common.Hash{txnHash0}
-	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1, nil)
 
 	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
 	balance1 := uint256.NewInt(1000)
@@ -82,7 +82,7 @@ func TestWriteToDestructedAccountShouldNotRecreate(t *testing.T) {
 	txnState0.SelfDestruct(addr)
 	txnState0.SetBalance(addr, balance2)
 	txnState0.SetState(addr, state_key, state_value)
-	if err := txnState0.CommitTxn(ERROR_VERSION); err != nil {
+	if err := txnState0.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit txn 0: %v", err)
 	}
 	if err := blockState.WriteBack(true); err != nil {
@@ -121,19 +121,19 @@ func TestWriteBackSkipsNonBalanceWritesForDestructedAccount(t *testing.T) {
 	}
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1, nil)
 
 	tx0 := NewBaseTxnState(blockState, txnHash0, 0, 0, ERROR_VERSION)
 	tx0.SetCode(addr, code)
 	tx0.SetState(addr, slot, slotValue)
 	tx0.SetNonce(addr, 9)
-	if err := tx0.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx0.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
 	tx1 := NewBaseTxnState(blockState, txnHash1, 1, 0, ERROR_VERSION)
 	tx1.SelfDestruct(addr)
-	if err := tx1.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx1.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit tx1: %v", err)
 	}
 
@@ -184,18 +184,18 @@ func TestRecreatedAccountReadsDoNotLeakBaselineState(t *testing.T) {
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 
 	txnHashes := []common.Hash{txnHash0, txnHash1, txnHash2}
-	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, txnHashes, 1, nil)
 
 	tx0 := NewBaseTxnState(blockState, txnHash0, 0, 0, ERROR_VERSION)
 	tx0.SelfDestruct(addr)
-	if err := tx0.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx0.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
 	tx1 := NewBaseTxnState(blockState, txnHash1, 1, 0, ERROR_VERSION)
 	tx1.CreateAccount(addr)
 	tx1.SetBalance(addr, uint256.NewInt(5))
-	if err := tx1.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx1.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit tx1: %v", err)
 	}
 
@@ -224,7 +224,7 @@ func TestValidateReadSetDetectsSpeculativeCreatedAccountReads(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	tdb := triedb.NewDatabase(db, nil)
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 2)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 2, nil)
 
 	addr := common.HexToAddress("0x9999999999999999999999999999999999999999")
 	code := []byte{0x60, 0x01, 0x60, 0x00, 0x55}
@@ -240,7 +240,7 @@ func TestValidateReadSetDetectsSpeculativeCreatedAccountReads(t *testing.T) {
 	tx0 := NewBaseTxnState(blockState, txnHash0, 0, 0, ERROR_VERSION)
 	tx0.CreateAccount(addr)
 	tx0.SetCode(addr, code)
-	if err := tx0.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx0.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit tx0: %v", err)
 	}
 
@@ -254,7 +254,7 @@ func TestValidateReadSetMatchesCurrentVersions(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	tdb := triedb.NewDatabase(db, nil)
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
 	slot := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
@@ -287,7 +287,7 @@ func TestValidateReadSetDetectsVersionMismatches(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	tdb := triedb.NewDatabase(db, nil)
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
 	slot := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
@@ -314,7 +314,7 @@ func TestValidateReadSetDetectsVersionMismatches(t *testing.T) {
 	ws := NewTxWriteSet()
 	ws.CreateAccount(addr)
 	ws.Set(addr, key, testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1"))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("failed to apply write-set: %v", err)
 	}
 
@@ -340,7 +340,7 @@ func TestWriteBackPreloadAvoidsCanonicalAccountReload(t *testing.T) {
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	if _, err := blockState.Read(addr, BalanceKey(), 0, ERROR_VERSION); err != nil {
 		t.Fatalf("baseline read failed: %v", err)
@@ -348,7 +348,7 @@ func TestWriteBackPreloadAvoidsCanonicalAccountReload(t *testing.T) {
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceValue(uint256.NewInt(9))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
 	if err := blockState.WriteBack(true); err != nil {
@@ -381,7 +381,7 @@ func TestWriteBackPreloadAvoidsCanonicalStorageReload(t *testing.T) {
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	if _, err := blockState.Read(addr, StorageKey(slot), 0, ERROR_VERSION); err != nil {
 		t.Fatalf("baseline storage read failed: %v", err)
@@ -389,7 +389,7 @@ func TestWriteBackPreloadAvoidsCanonicalStorageReload(t *testing.T) {
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x22"))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
 	if err := blockState.WriteBack(true); err != nil {
@@ -427,7 +427,7 @@ func TestConcurrentBaselineReadsShareCacheAndValidate(t *testing.T) {
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	const workers = 24
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, workers)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, workers, nil)
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
 	for i := 0; i < workers; i++ {
@@ -520,7 +520,7 @@ func TestConcurrentReadThenWriteBack(t *testing.T) {
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
 	const readers = 16
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, readers)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, readers, nil)
 	var wg sync.WaitGroup
 	for i := 0; i < readers; i++ {
 		workerID := i
@@ -540,7 +540,7 @@ func TestConcurrentReadThenWriteBack(t *testing.T) {
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceValue(uint256.NewInt(34))))
 	ws.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x66"))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("apply writeset failed: %v", err)
 	}
 	if err := blockState.WriteBack(true); err != nil {
@@ -577,7 +577,7 @@ func TestStateDBLastWriterBlockStateRejectsInvalidWorkerID(t *testing.T) {
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	if _, err := blockState.Exists(addr, -1, ERROR_VERSION); err == nil || err.Error() != "worker ID -1 out of range [0,1)" {
 		t.Fatalf("expected out-of-range worker ID error, got %v", err)
@@ -604,7 +604,7 @@ func TestStateDBLastWriterBlockStateRejectsMissingWorkerReader(t *testing.T) {
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 2)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 2, nil)
 	blockState.baseline.nilOutReader(1)
 
 	if _, err := blockState.Read(addr, BalanceKey(), 1, ERROR_VERSION); err == nil || err.Error() != "failed to check existence for address 0x6666666666666666666666666666666666666666: baseline reader for worker ID 1 is not initialized" {
@@ -618,17 +618,17 @@ func TestStateDBLastWriterBlockStateMergesBalanceDeltasInOverlay(t *testing.T) {
 	tdb := triedb.NewDatabase(db, nil)
 
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 	addr := common.HexToAddress("0x7777777777777777777777777777777777777777")
 
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(3))))
-	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws0); err != nil {
 		t.Fatalf("failed to apply first delta: %v", err)
 	}
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(4))))
-	if err := blockState.ApplyWriteSet(0, 2, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(0, 2, 0, ws1); err != nil {
 		t.Fatalf("failed to apply second delta: %v", err)
 	}
 
@@ -662,11 +662,11 @@ func TestStateDBLastWriterBlockStateReadResolvesDeltaToSet(t *testing.T) {
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("failed to apply delta write-set: %v", err)
 	}
 
@@ -707,16 +707,16 @@ func TestStateDBLastWriterBlockStateWriteBackMaterializesBalanceDeltas(t *testin
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1, nil)
 
 	wsInc := NewTxWriteSet()
 	wsInc.Set(addrInc, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(4))))
-	if err := blockState.ApplyWriteSet(0, 1, wsInc); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, wsInc); err != nil {
 		t.Fatalf("failed to apply increment delta: %v", err)
 	}
 	wsDec := NewTxWriteSet()
 	wsDec.Set(addrDec, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(3))))
-	if err := blockState.ApplyWriteSet(1, 2, wsDec); err != nil {
+	if err := blockState.ApplyWriteSet(1, 2, 0, wsDec); err != nil {
 		t.Fatalf("failed to apply decrement delta: %v", err)
 	}
 
@@ -738,12 +738,12 @@ func TestStateDBLastWriterBlockStateExactOpposingDeltasDropCanonicalBalanceWrite
 	tdb := triedb.NewDatabase(db, nil)
 
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1, nil)
 	addr := common.HexToAddress("0xcccccccccccccccccccccccccccccccccccccccc")
 
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
-	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws0); err != nil {
 		t.Fatalf("failed to apply first delta: %v", err)
 	}
 	if entry := blockState.loadObjectState(addr, BalanceKey()); entry == nil {
@@ -752,7 +752,7 @@ func TestStateDBLastWriterBlockStateExactOpposingDeltasDropCanonicalBalanceWrite
 
 	ws1 := NewTxWriteSet()
 	ws1.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(5))))
-	if err := blockState.ApplyWriteSet(1, 2, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 2, 0, ws1); err != nil {
 		t.Fatalf("failed to apply second delta: %v", err)
 	}
 
@@ -767,17 +767,17 @@ func TestStateDBLastWriterBlockStateDeltaThenSetSetDominates(t *testing.T) {
 	tdb := triedb.NewDatabase(db, nil)
 
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 	addr := common.HexToAddress("0xdddddddddddddddddddddddddddddddddddddddd")
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("failed to apply delta: %v", err)
 	}
 	ws = NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(9))))
-	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 2, 0, ws); err != nil {
 		t.Fatalf("failed to apply set: %v", err)
 	}
 
@@ -796,17 +796,17 @@ func TestStateDBLastWriterBlockStateSetThenDeltaAppliesOnTop(t *testing.T) {
 	tdb := triedb.NewDatabase(db, nil)
 
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 	addr := common.HexToAddress("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(9))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("failed to apply set: %v", err)
 	}
 	ws = NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
-	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 2, 0, ws); err != nil {
 		t.Fatalf("failed to apply delta: %v", err)
 	}
 
@@ -836,12 +836,12 @@ func TestStateDBLastWriterBlockStateDestructedAccountWithPendingDeltaEndsAtZero(
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
 	ws.DestructAccount(addr)
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("failed to apply destructing delta write-set: %v", err)
 	}
 	if err := blockState.WriteBack(true); err != nil {
@@ -873,11 +873,11 @@ func TestStateDBLastWriterBlockStateLaterDestructClearsPriorCanonicalDelta(t *te
 	}
 
 	statedb, _ := state.New(root, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0, txnHash1}, 1, nil)
 
 	ws0 := NewTxWriteSet()
 	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(5))))
-	if err := blockState.ApplyWriteSet(0, 1, ws0); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws0); err != nil {
 		t.Fatalf("failed to apply initial delta: %v", err)
 	}
 	entry := blockState.loadObjectState(addr, BalanceKey())
@@ -891,7 +891,7 @@ func TestStateDBLastWriterBlockStateLaterDestructClearsPriorCanonicalDelta(t *te
 
 	ws1 := NewTxWriteSet()
 	ws1.DestructAccount(addr)
-	if err := blockState.ApplyWriteSet(1, 2, ws1); err != nil {
+	if err := blockState.ApplyWriteSet(1, 2, 0, ws1); err != nil {
 		t.Fatalf("failed to apply later destruct: %v", err)
 	}
 	entry = blockState.loadObjectState(addr, BalanceKey())
@@ -919,13 +919,13 @@ func TestStateDBLastWriterBlockStateCreatePlusDeltaWriteBackMatchesSerial(t *tes
 	tdb := triedb.NewDatabase(db, nil)
 
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
-	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1)
+	blockState := NewStateDBLastWriterBlockState(statedb, []common.Hash{txnHash0}, 1, nil)
 	addr := common.HexToAddress("0x1212121212121212121212121212121212121212")
 
 	txState := NewDeltaTxnState(blockState, txnHash0, 0, 0, ERROR_VERSION)
 	txState.CreateAccount(addr)
 	txState.AddBalance(addr, uint256.NewInt(5))
-	if err := txState.CommitTxn(ERROR_VERSION); err != nil {
+	if err := txState.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit delta tx state: %v", err)
 	}
 	if err := blockState.WriteBack(true); err != nil {
@@ -959,12 +959,12 @@ func TestSequentialBlockStateApplyWriteSetMaterializesBalanceDeltas(t *testing.T
 
 	ws := NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(false, uint256.NewInt(3))))
-	if err := blockState.ApplyWriteSet(0, 1, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 1, 0, ws); err != nil {
 		t.Fatalf("failed to apply sequential delta: %v", err)
 	}
 	ws = NewTxWriteSet()
 	ws.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceDeltaValue(true, uint256.NewInt(1))))
-	if err := blockState.ApplyWriteSet(0, 2, ws); err != nil {
+	if err := blockState.ApplyWriteSet(0, 2, 0, ws); err != nil {
 		t.Fatalf("failed to apply sequential decrement delta: %v", err)
 	}
 

@@ -112,7 +112,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 					return
 				}
 				if valid {
-					result, err := e.core.commitTx(nextToValidate, data, commitVersion)
+					result, err := e.core.commitTx(nextToValidate, data, commitVersion, workerID)
 					e.slotData[nextToValidate].data.Store(nil)
 					e.slotMeta[nextToValidate].state.Store(slotIdle)
 					e.core.releaseExecutionData(data)
@@ -136,7 +136,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 					e.core.releaseExecutionData(old)
 					durations[nextToValidate].reExecution = time.Since(start)
 					durations[nextToValidate].reExecCount = 1
-					result, err := e.core.commitTx(nextToValidate, reexecData, commitVersion)
+					result, err := e.core.commitTx(nextToValidate, reexecData, commitVersion, workerID)
 					e.slotData[nextToValidate].data.Store(nil)
 					e.slotMeta[nextToValidate].state.Store(slotIdle)
 					e.core.releaseExecutionData(reexecData)

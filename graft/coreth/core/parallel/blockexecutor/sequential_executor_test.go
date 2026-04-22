@@ -59,7 +59,7 @@ func TestValidateTxDetectsCommittedWriteBetweenExecutionAndValidation(t *testing
 		t.Fatal("expected tx1 validation at version 11 to succeed")
 	}
 
-	if _, err := core.commitTx(0, tx1, 11); err != nil {
+	if _, err := core.commitTx(0, tx1, 11, 0); err != nil {
 		t.Fatalf("tx1 commit failed: %v", err)
 	}
 
@@ -100,7 +100,7 @@ func TestValidationNeedsTaggedSnapshotAtSameGasBoundary(t *testing.T) {
 	if !valid {
 		t.Fatal("expected tx1 validation at tagged version to succeed")
 	}
-	if _, err := core.commitTx(0, tx1, tx1CommitVersion); err != nil {
+	if _, err := core.commitTx(0, tx1, tx1CommitVersion, 0); err != nil {
 		t.Fatalf("tx1 commit failed: %v", err)
 	}
 
@@ -155,7 +155,7 @@ func TestValidateFailureReexecutionSeesCommittedPredecessor(t *testing.T) {
 	if !valid {
 		t.Fatal("expected tx1 validation to succeed")
 	}
-	if _, err := core.commitTx(0, tx1, tx1Version); err != nil {
+	if _, err := core.commitTx(0, tx1, tx1Version, 0); err != nil {
 		t.Fatalf("tx1 commit failed: %v", err)
 	}
 

@@ -169,6 +169,9 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int, gasAdmission gasAdmis
 	if err := core.initWorkerEVMs(); err != nil {
 		return nil, err
 	}
+	if bindable, ok := runtimeCfg.BlockState.(parallel.WorkerGasBindable); ok {
+		bindable.BindWorkerGasMeter(core)
+	}
 	return core, nil
 }
 
@@ -235,7 +238,7 @@ func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExec
 	return data.txState.ValidateTxn(validationSnapshotVersion, workerID)
 }
 
-func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion) (*TxResult, error) {
+func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion, commitWorkerID int) (*TxResult, error) {
 	if txIndex < 0 || txIndex >= len(c.txs) {
 		return nil, fmt.Errorf("tx index %d out of range", txIndex)
 	}
@@ -257,7 +260,7 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 		return nil, err
 	}
 	cumulativeGasUsed := c.cumulativeGas.Add(data.exec.GasUsed)
-	if err := data.txState.CommitTxn(version); err != nil {
+	if err := data.txState.CommitTxn(version, commitWorkerID); err != nil {
 		return nil, err
 	}
 	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, cumulativeGasUsed)
@@ -322,6 +325,18 @@ func (c *executorCore) workerGasConsumed(workerID int) (uint64, error) {
 		return 0, err
 	}
 	return evm.TopLevelGasConsumed(), nil
+}
+
+// AddTopLevelGas implements parallel.WorkerGasMeter. It advances the worker
+// EVM's cumulative top-level gas counter by delta, making validation and commit
+// work visible to the deterministic scheduler's gas-ordering signal.
+func (c *executorCore) AddTopLevelGas(workerID int, delta uint64) error {
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		return err
+	}
+	evm.AddTopLevelGasConsumed(delta)
+	return nil
 }
 
 func (c *executorCore) remainingGas(workerID int) (uint64, error) {

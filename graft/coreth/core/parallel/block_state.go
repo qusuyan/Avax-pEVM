@@ -15,9 +15,9 @@ type BlockState interface {
 	Exists(addr common.Address, workerID int, snapshotVersion ObjectVersion) (*VersionedExistence, error)
 	Read(addr common.Address, key AccountFieldKey, workerID int, snapshotVersion ObjectVersion) (*VersionedValue, error)
 	Logs() []*types.Log
-	ApplyWriteSet(txIndex int, version ObjectVersion, ws *TxWriteSet) error
-	AddLogs(txIndex int, logs []*types.Log) error
-	AddPreimages(txIndex int, preimages map[common.Hash][]byte) error
+	ApplyWriteSet(txIndex int, version ObjectVersion, workerID int, ws *TxWriteSet) error
+	AddLogs(txIndex int, workerID int, logs []*types.Log) error
+	AddPreimages(txIndex int, workerID int, preimages map[common.Hash][]byte) error
 	ValidateReadSet(rs *TxReadSet, snapshotVersion ObjectVersion, workerID int) bool
 	WriteBack(deleteEmptyObjects bool) error
 	Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error)
@@ -89,7 +89,7 @@ func (b *SequentialBlockState) Logs() []*types.Log {
 	return b.base.Logs()
 }
 
-func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWriteSet) error {
+func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, _ int, ws *TxWriteSet) error {
 	if b == nil || b.base == nil || ws == nil {
 		return nil
 	}
@@ -147,7 +147,7 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, ws *TxWrite
 	return nil
 }
 
-func (b *SequentialBlockState) AddLogs(_ int, logs []*types.Log) error {
+func (b *SequentialBlockState) AddLogs(_ int, _ int, logs []*types.Log) error {
 	if b == nil || b.base == nil {
 		return nil
 	}
@@ -157,7 +157,7 @@ func (b *SequentialBlockState) AddLogs(_ int, logs []*types.Log) error {
 	return nil
 }
 
-func (b *SequentialBlockState) AddPreimages(_ int, preimages map[common.Hash][]byte) error {
+func (b *SequentialBlockState) AddPreimages(_ int, _ int, preimages map[common.Hash][]byte) error {
 	if b == nil || b.base == nil {
 		return nil
 	}

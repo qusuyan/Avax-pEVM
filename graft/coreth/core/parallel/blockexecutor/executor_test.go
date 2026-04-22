@@ -106,17 +106,17 @@ func (t *recordingTxnState) ValidateTxn(snapshotVersion parallel.ObjectVersion, 
 	return t.TxnState.ValidateTxn(snapshotVersion, validateWorkerID)
 }
 
-func (t *recordingTxnState) CommitTxn(commitVersion parallel.ObjectVersion) error {
+func (t *recordingTxnState) CommitTxn(commitVersion parallel.ObjectVersion, commitWorkerID int) error {
 	t.recorder.mu.Lock()
 	t.recorder.commitVersions[t.txIndex] = append(t.recorder.commitVersions[t.txIndex], commitVersion)
-	t.recorder.commitWorkers[t.txIndex] = append(t.recorder.commitWorkers[t.txIndex], t.lastValidateWorker)
+	t.recorder.commitWorkers[t.txIndex] = append(t.recorder.commitWorkers[t.txIndex], commitWorkerID)
 	t.recorder.events = append(t.recorder.events, fmt.Sprintf("commit:%d", t.txIndex))
 	commitHook := t.recorder.commitHook
 	t.recorder.mu.Unlock()
 	if commitHook != nil {
 		commitHook(t.txIndex)
 	}
-	return t.TxnState.CommitTxn(commitVersion)
+	return t.TxnState.CommitTxn(commitVersion, commitWorkerID)
 }
 
 type stubBlockState struct{}
@@ -130,11 +130,11 @@ func (stubBlockState) Read(common.Address, parallel.AccountFieldKey, int, parall
 }
 
 func (stubBlockState) Logs() []*types.Log { return nil }
-func (stubBlockState) ApplyWriteSet(int, parallel.ObjectVersion, *parallel.TxWriteSet) error {
+func (stubBlockState) ApplyWriteSet(int, parallel.ObjectVersion, int, *parallel.TxWriteSet) error {
 	return nil
 }
-func (stubBlockState) AddLogs(int, []*types.Log) error                { return nil }
-func (stubBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+func (stubBlockState) AddLogs(int, int, []*types.Log) error                { return nil }
+func (stubBlockState) AddPreimages(int, int, map[common.Hash][]byte) error { return nil }
 func (stubBlockState) ValidateReadSet(*parallel.TxReadSet, parallel.ObjectVersion, int) bool {
 	return true
 }
@@ -268,7 +268,7 @@ func newMVCCRuntimeForValidationConflict(t *testing.T) *Runtime {
 
 	return &Runtime{
 		Txs:             txs,
-		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1),
+		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1, nil),
 		BlockGasLimit:   10_000_000,
 		TxnStateFactory: parallel.NewParallelBaseTxnState,
 		NewWorkerEVM: func(workerID int, state vm.StateDB) (*vm.EVM, error) {
@@ -338,7 +338,7 @@ func newMVCCRuntimeForReexecutionVisibility(t *testing.T, observed map[int][]uin
 
 	return &Runtime{
 		Txs:             txs,
-		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1),
+		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1, nil),
 		BlockGasLimit:   10_000_000,
 		TxnStateFactory: parallel.NewParallelBaseTxnState,
 		NewWorkerEVM: func(workerID int, state vm.StateDB) (*vm.EVM, error) {

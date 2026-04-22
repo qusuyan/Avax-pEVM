@@ -42,7 +42,7 @@ func TestSharedGasAdmissionSharesRemainingGasAcrossWorkers(t *testing.T) {
 		t.Fatalf("unexpected tx1 gas used: got %d want 2", got)
 	}
 
-	if _, err := core.commitTx(0, tx0, 1); err != nil {
+	if _, err := core.commitTx(0, tx0, 1, 0); err != nil {
 		t.Fatalf("tx0 commit failed: %v", err)
 	}
 	remaining0, err := core.remainingGas(0)
@@ -57,7 +57,7 @@ func TestSharedGasAdmissionSharesRemainingGasAcrossWorkers(t *testing.T) {
 		t.Fatalf("shared gas should match across workers, got worker0=%d worker1=%d want 9", remaining0, remaining1)
 	}
 
-	if _, err := core.commitTx(1, tx1, 2); err != nil {
+	if _, err := core.commitTx(1, tx1, 2, 0); err != nil {
 		t.Fatalf("tx1 commit failed: %v", err)
 	}
 	remaining0, err = core.remainingGas(0)
@@ -97,7 +97,7 @@ func TestPerWorkerGasAdmissionIsolatesWorkers(t *testing.T) {
 	}
 	defer core.releaseExecutionData(tx1)
 
-	if _, err := core.commitTx(0, tx0, 1); err != nil {
+	if _, err := core.commitTx(0, tx0, 1, 0); err != nil {
 		t.Fatalf("tx0 commit failed: %v", err)
 	}
 
@@ -116,7 +116,7 @@ func TestPerWorkerGasAdmissionIsolatesWorkers(t *testing.T) {
 		t.Fatalf("worker 1 should be unchanged by worker 0 commit: got %d want 10", remaining1)
 	}
 
-	if _, err := core.commitTx(1, tx1, 2); err != nil {
+	if _, err := core.commitTx(1, tx1, 2, 0); err != nil {
 		t.Fatalf("tx1 commit failed: %v", err)
 	}
 	remaining0, err = core.remainingGas(0)
@@ -157,7 +157,7 @@ func TestPerWorkerGasAdmissionExecuteUsesWorkerSpecificRemainingGas(t *testing.T
 	if err != nil {
 		t.Fatalf("tx0 execute failed: %v", err)
 	}
-	if _, err := core.commitTx(0, tx0, 1); err != nil {
+	if _, err := core.commitTx(0, tx0, 1, 0); err != nil {
 		t.Fatalf("tx0 commit failed: %v", err)
 	}
 	core.releaseExecutionData(tx0)
@@ -287,7 +287,7 @@ func TestPerWorkerGasAdmissionExhaustionDoesNotMutateOtherWorkers(t *testing.T) 
 	}
 	defer core.releaseExecutionData(tx0)
 
-	if _, err := core.commitTx(0, tx0, 1); err == nil || err.Error() != "gas limit reached" {
+	if _, err := core.commitTx(0, tx0, 1, 0); err == nil || err.Error() != "gas limit reached" {
 		t.Fatalf("expected gas limit reached for worker 0, got %v", err)
 	}
 

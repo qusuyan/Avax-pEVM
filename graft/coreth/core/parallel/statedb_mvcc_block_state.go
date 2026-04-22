@@ -278,9 +278,11 @@ type StateDBMVCCBlockState struct {
 
 	logsByTx      []atomic.Pointer[txLogs]
 	preimagesByTx []atomic.Pointer[txPreimages]
+
+	gasMeter stateAccessGasMeter
 }
 
-func NewStateDBMVCCBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int) *StateDBMVCCBlockState {
+func NewStateDBMVCCBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int, pricer StateAccessGasPricer) *StateDBMVCCBlockState {
 	numTx := len(txHashes)
 	return &StateDBMVCCBlockState{
 		statedb:       statedb,
@@ -288,7 +290,12 @@ func NewStateDBMVCCBlockState(statedb *state.StateDB, txHashes []common.Hash, wo
 		baseline:      newStateReaderCache(statedb, workerCount),
 		logsByTx:      make([]atomic.Pointer[txLogs], numTx),
 		preimagesByTx: make([]atomic.Pointer[txPreimages], numTx),
+		gasMeter:      stateAccessGasMeter{pricer: pricer},
 	}
+}
+
+func (b *StateDBMVCCBlockState) BindWorkerGasMeter(meter WorkerGasMeter) {
+	b.gasMeter.meter = meter
 }
 
 func (b *StateDBMVCCBlockState) getOrCreateAccount(addr common.Address) *mvccAccountObjectStates {
@@ -450,7 +457,7 @@ func (b *StateDBMVCCBlockState) Logs() []*types.Log {
 	return out
 }
 
-func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, ws *TxWriteSet) error {
+func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, workerID int, ws *TxWriteSet) error {
 	if ws == nil {
 		return nil
 	}
@@ -461,6 +468,7 @@ func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, ws *
 		addressesToPrefetch = append(addressesToPrefetch, addr[:])
 		account := b.getOrCreateAccount(addr)
 		deleted := false
+		b.gasMeter.chargeCommitLifecycle(workerID, writes.lifecycle)
 		switch writes.lifecycle {
 		case lifecycleCreated:
 			if err := account.existence.append(VersionedExistence{Exists: true, Version: version}); err != nil {
@@ -504,6 +512,7 @@ func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, ws *
 			}
 		}
 		for slot, storageWrite := range writes.storage {
+			b.gasMeter.chargeCommitWrite(workerID, StorageKey(slot))
 			if err := account.getOrCreateObjectHistory(StorageKey(slot)).append(VersionedValue{Value: *storageWrite, Version: version}); err != nil {
 				panic(err)
 			}
@@ -513,9 +522,12 @@ func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, ws *
 	return nil
 }
 
-func (b *StateDBMVCCBlockState) AddLogs(txIndex int, logs []*types.Log) error {
+func (b *StateDBMVCCBlockState) AddLogs(txIndex int, workerID int, logs []*types.Log) error {
 	if txIndex < 0 || txIndex >= len(b.logsByTx) {
 		return fmt.Errorf("tx index %d out of range for logs", txIndex)
+	}
+	for _, log := range logs {
+		b.gasMeter.chargeCommitLog(workerID, log)
 	}
 	wrapped := txLogsPool.Get().(*txLogs)
 	wrapped.entries = logs
@@ -523,9 +535,12 @@ func (b *StateDBMVCCBlockState) AddLogs(txIndex int, logs []*types.Log) error {
 	return nil
 }
 
-func (b *StateDBMVCCBlockState) AddPreimages(txIndex int, preimages map[common.Hash][]byte) error {
+func (b *StateDBMVCCBlockState) AddPreimages(txIndex int, workerID int, preimages map[common.Hash][]byte) error {
 	if txIndex < 0 || txIndex >= len(b.preimagesByTx) {
 		return fmt.Errorf("tx index %d out of range for preimages", txIndex)
+	}
+	for _, preimage := range preimages {
+		b.gasMeter.chargeCommitPreimage(workerID, preimage)
 	}
 	wrapped := txPreimagesPool.Get().(*txPreimages)
 	wrapped.entries = preimages
@@ -559,7 +574,8 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			if readSet.extra != nil && readSet.extra.Version != COMMITTED_VERSION {
 				return false
 			}
-			for _, storageRead := range readSet.storage {
+			for slot, storageRead := range readSet.storage {
+				b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
 				if storageRead != nil && *storageRead != nil && (*storageRead).Version != COMMITTED_VERSION {
 					return false
 				}
@@ -615,6 +631,7 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			}
 
 			for slot, storageRead := range readSet.storage {
+				b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
 				if !validateKeyVersion(account, StorageKey(slot), (*storageRead).Version) {
 					return false
 				}

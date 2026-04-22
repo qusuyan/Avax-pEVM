@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft. This document describes a follow-on scheduler change for the deterministic MVCC executor. It does not replace the full design in `doc/done/deterministic_parallel_evm_design.md`; it narrows in on one scheduler race that must be fixed to preserve determinism.
+Done. This document describes the scheduler change shipped for the deterministic MVCC executor. It does not replace the full design in `doc/done/deterministic_parallel_evm_design.md`; it narrows in on one scheduler race that had to be fixed to preserve determinism.
 
 ## Problem
 
@@ -110,7 +110,7 @@ Suppose worker `W` has just finished executing transaction `i`.
 `W` waits until one of the following becomes true:
 
 1. `W` is the worker with the least gas.
-2. Transaction `i-1` has finished validation at a gas strictly lower than `W`'s current gas.
+2. Transaction `i-1` has finished validation at a gas lower than or equal to `W`'s current gas.
 
 Tie-breaking for gas comparisons is always:
 
@@ -140,7 +140,7 @@ Suppose worker `W` has just finished validating transaction `i`.
 `W` waits until one of the following becomes true:
 
 1. `W` is the worker with the least gas.
-2. Transaction `i+1` has finished execution at a gas strictly higher than `W`'s current gas.
+2. Transaction `i+1` has finished execution at a gas lower than or equal to `W`'s current gas.
 
 Again, gas comparisons break ties by worker ID.
 
@@ -150,26 +150,25 @@ When condition 1 becomes true:
 
 When condition 2 becomes true:
 
-- `W` stops waiting to own `validate(i+1)` and returns to next-execution scheduling
+- `W` validates transaction `i+1`
 
 Interpretation:
 
 - once `W` has finished validating `i`, the scheduler should not care whether the neighboring execution task flips to "done" just before or just after one particular poll
-- if successor execution is already deterministically later than `W`, then `W` should not linger waiting to capture `validate(i+1)` through a timing race
-- instead, `W` should continue participating in next-execution scheduling
+- if successor execution is already deterministically before or equal to `W`, then `W` already knows the next validation belongs on its current chain
+- in that case, `W` may immediately continue into `validate(i+1)` without waiting to become least-gas first
 
-This is the key asymmetry in the design:
+This is the key symmetry in the design:
 
 - after execution, a worker may wait to validate its own just-executed transaction once predecessor validation has completed
-- after validation, a worker does not get to validate the successor merely because successor execution is later
-- successor execution becoming later only tells the current worker that it should stop trying to own that future validation
+- after validation, a worker may continue into validating the successor once successor execution has completed at a position before or equal to the worker's current position
 
 ### Why The Inequalities Differ
 
 The direction of the comparison is intentional:
 
 - execution of `i` waits for predecessor validation `i-1` to be before it
-- post-validation waiting observes successor execution `i+1` only to decide that the current worker should stop trying to own that future validation
+- post-validation waiting observes successor execution `i+1` to decide whether the current worker should continue the validation chain immediately
 
 This encodes the canonical dependency chain:
 
@@ -290,7 +289,7 @@ The new rule does not remove that.
 It adds only the second deterministic branch:
 
 - after execution, a worker may validate its own transaction once predecessor validation is deterministically before it
-- after validation, a worker returns to the ordinary least-gas execution rule and does not need special successor-ownership logic
+- after validation, a worker may validate the successor once successor execution is deterministically before or equal to it
 
 However, after a worker observes that it is currently least-gas, it must perform one final validation-availability re-check before actually claiming a new execution task.
 
@@ -306,7 +305,7 @@ Re-check rules:
 
 - if the worker most recently validated transaction `i`:
   - re-check whether `i+1` is ready to validate
-  - re-check whether `execEndPos[i+1]` is lower than the worker's current position
+  - re-check whether `execEndPos[i+1]` is lower than or equal to the worker's current position
   - if so, validate `i+1` instead of taking a new execution task
 
 ### Rule 5: No Decision Should Depend On An Instantaneous `slotReady` Observation
@@ -605,10 +604,9 @@ Suggested responsibilities:
   - if least-gas wins first, perform one final validation re-check before actually claiming a new execution task
 
 - `runAfterCommit(...)`
-  - wait until the current worker is least-gas
-  - before claiming a new execution task, re-check whether successor validation is now available
-  - if successor validation is available and `execEndPos[i+1]` is lower than the current worker position, claim validation of `i+1`
-  - otherwise return control to ordinary execution scheduling
+  - wait until either successor validation is immediately available for this worker or the current worker becomes least-gas
+  - if successor validation is available and `execEndPos[i+1]` is lower than or equal to the current worker position, claim validation of `i+1`
+  - otherwise, once least-gas is won, re-check successor validation before claiming a new execution task
 
 ### 5. Add Explicit Wait Helpers For The New Predicates
 
@@ -632,13 +630,13 @@ Suggested semantics:
   - if `txIndex == 0`, return `true`
   - otherwise require `txExecState[txIndex-1] == slotCommitted`
   - compare `txCommitEndPos[txIndex-1]` with the current worker position
-  - return `true` only if predecessor commit position is strictly earlier
+  - return `true` if predecessor commit position is earlier than or equal to the current worker position
 
 - `successorReadyBefore(...)`:
   - if `txIndex + 1 >= txCount`, return `false`
   - require `txExecState[txIndex+1] == slotReady`
   - compare `txExecEndPos[txIndex+1]` with the current worker position
-  - return `true` only if successor execution position is strictly earlier
+  - return `true` if successor execution position is earlier than or equal to the current worker position
 
 ### 6. Keep `nextValidateToCommit`, But Narrow Its Role
 

@@ -465,6 +465,7 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining, gas)
 	}
 	st.gasRemaining -= gas
+	st.evm.ConsumeTopLevelGas(gas)
 
 	// Check clause 6
 	value, overflow := uint256.FromBig(msg.Value)

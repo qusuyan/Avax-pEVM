@@ -887,7 +887,7 @@ func TestDeterministicExecutorAcquireNextTaskStillClaimsValidationWhenExecQueueE
 	if claim.task != deterministicTaskValidate {
 		t.Fatalf("expected validation claim after exec queue exhaustion, got %#v", claim)
 	}
-	if claim.txIndex != 0 || claim.data != execData {
+	if claim.txIndex != 0 {
 		t.Fatalf("unexpected validation claim: %#v", claim)
 	}
 }

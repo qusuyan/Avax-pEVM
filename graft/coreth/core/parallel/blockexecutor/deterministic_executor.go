@@ -36,10 +36,8 @@ const (
 )
 
 type deterministicClaim struct {
-	task         deterministicTask
-	txIndex      int
-	startVersion parallel.ObjectVersion
-	data         *txExecutionData
+	task    deterministicTask
+	txIndex int
 }
 
 // DeterministicExecutor implements the deterministic MVCC scheduler described
@@ -129,7 +127,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 			case deterministicTaskNone:
 				return
 			case deterministicTaskValidate:
-				err := e.runValidationTask(workerCtx, workerID, claim.txIndex, claim.data, receipts, durations)
+				err := e.runValidationTask(workerCtx, workerID, claim.txIndex, receipts, durations, blockStart)
 				if err != nil {
 					storeErr(err)
 					return
@@ -137,7 +135,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 				previousTask = deterministicTaskValidate
 				previousTx = claim.txIndex
 			case deterministicTaskExecute:
-				err := e.runExecutionTask(workerCtx, workerID, claim.txIndex, claim.startVersion, durations, blockStart)
+				err := e.runExecutionTask(workerCtx, workerID, claim.txIndex, durations, blockStart)
 				if err != nil {
 					storeErr(err)
 					return
@@ -220,12 +218,9 @@ func (e *DeterministicExecutor) acquireNextTask(
 		if shouldValidate {
 			// Validation is claimed directly from the ready slot so ownership is
 			// decided by the lock-free state transition, not by a separate queue.
-			data, claimed, err := e.tryClaimValidationTask(validateTx)
-			if err != nil {
-				return deterministicClaim{}, err
-			}
+			claimed := e.tryClaimValidationTask(validateTx)
 			if claimed {
-				return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx, data: data}, nil
+				return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx}, nil
 			}
 			runtime.Gosched()
 			continue
@@ -244,22 +239,19 @@ func (e *DeterministicExecutor) acquireNextTask(
 				return deterministicClaim{}, err
 			}
 			if shouldValidate {
-				data, claimed, err := e.tryClaimValidationTask(validateTx)
-				if err != nil {
-					return deterministicClaim{}, err
-				}
+				claimed := e.tryClaimValidationTask(validateTx)
 				if claimed {
-					return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx, data: data}, nil
+					return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx}, nil
 				}
 				runtime.Gosched()
 				continue
 			}
-			issued, startVersion, claimed, err := e.tryClaimExecutionTask(selfGas, nextExecToIssue)
+			issued, claimed, err := e.tryClaimExecutionTask(selfGas, nextExecToIssue)
 			if err != nil {
 				return deterministicClaim{}, err
 			}
 			if claimed {
-				return deterministicClaim{task: deterministicTaskExecute, txIndex: issued, startVersion: startVersion}, nil
+				return deterministicClaim{task: deterministicTaskExecute, txIndex: issued}, nil
 			}
 			return deterministicClaim{task: deterministicTaskNone}, nil
 		}
@@ -335,38 +327,36 @@ func (e *DeterministicExecutor) successorReadyBefore(txIndex int, workerPosition
 func (e *DeterministicExecutor) tryClaimExecutionTask(
 	workerGas uint64,
 	nextExecToIssue *atomic.Uint64,
-) (int, parallel.ObjectVersion, bool, error) {
+) (int, bool, error) {
 	issued := int(nextExecToIssue.Add(1) - 1)
 	if issued >= e.core.txCount() {
-		return -1, 0, false, nil
+		return -1, false, nil
 	}
-	startVersion := startVersionForWorkerGas(workerGas)
-	return issued, startVersion, true, nil
+	return issued, true, nil
 }
 
-func (e *DeterministicExecutor) tryClaimValidationTask(txIndex int) (*txExecutionData, bool, error) {
+func (e *DeterministicExecutor) tryClaimValidationTask(txIndex int) bool {
 	if txIndex < 0 || txIndex >= e.core.txCount() {
-		return nil, false, nil
+		return false
 	}
 	if !e.txMeta[txIndex].state.CompareAndSwap(slotReady, slotClaimed) {
-		return nil, false, nil
+		return false
 	}
-	data := e.txExecData[txIndex].data.Load()
-	if data == nil {
-		e.txMeta[txIndex].state.Store(slotReady)
-		return nil, false, fmt.Errorf("tx %d ready without execution data", txIndex)
-	}
-	return data, true, nil
+	return true
 }
 
 func (e *DeterministicExecutor) runExecutionTask(
 	ctx context.Context,
 	workerID int,
 	txIndex int,
-	startVersion parallel.ObjectVersion,
 	durations []slotDurations,
 	blockStart time.Time,
 ) error {
+	workerGas, err := e.core.workerGasConsumed(workerID)
+	if err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	startVersion := startVersionForWorkerGas(workerGas)
 	start := time.Now()
 	data, err := e.core.executeTx(ctx, workerID, txIndex, startVersion)
 	if err != nil {
@@ -377,7 +367,7 @@ func (e *DeterministicExecutor) runExecutionTask(
 
 	// Publish both the execution boundary and execution data before marking the
 	// transaction ready so peers never observe slotReady with partial state.
-	workerGas, err := e.core.workerGasConsumed(workerID)
+	workerGas, err = e.core.workerGasConsumed(workerID)
 	if err != nil {
 		e.core.releaseExecutionData(data)
 		return &TxIndexedError{Index: txIndex, Err: err}
@@ -392,13 +382,18 @@ func (e *DeterministicExecutor) runValidationTask(
 	ctx context.Context,
 	workerID int,
 	txIndex int,
-	data *txExecutionData,
 	receipts types.Receipts,
 	durations []slotDurations,
+	blockStart time.Time,
 ) error {
 	workerGas, err := e.core.workerGasConsumed(workerID)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	data := e.txExecData[txIndex].data.Load()
+	if data == nil {
+		e.txMeta[txIndex].state.Store(slotReady)
+		return fmt.Errorf("tx %d ready without execution data", txIndex)
 	}
 	validateVersion := commitVersionForWorkerGas(workerGas, txIndex)
 	valid, err := e.core.validateTx(ctx, txIndex, data, workerID, validateVersion)

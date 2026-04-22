@@ -202,6 +202,7 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
+	evm.ConsumeTopLevelGas(2000)
 	if err != nil {
 		return nil, err
 	}

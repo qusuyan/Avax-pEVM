@@ -10,6 +10,7 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/vm"
+	ethparams "github.com/ava-labs/libevm/params"
 )
 
 func TestDeterministicExecutorSamplesVersionsFromWorkerGas(t *testing.T) {
@@ -650,8 +651,9 @@ func TestDeterministicExecutorCommitVersionsUniqueAtSameGas(t *testing.T) {
 		if len(cv) != 1 {
 			t.Fatalf("tx %d: expected 1 commit version, got %v", i, cv)
 		}
-		if versionGas(cv[0]) != 0 {
-			t.Fatalf("tx %d: expected gas=0, got gas=%d", i, versionGas(cv[0]))
+		wantGas := uint64(i+1) * ethparams.TxGas
+		if versionGas(cv[0]) != wantGas {
+			t.Fatalf("tx %d: expected gas=%d, got gas=%d", i, wantGas, versionGas(cv[0]))
 		}
 		wantIndex := uint64(i + 1)
 		if versionIndex(cv[0]) != wantIndex {

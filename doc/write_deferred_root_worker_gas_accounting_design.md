@@ -4,13 +4,15 @@
 
 Draft. This document refines `doc/done/validation_commit_worker_gas_accounting_design.md` for write-heavy transactions.
 
-The existing implementation makes deterministic validation and write-set commit work visible to the scheduler, but it still treats write opcode gas as if it corresponded to time spent during block execution. For `SSTORE`, `CREATE`, and `SELFDESTRUCT`, some of the gas cost represents work that is paid later when the updated trie/Merkle root is computed during block validation and commit. That later work is important for end-to-end block processing, but it is not part of the block execution phase we are trying to schedule.
+The existing implementation makes deterministic validation visible to the scheduler, but it still treats write opcode gas as if it corresponded to time spent during block execution. For `SSTORE`, `CREATE`, and `SELFDESTRUCT`, some of the gas cost represents work that is paid later when the updated trie/Merkle root is computed during block validation and commit. That later work is important for end-to-end block processing, but it is not part of the block execution phase we are trying to schedule.
+
+Deterministic write-set commit gas is intentionally out of scope for this step. Charging gas while `CommitTxn` is publishing a write set can make a later-gas transaction observe a snapshot that should include the committing transaction before all of that transaction's writes are visible. For now, deterministic commit writes, logs, and preimages should not advance worker gas. A future end-version design is tracked in `doc/todo_commit_end_version_write_gas_design.md`.
 
 Follow-up questions that are intentionally outside this first implementation are tracked in `doc/write_gas_accounting_open_questions.md`.
 
 ## Problem
 
-The deterministic executor schedules workers by each worker EVM's cumulative top-level gas. That signal should approximate time spent in block execution, including deterministic validation and in-memory write-set commit.
+The deterministic executor schedules workers by each worker EVM's cumulative top-level gas. That signal should approximate time spent in block execution and deterministic validation. It should not currently include deterministic write-set commit work because commit publishes state incrementally.
 
 For reads, EVM gas is a reasonable proxy for execution time:
 
@@ -25,7 +27,7 @@ For writes, the relationship is weaker:
 - `SELFDESTRUCT` during execution records lifecycle and balance effects.
 - the expensive persistent trie update and updated Merkle root computation happen later, during block validation and commit, after transaction execution and deterministic commit have completed.
 
-If the scheduler charges writes using full opcode gas during execution or full opcode-shaped gas during deterministic commit, it imports gas that corresponds to later block validation/commit work into the block-execution worker clock. That can make write-heavy workers look slower than they are during execution and can reduce scheduling quality.
+If the scheduler charges writes using full opcode gas during execution, it imports gas that corresponds to later block validation/commit work into the block-execution worker clock. That can make write-heavy workers look slower than they are during execution and can reduce scheduling quality.
 
 ## Goal
 
@@ -34,7 +36,7 @@ Charge write operations according to the work performed in the phase that is cur
 Concretely:
 
 - during transaction execution, `SSTORE`, `CREATE`, and `SELFDESTRUCT` should advance worker gas by an execution-phase write cost, not by their full consensus gas cost
-- during deterministic commit, storage writes and lifecycle changes should advance worker gas by a commit-phase write-set cost, not by full `SSTORE`, `CREATE`, or `SELFDESTRUCT` opcode costs
+- during deterministic commit, storage writes, lifecycle changes, logs, and preimages should not advance worker gas until a commit-end-version publication design is implemented
 - trie hashing, updated root computation, and trie database commit work performed later during block validation/commit should not be charged to deterministic worker gas
 - receipt gas, block gas admission, sender fee charging, and consensus execution semantics must remain unchanged
 
@@ -72,7 +74,7 @@ We need four separate accounting concepts:
 | --- | --- | --- | --- |
 | Consensus gas | EVM/block validity, fees, receipts | Yes | Not directly |
 | Execution scheduler gas | Worker progress while executing opcodes | No | Yes |
-| Commit scheduler gas | Worker progress while applying deterministic write sets | No | Yes |
+| Commit scheduler gas | Worker progress while applying deterministic write sets | No | No, deferred |
 | Later root/writeback cost | Updated Merkle root and trie/database commit during block validation/commit | No | No, for this design |
 
 The current implementation partially separates the first two by using worker EVM top-level gas, but the worker gas still follows ordinary gas too closely for write opcodes. The next step is to make write-op scheduler gas phase-aware.
@@ -97,13 +99,14 @@ topLevelGasUsed increment = write scheduler cost
 
 The write scheduler cost should be installed for `SSTORE`, `CREATE`, `CREATE2`, and `SELFDESTRUCT`. It should represent the execution-time work we care about scheduling, excluding the part of ordinary gas that corresponds to later trie/root work.
 
-During deterministic commit, keep the current worker-gas-meter plumbing and charge sites. The change is only the scheduler cost returned for storage writes and lifecycle writes: commit should use the same write scheduler accounting policy rather than full opcode-shaped gas.
+During deterministic commit, do not charge worker gas. The existing commit charge helper call sites may remain as no-ops for now, but they must not advance `topLevelGasUsed` while write-set publication is in progress.
 
 This keeps the implementation small:
 
 - EVM gas-left, refunds, receipts, and block admission stay unchanged
 - `topLevelGasUsed` becomes the scheduler signal and may differ from ordinary gas for write opcodes
-- `StateAccessGasPricer` remains the commit-time mapping layer
+- validation-read gas accounting remains scheduler-visible
+- commit write/log/preimage gas accounting is deferred to `doc/todo_commit_end_version_write_gas_design.md`
 - deterministic executor scheduling logic remains unchanged
 
 ## Transaction Execution Accounting
@@ -211,49 +214,28 @@ The key requirement is that write opcodes can increment `topLevelGasUsed` by les
 
 ## Deterministic Commit Accounting
 
-The existing `StateAccessGasPricer` should remain. It currently maps:
+Commit scheduler gas should be zero for this step.
 
-- commit storage write -> scheduler `SSTORE`
-- commit create lifecycle -> scheduler `CREATE`
-- commit self-destruct lifecycle -> scheduler `SELFDESTRUCT`
-
-The mapping shape is fine, but the scheduler costs for these operations should change. Instead of returning the full opcode-shaped scheduler gas, it should return the write scheduler cost that corresponds to deterministic write-set commit work.
-
-Commit should charge the cost of applying the deterministic write set to the in-memory block state:
-
-- append/store a versioned storage value
-- append/store account existence lifecycle
-- merge balance delta if relevant
-- store balance, nonce, code-hash, and code metadata if relevant
-- maintain MVCC or last-writer-wins data structures
-- enqueue/prefetch addresses if the implementation does so as part of commit
-
-Commit should not charge for:
-
-- full `SSTORE` opcode cost
-- full `CREATE` opcode cost
-- full `SELFDESTRUCT` opcode cost
-- updated storage root calculation
-- updated account root calculation
-- trie database commit
-
-For account metadata fields, validation and commit should charge a small scheduler cost rather than treating them as free:
-
-- validation reads of balance, nonce, code-hash, and code should charge the scheduler accounting cost for `BALANCE`
-- commit writes of balance, nonce, code-hash, and code should also charge the scheduler accounting cost for `BALANCE`
-- this is only for validation and deterministic commit accounting; do not add a separate metadata scheduler charge during transaction execution because execution already goes through the normal gas path, including intrinsic gas where applicable
-- account existence and extra-data accesses can remain free for this step unless benchmarks show they matter
-
-The current commit charge sites are still the right sites:
+The reason is correctness, not pricing. `CommitTxn` publishes a transaction's write set incrementally through:
 
 - `StateDBMVCCBlockState.ApplyWriteSet`
 - `StateDBLastWriterBlockState.ApplyWriteSet`
 - `AddLogs`
 - `AddPreimages`
 
-But the write lifecycle/storage costs they pull from the pricer should be updated to the new scheduler costs.
+If those paths advance worker gas while only part of the write set is visible, another worker can start a later-gas transaction and select a snapshot/version that logically includes the committing transaction before all of its writes have been published. That can make the later transaction miss some writes from the committing transaction.
 
-No new pricer interface is required for this step. Commit-time code can continue to ask for scheduler costs through the existing pricer and VM scheduler-cost lookup path; the values returned for write opcodes need to change, and account metadata validation/commit should map to the scheduler `BALANCE` cost.
+For now:
+
+- commit storage writes do not charge scheduler gas
+- commit lifecycle writes do not charge scheduler gas
+- commit balance, nonce, code-hash, code, extra, and existence writes do not charge scheduler gas
+- commit logs and preimages do not charge scheduler gas
+- validation reads remain scheduler-visible
+
+The current commit helper functions may remain in place as explicit no-ops. This keeps the call-site shape available for the future design without reintroducing the visibility race.
+
+Reintroducing commit scheduler gas requires computing a commit-end version before publishing the write set and then publishing every write at that end version. That future work is tracked in `doc/todo_commit_end_version_write_gas_design.md`.
 
 ## Initial Pricing Policy
 
@@ -266,13 +248,9 @@ Recommended starting rules:
 | Execution | `SSTORE` | fixed storage write-record cost |
 | Execution | `CREATE` / `CREATE2` | fixed create-record cost |
 | Execution | `SELFDESTRUCT` | fixed destruct-record cost |
-| Commit | storage slot write | fixed MVCC/LWW storage append/store cost |
-| Commit | account create lifecycle | fixed lifecycle append/store cost |
-| Commit | account self-destruct lifecycle | fixed destruct-record cost |
 | Validation | balance / nonce / code-hash / code read | scheduler `BALANCE` cost |
-| Commit | balance / nonce / code-hash / code write | scheduler `BALANCE` cost |
+| Commit | any state write, lifecycle, log, or preimage | `0` until commit-end-version design |
 | Validation / Commit | account existence / extra | `0` for now |
-| Commit | logs / preimages | keep the existing log/preimage scheduler charges |
 | Block validation/commit | root/hash/trie commit | not charged to deterministic worker gas |
 
 Do not make `topLevelGasUsed` blindly follow full opcode gas for write operations. Full opcode gas intentionally includes economic considerations and costs that correspond to later state-root work, which are not aligned with deterministic execution time.
@@ -291,7 +269,7 @@ The deterministic executor should keep its current sampling structure:
 The change is what the samples observe:
 
 - after execution, write-heavy transactions should have advanced by execution-phase write costs rather than full write opcode gas
-- after commit, write-heavy transactions should have advanced by write-set commit costs rather than full opcode-shaped commit costs
+- after commit, worker gas should not advance due to write-set publication
 - successors should continue comparing against `execCompletionPos` and `commitCompletionPos` exactly as they do today
 
 No deterministic ordering rule needs to change if `TopLevelGasConsumed()` remains the scheduler clock.
@@ -304,7 +282,7 @@ Commit versions should continue to be chosen before `CommitTxn` applies the writ
 commitVersion = commitVersionForWorkerGas(workerGasBeforeCommit, txIndex)
 ```
 
-Then `CommitTxn` may charge commit scheduler gas while applying the write set. After commit, the executor should re-sample worker gas and publish:
+`CommitTxn` must not charge commit scheduler gas while applying the write set. After commit, the executor should re-sample worker gas and publish:
 
 ```text
 commitCompletionPos = workerPositionForGas(workerGasAfterCommit, workerID)
@@ -314,8 +292,9 @@ This preserves the current meaning:
 
 - the write version identifies the logical serialization point of the transaction
 - the completion position identifies when the committing worker finished the commit work for successor scheduling
+- because commit does not charge worker gas, `workerGasAfterCommit` should match `workerGasBeforeCommit` unless unrelated execution/validation accounting changed the worker clock outside commit
 
-The commit-phase write charge affects successors, not the already assigned version of the committing transaction.
+The commit completion position is still published only after the full write set, logs, and preimages are visible. That preserves the ordering barrier without allowing a partially published commit to advertise a later gas position.
 
 ## Interaction With Per-Worker Gas Admission
 
@@ -325,8 +304,9 @@ Specifically:
 
 - `ExecutionResult.GasUsed` remains the amount consumed from the per-worker block gas admission controller
 - receipts continue to use consensus cumulative gas
-- scheduler write charges must not reduce remaining block gas
-- scheduler write charges must not make an otherwise valid transaction fail admission
+- execution scheduler write charges must not reduce remaining block gas
+- execution scheduler write charges must not make an otherwise valid transaction fail admission
+- commit paths currently have no scheduler write charges
 
 This preserves the separation introduced by the earlier design.
 
@@ -341,7 +321,7 @@ Before choosing final constants, add or reuse metrics that split:
 - state root hashing time
 - trie database commit time
 
-Then calibrate write scheduler constants against the first three categories only. Root hashing and trie commit metrics should inform separate optimization work, not deterministic worker gas.
+Then calibrate execution write scheduler constants against transaction execution and deterministic validation categories only. Deterministic write-set commit time should be measured so the future commit-end-version design has data, but it should not be folded into worker gas in this step. Root hashing and trie commit metrics should inform separate optimization work, not deterministic worker gas.
 
 Useful benchmark blocks:
 
@@ -362,11 +342,9 @@ Add tests that verify:
 - non-write opcodes still increment `topLevelGasUsed` by ordinary gas consumed
 - write opcodes still consume ordinary gas and produce unchanged gas-left/refund behavior
 - deterministic `execCompletionPos` changes when execution write scheduler constants change
-- deterministic `commitCompletionPos` changes when commit write scheduler constants change
-- commit storage writes use the revised scheduler accounting cost for `SSTORE`
-- commit lifecycle changes use the revised scheduler accounting costs for `CREATE` and `SELFDESTRUCT`
-- validation reads and commit writes for balance, nonce, code-hash, and code use the scheduler accounting cost for `BALANCE`
-- logs and preimages keep their existing behavior unless intentionally changed
+- deterministic `commitCompletionPos` does not advance due to commit write/log/preimage publication
+- commit storage writes, lifecycle changes, metadata writes, logs, and preimages do not charge scheduler gas
+- validation reads for balance, nonce, code-hash, and code use the scheduler accounting cost for `BALANCE` if that metadata-read policy is implemented
 
 For regression coverage, include a test where two workers execute:
 
@@ -379,10 +357,10 @@ The write-heavy transaction should not be delayed in worker ordering as if later
 
 1. Add or update VM scheduler accounting costs for `SSTORE`, `CREATE`, `CREATE2`, and `SELFDESTRUCT`.
 2. Change EVM execution so ordinary gas accounting is untouched but write opcodes increment `topLevelGasUsed` by the scheduler accounting cost.
-3. Keep `StateAccessGasPricer` in place, but make its commit storage/lifecycle costs resolve to the revised scheduler accounting costs and make balance/nonce/code-hash/code validation/commit costs resolve to scheduler `BALANCE`.
-4. Keep MVCC and LWW block-state charge sites unchanged unless minor call-site adjustments are needed.
+3. Keep deterministic commit charge helpers as no-ops so write-set publication does not advance worker gas.
+4. If metadata validation-read accounting is implemented, make balance/nonce/code-hash/code validation reads resolve to scheduler `BALANCE`.
 5. Keep deterministic executor sampling logic unchanged, but update tests to assert the new sampled positions.
-6. Add benchmarks and tune constants from execution/validation/commit time, excluding root hashing and trie commit time.
+6. Add benchmarks and tune constants from execution and validation time, excluding deterministic commit, root hashing, and trie commit time.
 
 ## Summary
 
@@ -392,7 +370,7 @@ That means:
 
 - `SSTORE`, `CREATE`, and `SELFDESTRUCT` need revised scheduler accounting costs in the VM
 - EVM ordinary gas accounting stays untouched while `topLevelGasUsed` changes for write opcodes
-- deterministic commit needs write-set commit costs instead of full opcode-shaped costs
-- validation and commit should charge balance, nonce, code-hash, and code accesses using the scheduler `BALANCE` cost
+- deterministic commit should not charge write-set, log, or preimage scheduler gas until commit-end-version publication is designed
+- validation reads may charge balance, nonce, code-hash, and code accesses using the scheduler `BALANCE` cost
 - receipt gas and block gas admission stay unchanged
 - later root hashing remains measured separately and is not folded into worker ordering

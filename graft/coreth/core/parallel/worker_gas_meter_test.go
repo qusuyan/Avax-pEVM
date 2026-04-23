@@ -195,3 +195,21 @@ func TestStateAccessGasMeterChargesCorrectWorker(t *testing.T) {
 		t.Errorf("worker 1 (2 reads) should be charged twice worker 0 (1 read): w0=%d w1=%d", mock.charges[0], mock.charges[1])
 	}
 }
+
+func TestStateAccessGasMeterDoesNotChargeCommitPath(t *testing.T) {
+	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
+	if err != nil {
+		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)
+	}
+	mock := newMockWorkerGasMeter()
+	m := &stateAccessGasMeter{meter: mock, pricer: pricer}
+
+	m.chargeCommitLifecycle(0, lifecycleCreated)
+	m.chargeCommitWrite(0, testSlot)
+	m.chargeCommitLog(0, &types.Log{Topics: []common.Hash{{}}})
+	m.chargeCommitPreimage(0, []byte{0x01})
+
+	if total := mock.charges[0]; total != 0 {
+		t.Fatalf("commit path charged worker gas: got %d want 0", total)
+	}
+}

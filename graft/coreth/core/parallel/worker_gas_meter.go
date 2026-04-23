@@ -35,11 +35,11 @@ type StateAccessGasPricer interface {
 // defaultStateAccessGasPricer implements StateAccessGasPricer by drawing costs
 // from the VM's fork-aware instruction set via LookupSchedulerAccountingCost.
 type defaultStateAccessGasPricer struct {
-	sloadCost       uint64
-	sstoreCost      uint64
-	createCost      uint64
+	sloadCost        uint64
+	sstoreCost       uint64
+	createCost       uint64
 	selfdestructCost uint64
-	logCosts        [5]uint64 // LOG0..LOG4
+	logCosts         [5]uint64 // LOG0..LOG4
 }
 
 // NewDefaultStateAccessGasPricer constructs a pricer that draws its constants
@@ -154,29 +154,20 @@ func (m *stateAccessGasMeter) chargeValidationRead(workerID int, key AccountFiel
 }
 
 func (m *stateAccessGasMeter) chargeCommitLifecycle(workerID int, lifecycle AccountLifecycle) {
-	if m == nil || m.pricer == nil {
-		return
-	}
-	m.charge(workerID, m.pricer.CommitLifecycleCost(lifecycle))
+	// Commit-time writes publish versioned state incrementally. Charging worker
+	// gas here can make the write version lag the worker's live gas while the
+	// write set is still partially visible, so commit currently has zero
+	// scheduler-gas cost. See doc/todo_commit_end_version_write_gas_design.md.
 }
 
 func (m *stateAccessGasMeter) chargeCommitWrite(workerID int, key AccountFieldKey) {
-	if m == nil || m.pricer == nil {
-		return
-	}
-	m.charge(workerID, m.pricer.CommitWriteCost(key))
+	// See chargeCommitLifecycle.
 }
 
 func (m *stateAccessGasMeter) chargeCommitLog(workerID int, log *types.Log) {
-	if m == nil || m.pricer == nil || log == nil {
-		return
-	}
-	m.charge(workerID, m.pricer.CommitLogCost(len(log.Topics)))
+	// See chargeCommitLifecycle.
 }
 
 func (m *stateAccessGasMeter) chargeCommitPreimage(workerID int, preimage []byte) {
-	if m == nil || m.pricer == nil {
-		return
-	}
-	m.charge(workerID, m.pricer.CommitPreimageCost(len(preimage)))
+	// See chargeCommitLifecycle.
 }

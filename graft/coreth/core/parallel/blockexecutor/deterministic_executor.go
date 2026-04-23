@@ -415,7 +415,8 @@ func (e *DeterministicExecutor) runValidationTask(
 	}
 
 	// Re-sample after validation to incorporate any gas charged during
-	// ValidateReadSet before computing the final commit version.
+	// ValidateReadSet. Commit itself deliberately does not charge worker gas,
+	// so this is also the commit-finish gas used for the published version.
 	workerGas, err = e.core.workerGasConsumed(workerID)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
@@ -432,8 +433,9 @@ func (e *DeterministicExecutor) runValidationTask(
 		e.txMeta[txIndex].state.Store(slotReady)
 		return &TxIndexedError{Index: txIndex, Err: result.Err}
 	}
-	// Re-sample after commit to incorporate gas charged during ApplyWriteSet,
-	// AddLogs, and AddPreimages, so successors see the correct commit boundary.
+	// Re-sample after commit to publish the completed boundary. Commit does not
+	// charge worker gas, so this should match the version used for writes while
+	// still being recorded only after the full write set is visible.
 	workerGas, err = e.core.workerGasConsumed(workerID)
 	if err != nil {
 		e.txMeta[txIndex].state.Store(slotCommitted)

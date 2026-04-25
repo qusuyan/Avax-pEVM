@@ -559,17 +559,29 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			if readSet.exists != nil && readSet.exists.Version != COMMITTED_VERSION {
 				return false
 			}
-			if readSet.balance != nil && readSet.balance.Version != COMMITTED_VERSION {
-				return false
+			if readSet.balance != nil {
+				b.gasMeter.chargeValidationRead(workerID, BalanceKey())
+				if readSet.balance.Version != COMMITTED_VERSION {
+					return false
+				}
 			}
-			if readSet.nonce != nil && readSet.nonce.Version != COMMITTED_VERSION {
-				return false
+			if readSet.nonce != nil {
+				b.gasMeter.chargeValidationRead(workerID, NonceKey())
+				if readSet.nonce.Version != COMMITTED_VERSION {
+					return false
+				}
 			}
-			if readSet.codeHash != nil && readSet.codeHash.Version != COMMITTED_VERSION {
-				return false
+			if readSet.codeHash != nil {
+				b.gasMeter.chargeValidationRead(workerID, CodeHashKey())
+				if readSet.codeHash.Version != COMMITTED_VERSION {
+					return false
+				}
 			}
-			if readSet.code != nil && readSet.code.Version != COMMITTED_VERSION {
-				return false
+			if readSet.code != nil {
+				b.gasMeter.chargeValidationRead(workerID, CodeKey())
+				if readSet.code.Version != COMMITTED_VERSION {
+					return false
+				}
 			}
 			if readSet.extra != nil && readSet.extra.Version != COMMITTED_VERSION {
 				return false
@@ -607,24 +619,28 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			}
 
 			if readSet.balance != nil {
+				b.gasMeter.chargeValidationRead(workerID, BalanceKey())
 				if !validateKeyVersion(account, BalanceKey(), readSet.balance.Version) {
 					return false
 				}
 			}
 
 			if readSet.nonce != nil {
+				b.gasMeter.chargeValidationRead(workerID, NonceKey())
 				if !validateKeyVersion(account, NonceKey(), readSet.nonce.Version) {
 					return false
 				}
 			}
 
 			if readSet.codeHash != nil {
+				b.gasMeter.chargeValidationRead(workerID, CodeHashKey())
 				if !validateKeyVersion(account, CodeHashKey(), readSet.codeHash.Version) {
 					return false
 				}
 			}
 
 			if readSet.code != nil {
+				b.gasMeter.chargeValidationRead(workerID, CodeKey())
 				if !validateKeyVersion(account, CodeKey(), readSet.code.Version) {
 					return false
 				}
@@ -632,6 +648,9 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 
 			for slot, storageRead := range readSet.storage {
 				b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
+				if *storageRead == nil {
+					continue
+				}
 				if !validateKeyVersion(account, StorageKey(slot), (*storageRead).Version) {
 					return false
 				}

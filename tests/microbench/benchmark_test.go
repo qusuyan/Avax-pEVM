@@ -113,7 +113,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec", "first_execution_time_ms", "reexecution_time_ms", "reexecution_first_exec_time_ms", "first_execution_finish_time_ms", "parallel_reader_time_ms"}
+	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec", "first_execution_time_ms", "readset_validation_time_ms", "reexecution_time_ms", "write_set_commit_time_ms", "reexecution_first_exec_time_ms", "first_execution_finish_time_ms", "parallel_reader_time_ms", "first_execution_gas_ratio", "readset_validation_gas_ratio", "reexecution_gas_ratio", "write_set_commit_gas_ratio"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
@@ -393,10 +393,16 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	var cumulativeCommitTime int64
 	var cumulativeReexec int64
 	var cumulativeFirstExecutionTime int64
+	var cumulativeReadSetValidationTime int64
 	var cumulativeReexecutionTime int64
+	var cumulativeWriteSetCommitTime int64
 	var cumulativeReexecutionFirstExecTime int64
 	var cumulativeFirstExecutionFinishTime int64
 	var cumulativeParallelReaderTime int64
+	var cumulativeFirstExecutionGasRatio float64
+	var cumulativeReadSetValidationGasRatio float64
+	var cumulativeReexecutionGasRatio float64
+	var cumulativeWriteSetCommitGasRatio float64
 
 	for i := 0; i < b.N; i++ {
 		chainDataDir := setup.ChainDataDir(i)
@@ -436,7 +442,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		}
 
 		b.StopTimer()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
@@ -447,10 +453,16 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		cumulativeCommitTime += commitTime
 		cumulativeReexec += reexec
 		cumulativeFirstExecutionTime += firstExecutionTime
+		cumulativeReadSetValidationTime += readSetValidationTime
 		cumulativeReexecutionTime += reexecutionTime
+		cumulativeWriteSetCommitTime += writeSetCommitTime
 		cumulativeReexecutionFirstExecTime += reexecutionFirstExecTime
 		cumulativeFirstExecutionFinishTime += firstExecutionFinishTime
 		cumulativeParallelReaderTime += parallelReaderTime
+		cumulativeFirstExecutionGasRatio += firstExecutionGasRatio
+		cumulativeReadSetValidationGasRatio += readSetValidationGasRatio
+		cumulativeReexecutionGasRatio += reexecutionGasRatio
+		cumulativeWriteSetCommitGasRatio += writeSetCommitGasRatio
 		chain.Stop()
 		if chainDataDir != "" {
 			if err := os.RemoveAll(chainDataDir); err != nil {
@@ -465,20 +477,33 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	commitTime := float64(0)
 	reexecute := float64(0)
 	firstExecutionTime := float64(0)
+	readSetValidationTime := float64(0)
 	reexecutionTime := float64(0)
+	writeSetCommitTime := float64(0)
 	reexecutionFirstExecTime := float64(0)
 	firstExecutionFinishTime := float64(0)
 	parallelReaderTime := float64(0)
+	firstExecutionGasRatio := float64(0)
+	readSetValidationGasRatio := float64(0)
+	reexecutionGasRatio := float64(0)
+	writeSetCommitGasRatio := float64(0)
 	if b.N > 0 {
 		latencyPerOp = b.Elapsed().Nanoseconds() / int64(b.N)
 		execTime = float64(cumulativeExecTime) / float64(b.N)
 		validationTime = float64(cumulativeValidationTime) / float64(b.N)
 		commitTime = float64(cumulativeCommitTime) / float64(b.N)
 		reexecute = float64(cumulativeReexec) / float64(b.N)
-		parallelReaderTime = float64(cumulativeParallelReaderTime) / float64(b.N*cfg.NumBlocks*cfg.TxsPerBlock)
-		firstExecutionTime = float64(cumulativeFirstExecutionTime) / float64(b.N*cfg.NumBlocks*cfg.TxsPerBlock)
+		totalTxs := b.N * cfg.NumBlocks * cfg.TxsPerBlock
+		parallelReaderTime = float64(cumulativeParallelReaderTime) / float64(totalTxs)
+		firstExecutionTime = float64(cumulativeFirstExecutionTime) / float64(totalTxs)
+		readSetValidationTime = float64(cumulativeReadSetValidationTime) / float64(totalTxs)
+		writeSetCommitTime = float64(cumulativeWriteSetCommitTime) / float64(totalTxs)
+		firstExecutionGasRatio = cumulativeFirstExecutionGasRatio / float64(totalTxs)
+		readSetValidationGasRatio = cumulativeReadSetValidationGasRatio / float64(totalTxs)
+		writeSetCommitGasRatio = cumulativeWriteSetCommitGasRatio / float64(totalTxs)
 		if cumulativeReexec > 0 {
 			reexecutionTime = float64(cumulativeReexecutionTime) / float64(cumulativeReexec)
+			reexecutionGasRatio = cumulativeReexecutionGasRatio / float64(cumulativeReexec)
 			reexecutionFirstExecTime = float64(cumulativeReexecutionFirstExecTime) / float64(cumulativeReexec)
 			firstExecutionFinishTime = float64(cumulativeFirstExecutionFinishTime) / float64(cumulativeReexec)
 		}
@@ -498,10 +523,16 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		strconv.FormatFloat(commitTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(reexecute, 'f', 2, 64),
 		strconv.FormatFloat(firstExecutionTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(readSetValidationTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(reexecutionTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(writeSetCommitTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(reexecutionFirstExecTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(firstExecutionFinishTime/1e6, 'f', 3, 64),
 		strconv.FormatFloat(parallelReaderTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(firstExecutionGasRatio, 'f', 12, 64),
+		strconv.FormatFloat(readSetValidationGasRatio, 'f', 12, 64),
+		strconv.FormatFloat(reexecutionGasRatio, 'f', 12, 64),
+		strconv.FormatFloat(writeSetCommitGasRatio, 'f', 12, 64),
 	}); err != nil {
 		b.Fatalf("failed to write CSV row: %v", err)
 	}
@@ -658,19 +689,26 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 		b.StopTimer()
 		pprof.StopCPUProfile()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		b.ReportMetric(float64(reexec), "reexec")
 		if numBlocks > 0 && txsPerBlock > 0 {
-			b.ReportMetric(float64(firstExecutionTime)/float64(numBlocks*txsPerBlock)/1e6, "firstExecTimeMs")
-			b.ReportMetric(float64(parallelReaderTime)/float64(numBlocks*txsPerBlock)/1e6, "parallelReaderTimeMs")
+			totalTxs := float64(numBlocks * txsPerBlock)
+			b.ReportMetric(float64(firstExecutionTime)/totalTxs/1e6, "firstExecTimeMs")
+			b.ReportMetric(float64(readSetValidationTime)/totalTxs/1e6, "readSetValidationTimeMs")
+			b.ReportMetric(float64(writeSetCommitTime)/totalTxs/1e6, "writeSetCommitTimeMs")
+			b.ReportMetric(float64(parallelReaderTime)/totalTxs/1e6, "parallelReaderTimeMs")
+			b.ReportMetric(firstExecutionGasRatio/totalTxs, "firstExecutionGasRatio")
+			b.ReportMetric(readSetValidationGasRatio/totalTxs, "readSetValidationGasRatio")
+			b.ReportMetric(writeSetCommitGasRatio/totalTxs, "writeSetCommitGasRatio")
 		}
 		if reexec > 0 {
 			b.ReportMetric(float64(reexecutionTime)/float64(reexec)/1e6, "reexecTimeMs")
 			b.ReportMetric(float64(reexecutionFirstExecTime)/float64(reexec)/1e6, "reexecFirstExecTimeMs")
 			b.ReportMetric(float64(firstExecutionFinishTime)/float64(reexec)/1e6, "firstExecFinishTimeMs")
+			b.ReportMetric(reexecutionGasRatio/float64(reexec), "reexecutionGasRatio")
 		}
 		chain.Stop()
 		if chainDataDir != "" {

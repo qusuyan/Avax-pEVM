@@ -20,11 +20,17 @@ const (
 )
 
 type slotDurations struct {
-	firstExecution       time.Duration
-	firstExecutionFinish time.Duration
-	reExecution          time.Duration
-	reExecCount          int64
-	_                    [4]time.Duration // padding to avoid false sharing
+	firstExecution         time.Duration
+	firstExecutionFinish   time.Duration
+	readSetValidation      time.Duration
+	reExecution            time.Duration
+	writeSetCommit         time.Duration
+	reExecCount            int64
+	firstExecutionRatio    float64
+	readSetValidationRatio float64
+	reExecutionRatio       float64
+	writeSetCommitRatio    float64
+	_                      [6]time.Duration // padding to avoid false sharing
 }
 
 // SequentialValidateExecutor implements:

@@ -498,24 +498,28 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, _ ObjectVer
 		}
 
 		if readSet.balance != nil {
+			b.gasMeter.chargeValidationRead(workerID, BalanceKey())
 			if !validateKeyVersion(addr, BalanceKey(), readSet.balance.Version) {
 				return false
 			}
 		}
 
 		if readSet.nonce != nil {
+			b.gasMeter.chargeValidationRead(workerID, NonceKey())
 			if !validateKeyVersion(addr, NonceKey(), readSet.nonce.Version) {
 				return false
 			}
 		}
 
 		if readSet.code != nil {
+			b.gasMeter.chargeValidationRead(workerID, CodeKey())
 			if !validateKeyVersion(addr, CodeKey(), readSet.code.Version) {
 				return false
 			}
 		}
 
 		if readSet.codeHash != nil {
+			b.gasMeter.chargeValidationRead(workerID, CodeHashKey())
 			if !validateKeyVersion(addr, CodeHashKey(), readSet.codeHash.Version) {
 				return false
 			}
@@ -523,6 +527,9 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, _ ObjectVer
 
 		for slot, storageRead := range readSet.storage {
 			b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
+			if *storageRead == nil {
+				continue
+			}
 			if !validateKeyVersion(addr, StorageKey(slot), (*storageRead).Version) {
 				return false
 			}

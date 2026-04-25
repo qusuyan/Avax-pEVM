@@ -36,6 +36,7 @@ type StateAccessGasPricer interface {
 // from the VM's fork-aware instruction set via LookupSchedulerAccountingCost.
 type defaultStateAccessGasPricer struct {
 	sloadCost        uint64
+	balanceCost      uint64 // used for balance/nonce/codeHash/code validation reads
 	sstoreCost       uint64
 	createCost       uint64
 	selfdestructCost uint64
@@ -54,6 +55,10 @@ func NewDefaultStateAccessGasPricer(rules params.Rules) (StateAccessGasPricer, e
 	}
 
 	sload, err := lookup(vm.SLOAD)
+	if err != nil {
+		return nil, err
+	}
+	balance, err := lookup(vm.BALANCE)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +87,7 @@ func NewDefaultStateAccessGasPricer(rules params.Rules) (StateAccessGasPricer, e
 
 	return &defaultStateAccessGasPricer{
 		sloadCost:        sload,
+		balanceCost:      balance,
 		sstoreCost:       sstore,
 		createCost:       create,
 		selfdestructCost: selfdestruct,
@@ -90,10 +96,18 @@ func NewDefaultStateAccessGasPricer(rules params.Rules) (StateAccessGasPricer, e
 }
 
 func (p *defaultStateAccessGasPricer) ValidationReadCost(key AccountFieldKey) uint64 {
-	if key.Kind == StateObjectStorage {
+	switch key.Kind {
+	case StateObjectStorage:
 		return p.sloadCost
+	case StateObjectBalance, StateObjectNonce, StateObjectCodeHash, StateObjectCode:
+		// Metadata reads (balance, nonce, code-hash, code) during validation
+		// re-check that the version the transaction observed is still current.
+		// Charge the warm BALANCE access cost as a proxy for this in-memory work.
+		return p.balanceCost
+	default:
+		// StateObjectExtra and unrecognised kinds: no charge.
+		return 0
 	}
-	return 0
 }
 
 func (p *defaultStateAccessGasPricer) CommitLifecycleCost(lifecycle AccountLifecycle) uint64 {

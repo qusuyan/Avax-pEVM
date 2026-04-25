@@ -168,23 +168,41 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		return RunResult{}, err
 	}
 	firstExecutionTimes := make([]time.Duration, txCount)
+	readSetValidationTimes := make([]time.Duration, txCount)
+	writeSetCommitTimes := make([]time.Duration, txCount)
 	firstExecFinish := time.Duration(0)
 	reexecutionTimes := make([]time.Duration, txCount)
 	reexecCounts := make([]int64, txCount)
+	firstExecutionGasRatios := make([]float64, txCount)
+	readSetValidationGasRatios := make([]float64, txCount)
+	reexecutionGasRatios := make([]float64, txCount)
+	writeSetCommitGasRatios := make([]float64, txCount)
 	for i := 0; i < txCount; i++ {
 		firstExecutionTimes[i] = durations[i].firstExecution
+		readSetValidationTimes[i] = durations[i].readSetValidation
+		writeSetCommitTimes[i] = durations[i].writeSetCommit
 		if durations[i].firstExecutionFinish > firstExecFinish {
 			firstExecFinish = durations[i].firstExecutionFinish
 		}
 		reexecutionTimes[i] = durations[i].reExecution
 		reexecCounts[i] = durations[i].reExecCount
+		firstExecutionGasRatios[i] = durations[i].firstExecutionRatio
+		readSetValidationGasRatios[i] = durations[i].readSetValidationRatio
+		reexecutionGasRatios[i] = durations[i].reExecutionRatio
+		writeSetCommitGasRatios[i] = durations[i].writeSetCommitRatio
 	}
 	return RunResult{
-		Receipts:            receipts,
-		FirstExecutionTimes: firstExecutionTimes,
-		FirstExecFinish:     firstExecFinish,
-		ReexecutionTimes:    reexecutionTimes,
-		ReexecCounts:        reexecCounts,
+		Receipts:                   receipts,
+		FirstExecutionTimes:        firstExecutionTimes,
+		FirstExecFinish:            firstExecFinish,
+		ReexecutionTimes:           reexecutionTimes,
+		ReexecCounts:               reexecCounts,
+		ReadSetValidationTimes:     readSetValidationTimes,
+		WriteSetCommitTimes:        writeSetCommitTimes,
+		FirstExecutionGasRatios:    firstExecutionGasRatios,
+		ReadSetValidationGasRatios: readSetValidationGasRatios,
+		ReexecutionGasRatios:       reexecutionGasRatios,
+		WriteSetCommitGasRatios:    writeSetCommitGasRatios,
 	}, nil
 }
 
@@ -356,13 +374,15 @@ func (e *DeterministicExecutor) runExecutionTask(
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	executionStartGas := workerGas
 	startVersion := startVersionForWorkerGas(workerGas)
 	start := time.Now()
 	data, err := e.core.executeTx(ctx, workerID, txIndex, startVersion)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
-	durations[txIndex].firstExecution = time.Since(start)
+	executionDuration := time.Since(start)
+	durations[txIndex].firstExecution = executionDuration
 	durations[txIndex].firstExecutionFinish = time.Since(blockStart)
 
 	// Publish both the execution boundary and execution data before marking the
@@ -372,6 +392,7 @@ func (e *DeterministicExecutor) runExecutionTask(
 		e.core.releaseExecutionData(data)
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	durations[txIndex].firstExecutionRatio = runtimeGasRatio(workerGas-executionStartGas, executionDuration)
 	e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txExecData[txIndex].data.Store(data)
 	e.txMeta[txIndex].state.Store(slotReady)
@@ -390,39 +411,51 @@ func (e *DeterministicExecutor) runValidationTask(
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	validationStartGas := workerGas
 	data := e.txExecData[txIndex].data.Load()
 	if data == nil {
 		e.txMeta[txIndex].state.Store(slotReady)
 		return fmt.Errorf("tx %d ready without execution data", txIndex)
 	}
 	validateVersion := commitVersionForWorkerGas(workerGas, txIndex)
+	validateStart := time.Now()
 	valid, err := e.core.validateTx(ctx, txIndex, data, workerID, validateVersion)
+	validateDuration := time.Since(validateStart)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	workerGas, err = e.core.workerGasConsumed(workerID)
+	if err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	durations[txIndex].readSetValidation = validateDuration
+	durations[txIndex].readSetValidationRatio = runtimeGasRatio(workerGas-validationStartGas, validateDuration)
 	if !valid {
+		reexecutionStartGas := workerGas
 		start := time.Now()
 		// reexecution without resampling read version - since there will not be any concurrent writes
 		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, validateVersion)
 		if err != nil {
 			return &TxIndexedError{Index: txIndex, Err: err}
 		}
+		reexecutionDuration := time.Since(start)
 		old := e.txExecData[txIndex].data.Swap(reexecData)
 		e.core.releaseExecutionData(old)
 		data = reexecData
-		durations[txIndex].reExecution = time.Since(start)
+		durations[txIndex].reExecution = reexecutionDuration
 		durations[txIndex].reExecCount++
+		workerGas, err = e.core.workerGasConsumed(workerID)
+		if err != nil {
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		durations[txIndex].reExecutionRatio = runtimeGasRatio(workerGas-reexecutionStartGas, reexecutionDuration)
 	}
 
-	// Re-sample after validation to incorporate any gas charged during
-	// ValidateReadSet. Commit itself deliberately does not charge worker gas,
-	// so this is also the commit-finish gas used for the published version.
-	workerGas, err = e.core.workerGasConsumed(workerID)
-	if err != nil {
-		return &TxIndexedError{Index: txIndex, Err: err}
-	}
 	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
+	writeSetCommitStartGas := workerGas
+	writeSetCommitStart := time.Now()
 	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
+	writeSetCommitDuration := time.Since(writeSetCommitStart)
 	e.txExecData[txIndex].data.Store(nil)
 	e.core.releaseExecutionData(data)
 	if err != nil {
@@ -433,6 +466,7 @@ func (e *DeterministicExecutor) runValidationTask(
 		e.txMeta[txIndex].state.Store(slotReady)
 		return &TxIndexedError{Index: txIndex, Err: result.Err}
 	}
+	durations[txIndex].writeSetCommit = writeSetCommitDuration
 	// Re-sample after commit to publish the completed boundary. Commit does not
 	// charge worker gas, so this should match the version used for writes while
 	// still being recorded only after the full write set is visible.
@@ -442,12 +476,20 @@ func (e *DeterministicExecutor) runValidationTask(
 		receipts[txIndex] = result.Receipt
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	durations[txIndex].writeSetCommitRatio = runtimeGasRatio(workerGas-writeSetCommitStartGas, writeSetCommitDuration)
 	// Publish the commit boundary before exposing the committed state so
 	// successors never observe slotCommitted without its ordering metadata.
 	e.txMeta[txIndex].commitCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txMeta[txIndex].state.Store(slotCommitted)
 	receipts[txIndex] = result.Receipt
 	return nil
+}
+
+func runtimeGasRatio(gasDelta uint64, duration time.Duration) float64 {
+	if duration <= 0 {
+		return 0
+	}
+	return float64(gasDelta) / float64(duration.Nanoseconds())
 }
 
 var _ Executor = (*DeterministicExecutor)(nil)

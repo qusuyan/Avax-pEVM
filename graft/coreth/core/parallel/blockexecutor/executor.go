@@ -20,11 +20,17 @@ const (
 type Factory func(cfg Config, b Builder) (Executor, error)
 
 type RunResult struct {
-	Receipts            types.Receipts
-	FirstExecutionTimes []time.Duration
-	FirstExecFinish     time.Duration
-	ReexecutionTimes    []time.Duration
-	ReexecCounts        []int64
+	Receipts                   types.Receipts
+	FirstExecutionTimes        []time.Duration
+	FirstExecFinish            time.Duration
+	ReexecutionTimes           []time.Duration
+	ReexecCounts               []int64
+	ReadSetValidationTimes     []time.Duration
+	WriteSetCommitTimes        []time.Duration
+	FirstExecutionGasRatios    []float64
+	ReadSetValidationGasRatios []float64
+	ReexecutionGasRatios       []float64
+	WriteSetCommitGasRatios    []float64
 }
 
 type Executor interface {

@@ -41,11 +41,17 @@ func TestDefaultStateAccessGasPricerValidationRead(t *testing.T) {
 	if got := pricer.ValidationReadCost(testSlot); got != params.WarmStorageReadCostEIP2929 {
 		t.Errorf("ValidationReadCost(storage) = %d, want %d", got, params.WarmStorageReadCostEIP2929)
 	}
-	// Non-storage fields have zero validation read cost.
-	for _, key := range []AccountFieldKey{BalanceKey(), NonceKey(), CodeHashKey(), CodeKey(), ExtraKey()} {
-		if got := pricer.ValidationReadCost(key); got != 0 {
-			t.Errorf("ValidationReadCost(%v) = %d, want 0", key, got)
+	// Account metadata reads (balance, nonce, code-hash, code) are charged the warm
+	// BALANCE access cost as a proxy for in-memory validation work.
+	wantMeta := params.WarmStorageReadCostEIP2929
+	for _, key := range []AccountFieldKey{BalanceKey(), NonceKey(), CodeHashKey(), CodeKey()} {
+		if got := pricer.ValidationReadCost(key); got != wantMeta {
+			t.Errorf("ValidationReadCost(%v) = %d, want %d", key, got, wantMeta)
 		}
+	}
+	// Extra and other unrecognised fields have zero validation read cost.
+	if got := pricer.ValidationReadCost(ExtraKey()); got != 0 {
+		t.Errorf("ValidationReadCost(extra) = %d, want 0", got)
 	}
 }
 

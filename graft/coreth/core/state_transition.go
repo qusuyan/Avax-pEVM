@@ -44,6 +44,8 @@ import (
 	"github.com/holiman/uint256"
 )
 
+var SkipCoinbase = false
+
 // ExecutionResult includes all output after executing given evm
 // message no matter the execution itself is successful or not.
 type ExecutionResult struct {
@@ -505,7 +507,9 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	gasRefund := st.refundGas(rulesExtra.IsApricotPhase1)
 	fee := new(uint256.Int).SetUint64(st.gasUsed())
 	fee.Mul(fee, price)
-	st.state.AddBalance(st.evm.Context.Coinbase, fee)
+	if !SkipCoinbase {
+		st.state.AddBalance(st.evm.Context.Coinbase, fee)
+	}
 
 	if err := st.evm.ExecutionInvalidated(); err != nil {
 		log.Warn(

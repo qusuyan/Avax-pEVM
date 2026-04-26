@@ -25,6 +25,7 @@ import (
 	"github.com/ava-labs/avalanchego/api/metrics"
 	"github.com/ava-labs/avalanchego/database/leveldb"
 	"github.com/ava-labs/avalanchego/database/meterdb"
+	"github.com/ava-labs/avalanchego/graft/coreth/core"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm"
 	"github.com/ava-labs/avalanchego/snow/engine/snowman/block"
 	"github.com/ava-labs/avalanchego/tests"
@@ -36,6 +37,14 @@ import (
 	"github.com/ava-labs/avalanchego/utils/perms"
 	"github.com/ava-labs/avalanchego/utils/profiler"
 	"github.com/ava-labs/avalanchego/utils/timer"
+)
+
+const (
+	cpuProfileFileEnv = "CORETH_CPU_PPROF_FILE"
+
+	parallelTxnStateTypeKey  = "parallel-txn-state-type"
+	baseTxnStateType         = "base"
+	skipCoinbaseTxnStateType = "skip-coinbase"
 )
 
 var (
@@ -89,6 +98,10 @@ var (
 			"parallel-execution-type": "sequential",
 			"parallel-txn-state-type": "delta"
 		}`,
+		"parallel-sequential-skip-coinbase": `{
+			"parallel-execution-type": "sequential",
+			"parallel-txn-state-type": "skip-coinbase"
+		}`,
 		"parallel-sequential-validate-base": `{
 			"parallel-execution-type": "sequential-validate",
 			"parallel-txn-state-type": "base"
@@ -96,6 +109,10 @@ var (
 		"parallel-sequential-validate-delta": `{
 			"parallel-execution-type": "sequential-validate",
 			"parallel-txn-state-type": "delta"
+		}`,
+		"parallel-sequential-validate-skip-coinbase": `{
+			"parallel-execution-type": "sequential-validate",
+			"parallel-txn-state-type": "skip-coinbase"
 		}`,
 		"parallel-deterministic-mvcc-base": `{
 			"parallel-execution-type": "deterministic-mvcc",
@@ -105,6 +122,10 @@ var (
 			"parallel-execution-type": "deterministic-mvcc",
 			"parallel-txn-state-type": "delta"
 		}`,
+		"parallel-deterministic-mvcc-skip-coinbase": `{
+			"parallel-execution-type": "deterministic-mvcc",
+			"parallel-txn-state-type": "skip-coinbase"
+		}`,
 	}
 
 	configNameArg  string
@@ -113,8 +134,6 @@ var (
 
 	benchmarkOutputFileArg string
 )
-
-const cpuProfileFileEnv = "CORETH_CPU_PPROF_FILE"
 
 func startCPUProfileFromEnv() (*os.File, error) {
 	path := strings.TrimSpace(os.Getenv(cpuProfileFileEnv))
@@ -164,6 +183,10 @@ func init() {
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")
 
+	if strings.HasSuffix(os.Args[0], ".test") {
+		return
+	}
+
 	flag.Parse()
 
 	if metricsCollectorEnabledArg {
@@ -206,11 +229,20 @@ func resolvePredefinedConfig(configName string, baseConfig map[string]any) ([]by
 		}
 		maps.Copy(baseConfig, fragment)
 	}
+	normalizeReexecutionConfig(baseConfig)
 	configBytes, err := json.Marshal(baseConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode merged config: %w", err)
 	}
 	return configBytes, nil
+}
+
+func normalizeReexecutionConfig(config map[string]any) {
+	if config[parallelTxnStateTypeKey] != skipCoinbaseTxnStateType {
+		return
+	}
+	core.SkipCoinbase = true
+	config[parallelTxnStateTypeKey] = baseTxnStateType
 }
 
 func main() {

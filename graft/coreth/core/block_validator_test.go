@@ -28,10 +28,47 @@
 package core
 
 import (
+	"math/big"
 	"testing"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/params"
+	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/core/rawdb"
+	"github.com/ava-labs/libevm/core/state"
+	"github.com/ava-labs/libevm/core/types"
+	"github.com/ava-labs/libevm/trie"
+	"github.com/ava-labs/libevm/triedb"
 )
 
 // TODO: Add TestHeaderVerification
+
+func TestValidateStateSkipsRootCheckWhenSkipCoinbase(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	trieDB := triedb.NewDatabase(db, nil)
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, trieDB), nil)
+	if err != nil {
+		t.Fatalf("failed to create state db: %v", err)
+	}
+
+	block := types.NewBlock(&types.Header{
+		Number: big.NewInt(1),
+		Root:   common.Hash{1},
+	}, nil, nil, nil, trie.NewStackTrie(nil))
+	validator := NewBlockValidator(params.TestChainConfig, nil, nil)
+
+	SkipCoinbase = false
+	t.Cleanup(func() {
+		SkipCoinbase = false
+	})
+	if err := validator.ValidateState(block, statedb, nil, 0); err == nil {
+		t.Fatal("expected mismatched state root to fail when SkipCoinbase is false")
+	}
+
+	SkipCoinbase = true
+	if err := validator.ValidateState(block, statedb, nil, 0); err != nil {
+		t.Fatalf("expected mismatched state root to be skipped when SkipCoinbase is true: %v", err)
+	}
+}
 
 func TestCalcGasLimit(t *testing.T) {
 	for i, tc := range []struct {

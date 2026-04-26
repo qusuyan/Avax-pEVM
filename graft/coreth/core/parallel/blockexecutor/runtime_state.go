@@ -11,7 +11,6 @@ import (
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
-	ethparams "github.com/ava-labs/libevm/params"
 )
 
 type txPlan struct {
@@ -203,7 +202,7 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
-	evm.ConsumeTopLevelGas(ethparams.TxGas) // charge minimum intrinsic gas early to allow other workers start early
+	evm.ConsumeTopLevelGas(2500)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +265,7 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 		return nil, err
 	}
 	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, cumulativeGasUsed)
+	c.AddTopLevelGas(commitWorkerID, 1)
 	return &TxResult{Receipt: receipt}, nil
 }
 

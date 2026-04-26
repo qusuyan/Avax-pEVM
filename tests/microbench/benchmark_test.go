@@ -229,6 +229,7 @@ func runSingleScenarioBenchmark(b *testing.B, encoded string) {
 	}()
 
 	metrics.EnabledExpensive = true
+	core.SkipCoinbase = true
 	runBenchmark(b, scenario.Config, scenario.OpName, writer)
 }
 

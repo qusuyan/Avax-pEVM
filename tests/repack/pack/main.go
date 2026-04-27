@@ -29,7 +29,7 @@ var (
 	policyArg           string
 	workersArg          uint64
 	gasLimitArg         uint64
-	lookaheadBlocksArg  uint
+	lookaheadBatchesArg uint
 	repackedBlockDirArg string
 	// configJSONArg       string
 	summaryFileArg string
@@ -43,7 +43,7 @@ func init() {
 	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill or conflict_aware.")
 	flag.Uint64Var(&workersArg, "workers", 1, "Number of worker queues available to the packer.")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 0, "Gas limit used by the packer.")
-	flag.UintVar(&lookaheadBlocksArg, "lookahead-blocks", 1, "Number of source blocks visible in each ingestion window.")
+	flag.UintVar(&lookaheadBatchesArg, "lookahead-batches", 1, "Number of transaction batches visible in each ingestion window.")
 	flag.StringVar(&repackedBlockDirArg, "repacked-block-dir", "", "Optional LevelDB directory to write emitted repacked blocks.")
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
@@ -113,9 +113,9 @@ func main() {
 	}
 
 	constraints, err := repack.NormalizeConstraints(repack.Constraints{
-		Workers:         workersArg,
-		GasLimit:        gasLimitArg,
-		LookaheadBlocks: lookaheadBlocksArg,
+		Workers:          workersArg,
+		GasLimit:         gasLimitArg,
+		LookaheadBatches: lookaheadBatchesArg,
 	})
 	r.NoError(err)
 	policy, err := parsePolicy(policyArg, constraints)
@@ -131,20 +131,20 @@ func main() {
 	parent := evm.BlockChain().GetBlockByNumber(parentNumber)
 	r.NotNil(parent, "missing parent block %d for repacked output", parentNumber)
 
-	repackBuilder, err := repack.NewRepackBuilder(
+	txnBatchBuilder, err := repack.NewChainTxnBatchBuilder(
 		evm.BlockChain().Config(),
 		evm.BlockChain(),
 		parent,
 		evm.BlockChain().Engine(),
 		policy,
-		constraints.LookaheadBlocks,
+		constraints.LookaheadBatches,
 		&repack.BuildOptions{
 			BlockWriter: writer,
 		},
 	)
 	r.NoError(err)
 	defer func() {
-		r.NoError(repackBuilder.Close())
+		r.NoError(txnBatchBuilder.Close())
 	}()
 
 	log.Info("Packing blocks", "start", startBlock, "end", endBlockArg)
@@ -166,21 +166,21 @@ func main() {
 		}
 
 		for _, tx := range block.Transactions() {
-			emittedBlocks, err := repackBuilder.ProcessTx(tx, block.NumberU64(), nextSequence)
+			emittedBlocks, err := txnBatchBuilder.ProcessTx(tx, block.NumberU64(), nextSequence)
 			r.NoError(err)
 			nextSequence++
 			for _, emitted := range emittedBlocks {
 				summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
 			}
 		}
-		emittedBlocks, err := repackBuilder.EndSourceBlock()
+		emittedBlocks, err := txnBatchBuilder.EndTxnBatch()
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
 			summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
 		}
 	}
 
-	emittedBlocks, err := repackBuilder.Finish()
+	emittedBlocks, err := txnBatchBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
 		summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)

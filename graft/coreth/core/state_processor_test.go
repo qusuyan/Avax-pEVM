@@ -236,7 +236,7 @@ func testStateProcessorErrors(t *testing.T, executorFactory blockexecutor.Factor
 					// This test was modified to account for ACP-176 gas limits
 					makeTx(key1, 0, common.Address{}, big.NewInt(0), acp176.MinMaxCapacity+1, big.NewInt(acp176.MinGasPrice), nil),
 				},
-				want: "could not apply tx 0 [0xb709565c056a68a4b4dc7714ae901a0f03663bb98f9fa58a10b88ec614362caf]: gas limit reached",
+				want: "could not apply tx 0 [0x4f00ab42b2bc8edf569d373901fe684edb8c18e19bee728b79cdddd6b4e63177]: gas limit reached",
 			},
 			{ // ErrInsufficientFundsForTransfer
 				txs: []*types.Transaction{
@@ -263,9 +263,9 @@ func testStateProcessorErrors(t *testing.T, executorFactory blockexecutor.Factor
 			{ // ErrGasLimitReached
 				txs: []*types.Transaction{
 					// This test was modified to account for ACP-176 gas limits
-					makeTx(key1, 0, common.Address{}, big.NewInt(0), ethparams.TxGas*953, big.NewInt(acp176.MinGasPrice), nil),
+					makeTx(key1, 0, common.Address{}, big.NewInt(0), acp176.MinMaxCapacity+2, big.NewInt(acp176.MinGasPrice), nil),
 				},
-				want: "could not apply tx 0 [0xcd46718c1af6fd074deb6b036d34c1cb499517bf90d93df74dcfaba25fdf34af]: gas limit reached",
+				want: "could not apply tx 0 [0x9da57d36a7f40c149e210ac6f0e6291c81ae5febb99b992a218b682a45a1076e]: gas limit reached",
 			},
 			{ // ErrFeeCapTooLow
 				txs: []*types.Transaction{

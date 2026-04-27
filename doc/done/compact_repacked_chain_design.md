@@ -2,9 +2,26 @@
 
 ## Status
 
-Draft. This document captures part 2 of the proposal: reading transactions from the current C-Chain and repacking them into a more compact chain with fewer blocks. This is intended as a simple way to test the effectiveness of the broader parallel execution approach.
+Implemented research harness. This document captures part 2 of the proposal: reading transactions from the current C-Chain and repacking them into a more compact chain with fewer blocks. This is intended as a simple way to test the effectiveness of the broader parallel execution approach.
 
 This document is intentionally separate from the deterministic parallel EVM design. The two designs should remain independently understandable and evolvable.
+
+The implemented slice lives under `tests/repack` and includes:
+
+- a common candidate and speculative metadata model
+- `sequential_fill` and `conflict_aware` policies
+- bounded transaction-batch lookahead handling
+- builder-owned pending replay and draining
+- speculative execution against the evolving repacked-chain state
+- concrete emitted-block reordering to match `PackedBlock.Txs`
+- concrete repacked block materialization and optional height-keyed LevelDB output
+- summary accounting, including queue padding as an accounting metric
+- a reusable `TxnBatchBuilder` / `TxnBatchAssembler` split so non-block input streams, such as `microbench`, can use the same packing loop
+
+Related work that remains outside this completed core design:
+
+- on-chain filler transactions for materializing queue padding
+- atomic transaction repacking, tracked in `doc/repack_atomic_todo.md`
 
 ## Goal
 
@@ -27,7 +44,7 @@ where:
 
 - `n` is the number of workers
 
-The proposer also operates over bounded lookahead windows of input blocks and carries deferred transactions across rounds.
+The proposer also operates over bounded lookahead windows of input batches and carries deferred transactions across rounds.
 
 Each queue corresponds to a worker lane. The proposer reads transactions in sequence, speculatively executes each transaction against the current state, and uses that speculative result to decide which queue should contain the transaction.
 
@@ -35,11 +52,11 @@ When all queues are full, the proposer emits a block from the queued transaction
 
 ## Input Window Model
 
-The proposer reads transactions from bounded, disjoint windows of input blocks.
+The proposer reads transactions from bounded, disjoint input batches.
 
 Let:
 
-- `k` be the number of input blocks examined in one round
+- `k` be the number of input batches examined in one round
 
 The intent is that `k` is a tunable approximation of the set of transactions that were plausibly available to the proposer around the same time.
 
@@ -51,7 +68,9 @@ The practical lower bound is:
 
 This lower bound is intended to ensure that the proposer sees enough input to keep the worker queues meaningfully occupied.
 
-In practice, a larger `k` may be more appropriate because consecutive blocks are often emitted close together in time, so the transactions in those blocks likely arrived around roughly the same period.
+For repacking an existing chain, an input batch is normally one source block. In synthetic generators such as `microbench`, an input batch can be any deterministic transaction batch produced by the generator.
+
+In practice, a larger `k` may be more appropriate because consecutive source blocks are often emitted close together in time, so the transactions in those blocks likely arrived around roughly the same period.
 
 For experiments, `k` should be treated as a tunable parameter rather than a protocol constant.
 
@@ -69,7 +88,13 @@ This speculative metadata is used only for placement and packing decisions.
 
 ### Rule 1: Conflicting Transactions Must Share a Queue
 
-If a transaction's read set overlaps with the write set of a transaction already placed in a queue, then the new transaction must be added to that same queue.
+In the current `conflict_aware` policy, a transaction conflicts with a queue if any of the following are true:
+
+- the transaction's read set overlaps with the queue's aggregate write set
+- the transaction's write set overlaps with the queue's aggregate read set
+- the transaction's write set overlaps with the queue's aggregate write set
+
+If it conflicts with exactly one queue, the new transaction is assigned to that queue.
 
 This preserves a dependency order for transactions that are not safely parallelizable under the repacking model.
 
@@ -92,15 +117,15 @@ This ensures that conflicting transactions remain ordered in a way that is compa
 
 If the transaction does not conflict with any already-enqueued transaction, add it to:
 
-- the shortest queue
+- the queue with the lowest cumulative gas used
 
 This is the greedy load-balancing rule. It aims to spread independent work across workers and keep the queues as balanced as possible.
 
 ## Queue Capacity Rule
 
-Each queue is tracked against a gas capacity limit.
+Each queue is tracked against a per-worker gas capacity. Capacity checks use transaction gas limit for admission and speculative gas used for queue occupancy.
 
-If a transaction must be assigned to a queue, but adding it would make that queue exceed the gas limit, then:
+If a transaction must be assigned to a queue, but adding its gas limit would exceed the queue gas limit, then:
 
 - mark that queue as full
 - skip the transaction for now
@@ -109,12 +134,14 @@ This transaction is deferred until the next block-building round.
 
 The same behavior applies whether the queue choice came from conflict placement or shortest-queue placement.
 
+For oversized transactions, the current policy may raise the logical block gas limit so that a large transaction can fit in an empty queue. The builder may also raise the concrete in-progress block gas limit after a transaction is admitted. This is accepted as a research approximation.
+
 ## Block Emission Rule
 
 If all queues are full, the proposer:
 
-1. packs the currently queued transactions into a block
-2. orders the block by start gas consumption
+1. packs the currently queued transactions into a logical `PackedBlock`
+2. orders the packed metadata by start gas consumption
 3. emits the block
 4. advances the state to the end of that emitted block
 5. resets the queues
@@ -124,6 +151,8 @@ This creates a greedy sequence of blocks, each of which attempts to fully utiliz
 
 If the proposer has already consumed the full `k`-block input window for the current round, it may also emit the current block even if not all queues are full. This prevents the proposer from waiting indefinitely for a perfect fill once enough new input has already been observed.
 
+The implemented policy object sorts its `PackedBlock` metadata by start gas before emission. The concrete block builder reorders the materialized transactions and receipts to match that policy order before finalizing the block. Receipt cumulative gas and transaction/log indices are rebuilt in emitted-block order.
+
 ## Executable Block Materialization
 
 There is a gap between:
@@ -131,58 +160,13 @@ There is a gap between:
 - the logical packed schedule computed by the repacker
 - the actual transaction sequence that will be executed when these blocks are replayed
 
-This gap matters most when one or more worker queues are underfilled. In that case, the emitted block no longer faithfully reflects the intended per-worker gas layout.
+This gap matters most when one or more worker queues are underfilled. In that case, even a correctly ordered emitted block does not faithfully reflect the intended per-worker gas layout unless the empty intervals are materialized.
 
-To close that gap, the generated chain should include deterministic filler infrastructure.
+The current implementation materializes real transactions into concrete repacked blocks, writes them into the source chain view, accepts them locally, and can optionally write emitted blocks to a height-keyed LevelDB. It does not yet close underfilled queue gaps with on-chain filler transactions.
 
-### Bootstrap Block
+Padding is currently an accounting concept in summary output: `PackedBlock.QueueGasUsed` records per-worker queue usage, and summary generation can report padding relative to the queue gas target.
 
-The first generated block should include:
-
-- a dedicated sender account for each worker queue
-- a dedicated filler contract for each worker queue
-
-The bootstrap block funds each worker-local sender and deploys one worker-local filler contract from that sender.
-
-### Filler Contract Semantics
-
-Each filler contract should be extremely simple and deterministic. The intended implementation is a contract whose runtime immediately traps so that a call to it consumes the full gas limit provided to the transaction.
-
-This gives a direct way to materialize a planned queue-gas gap as an actual executed transaction.
-
-### Padding Rule
-
-For each subsequent emitted block:
-
-- if a worker queue is underfilled relative to the per-queue gas target
-- emit one or more filler calls from that worker's dedicated sender to that worker's dedicated filler contract
-- assign the filler call gas limit to match the remaining queue gas gap
-
-The purpose is not to add meaningful computation. The purpose is to preserve the planned per-worker gas intervals so that the executed block more closely matches the logical packed schedule.
-
-### Worker Isolation
-
-Filler transactions should be worker-local:
-
-- one dedicated sender per worker
-- one dedicated filler contract per worker
-
-This ensures that filler calls do not create cross-worker conflicts and do not interfere with the placement of real transactions.
-
-### Priority Rule
-
-Filler transactions are strictly lower priority than real transactions.
-
-They should only be introduced after the repacker has already decided that:
-
-- no more real transactions can be placed into that queue for the current emitted block, or
-- the current input window has been exhausted and the block must be emitted anyway
-
-### Small Residual Gaps
-
-In practice, very small residual gaps may remain if the remaining gap is smaller than the minimum gas required for a valid filler call.
-
-That is acceptable. The goal is to preserve the queue shape as closely as possible, not to require mathematically perfect filling in every case.
+To close the replay-layout gap in a future iteration, the generated chain should include deterministic filler infrastructure. That design is now tracked separately in `doc/repack_filler_tx_design.md`.
 
 ## Intended Packing Strategy
 
@@ -214,18 +198,18 @@ The reason this matters is:
 
 ## Start-Gas Order For Block Emission
 
-When a block is emitted, transactions are linearized by:
+When a logical `PackedBlock` is emitted, policy metadata is linearized by:
 
 - start gas consumption
 
-This gives a canonical transaction order for the block derived from the queue layout.
+This gives a canonical metadata order for the block derived from the queue layout.
 
-This start-gas order is also the actual transaction order that the deterministic parallel EVM from part 1 will use for scheduling.
+The concrete emitted block uses this order. The builder may execute and commit admitted transactions as they arrive, but before finalization it rewrites the emitted transaction and receipt order to match `PackedBlock.Txs`.
 
 At a high level:
 
 - queue placement defines the parallel structure
-- start-gas order defines the final block serialization
+- start-gas order defines the intended final block serialization
 
 ## State Model
 
@@ -235,6 +219,7 @@ Within a block-building round:
 
 - speculative execution is used to derive gas, read set, and write set
 - placement decisions are made relative to already-enqueued transactions
+- included transactions are committed into the current in-progress repacked block state
 
 After block emission:
 
@@ -252,27 +237,29 @@ This allows the proposer to maintain the greedy packing policy without violating
 
 ### Deferred Transaction Priority
 
-Deferred transactions should be prioritized over newly ingested transactions in the next round.
+Deferred transactions are retried before subsequent normal processing after a block emission. Lookahead-boundary and finish drains also force-emits current work, then replay pending entries until replay stops making progress.
 
-Conceptually, the candidate set for a new round is:
+Conceptually, the candidate set after a block roll-over is:
 
 1. deferred transactions from earlier rounds
-2. transactions newly ingested from the next disjoint `k`-block input window
+2. transactions newly ingested from the next input batch window
 
-Placement should always attempt deferred transactions first.
+Placement should attempt deferred transactions before newly ingested transactions after the current block rolls over.
 
-This avoids starvation and ensures that disjoint windows only define how new input enters the system, not which transactions are most important to place next.
+This avoids starvation and ensures that input-batch windows only define how new input enters the system, not which transactions are most important to place next.
+
+`Finish()` is best-effort: if entries are permanently not includable under the active policy constraints, they can remain pending.
 
 ## Correctness Intuition
 
 This design relies on two ideas:
 
-- conflicting transactions are serialized by placing them into the same queue
+- read/write and write/write conflicts are serialized by placing them into the same queue
 - independent transactions are distributed across queues to maximize parallel occupancy
 
 By always attaching a conflicting transaction to the queue containing the latest conflicting predecessor, the proposer preserves dependency order while keeping the other queues as unconstrained as possible.
 
-By always placing non-conflicting transactions into the shortest queue, the proposer greedily balances work and increases the chance that all workers remain busy.
+By always placing non-conflicting transactions into the lowest-gas queue, the proposer greedily balances work and increases the chance that all workers remain busy.
 
 ## Why This Is Useful
 
@@ -289,36 +276,41 @@ It is not necessary for this algorithm to be globally optimal. Its value comes f
 - deterministic once the placement rules are fixed
 - effective enough to stress the parallel execution design
 
-## Suggested Internal Data Tracked Per Queue
+## Internal Data Tracked Per Queue
 
-For design purposes, each queue likely needs to track:
+Each queue tracks:
 
-- ordered list of enqueued transactions
 - cumulative gas usage
 - whether the queue is marked full
+- aggregate read-set index for fast conflict checks
 - aggregate write-set index for fast conflict checks
-- start-gas and end-gas positions for queued transactions
 
-This is not yet a commitment to a specific implementation, but these are the main pieces the algorithm appears to require.
+`PackedBlock.Txs` stores the ordered transaction metadata, including worker ID, start gas, and end gas for each placement.
 
-## Open Questions
+## Resolved Questions
 
-The following details should be refined later:
+The current implementation resolves these earlier design questions:
 
-- exact meaning of "queue already has more txns than the gas limit"
-  - likely this should be interpreted as queue gas usage exceeding its gas budget, not transaction count
-- whether queue capacity is a hard per-worker gas limit or a heuristic packing threshold
-- how deferred transactions are stored and re-tried
-- whether conflict detection should consider only read-write overlap or also write-write overlap
-- whether speculative execution for placement should use the original chain state or the evolving packed-chain state within the current round
-- exact definition of start gas and end gas in the repacked schedule
-- whether shortest queue is measured by gas, by transaction count, or by end-gas position
+- queue capacity is measured by gas, not transaction count
+- queue capacity is a per-worker packing threshold
+- deferred transactions are builder-owned pending entries and are retried in deterministic passes
+- speculative execution uses the evolving repacked-chain state within the current round
+- start gas is the selected queue's cumulative gas before placement
+- end gas is start gas plus the transaction's effective gas
+- shortest queue means lowest cumulative gas used, with worker ID as the tie-breaker
+- emitted concrete block transactions and receipts are reordered to match policy `PackedBlock.Txs`
+- write-write and write-after-read overlaps are treated as conflicts
+
+## Related Follow-Up Work
+
+- materialize queue padding with deterministic on-chain filler transactions
+- optionally wire synthetic `microbench` transaction streams through `TxnBatchBuilder` with a microbench-specific assembler
+- integrate atomic transaction handling; see `doc/repack_atomic_todo.md`
 
 ## Non-Goals
 
 This document does not yet define:
 
-- the exact wire format or persistence of the repacked chain
 - validator rules for accepting such a chain
 - interaction with consensus or network-level proposer logic
 - optimality guarantees for the greedy algorithm
@@ -327,10 +319,11 @@ This document does not yet define:
 
 The proposer greedily builds blocks using `n` queues:
 
-- conflicting transactions are forced into the same queue
+- read-after-write conflicts are forced into the same queue
+- write-after-read and write-write conflicts are forced into the same queue
 - multi-queue conflicts attach to the queue containing the last conflicting transaction in end-gas order
-- non-conflicting transactions go to the shortest queue
+- non-conflicting transactions go to the lowest-gas queue
 - full queues reject further assignments for the current round
-- once all queues are full, the proposer emits a block in start-gas order and starts the next round
+- once all queues are full, the proposer emits a logical block in start-gas order and starts the next round
 
 The intended outcome is a more compact chain with fewer blocks and higher effective transaction throughput.

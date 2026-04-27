@@ -7,6 +7,52 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 )
 
+func TestSequentialFillPolicyIncludesFittingTxsWithoutEmitting(t *testing.T) {
+	policy, err := NewSequentialFillPolicy(Constraints{
+		GasLimit: 100,
+	})
+	if err != nil {
+		t.Fatalf("new sequential policy: %v", err)
+	}
+
+	pushes := []Candidate{
+		candidateWithGas(0, 30, 20),
+		candidateWithGas(1, 30, 25),
+		candidateWithGas(2, 30, 15),
+	}
+	for _, cand := range pushes {
+		result, err := policy.PushCandidate(cand)
+		if err != nil {
+			t.Fatalf("push sequence %d: %v", cand.Sequence, err)
+		}
+		if result.EmittedBlock != nil {
+			t.Fatalf("expected no emission while txs still fit, got %+v at sequence %d", result.EmittedBlock, cand.Sequence)
+		}
+		if !result.CandidateIncluded {
+			t.Fatalf("expected sequence %d to be included", cand.Sequence)
+		}
+	}
+
+	out, err := policy.ForceEmitCurrent()
+	if err != nil {
+		t.Fatalf("force emit current: %v", err)
+	}
+	if out == nil {
+		t.Fatalf("expected force emit to return the accumulated block, got nil")
+	}
+	if out.GasLimit != 100 {
+		t.Fatalf("expected force-emitted block gas limit 100, got %d", out.GasLimit)
+	}
+	if len(out.Txs) != len(pushes) {
+		t.Fatalf("expected force-emitted block to contain %d txs, got %d", len(pushes), len(out.Txs))
+	}
+	for i, packedTx := range out.Txs {
+		if packedTx.Candidate.Sequence != pushes[i].Sequence {
+			t.Fatalf("expected position %d to hold sequence %d, got %d", i, pushes[i].Sequence, packedTx.Candidate.Sequence)
+		}
+	}
+}
+
 func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) {
 	policy, err := NewSequentialFillPolicy(Constraints{
 		GasLimit: 100,
@@ -20,8 +66,8 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 	if err != nil {
 		t.Fatalf("push first: %v", err)
 	}
-	if result.Block != nil {
-		t.Fatalf("expected no emitted block, got %+v", result.Block)
+	if result.EmittedBlock != nil {
+		t.Fatalf("expected no emitted block, got %+v", result.EmittedBlock)
 	}
 	if result.CandidateIncluded != true {
 		t.Fatalf("expected first tx to be included, got CandidateIncluded=%v", result.CandidateIncluded)
@@ -32,25 +78,25 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 	if err != nil {
 		t.Fatalf("push oversized: %v", err)
 	}
-	if result.Block == nil {
+	if result.EmittedBlock == nil {
 		t.Fatalf("expected emitted block, got nil")
 	}
 	if result.CandidateIncluded != false {
 		t.Fatalf("expected oversized tx to be deferred after flush, got CandidateIncluded=%v", result.CandidateIncluded)
 	}
-	if result.Block.GasLimit != 100 {
-		t.Fatalf("expected flushed block gas limit 100, got %d", result.Block.GasLimit)
+	if result.EmittedBlock.GasLimit != 100 {
+		t.Fatalf("expected flushed block gas limit 100, got %d", result.EmittedBlock.GasLimit)
 	}
-	if len(result.Block.Txs) != 1 || result.Block.Txs[0].Candidate.Sequence != first.Sequence {
-		t.Fatalf("unexpected flushed block contents: %+v", result.Block.Txs)
+	if len(result.EmittedBlock.Txs) != 1 || result.EmittedBlock.Txs[0].Candidate.Sequence != first.Sequence {
+		t.Fatalf("unexpected flushed block contents: %+v", result.EmittedBlock.Txs)
 	}
 
 	result, err = policy.PushCandidate(oversized)
 	if err != nil {
 		t.Fatalf("retry oversized: %v", err)
 	}
-	if result.Block != nil {
-		t.Fatalf("expected oversized current block to start without emitting, got %+v", result.Block)
+	if result.EmittedBlock != nil {
+		t.Fatalf("expected oversized current block to start without emitting, got %+v", result.EmittedBlock)
 	}
 	if result.CandidateIncluded != true {
 		t.Fatalf("expected oversized tx to be included on retry, got CandidateIncluded=%v", result.CandidateIncluded)
@@ -61,8 +107,8 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 	if err != nil {
 		t.Fatalf("push final: %v", err)
 	}
-	if result.Block != nil {
-		t.Fatalf("expected enlarged current block to keep final tx without flushing, got %+v", result.Block)
+	if result.EmittedBlock != nil {
+		t.Fatalf("expected enlarged current block to keep final tx without flushing, got %+v", result.EmittedBlock)
 	}
 	if result.CandidateIncluded != true {
 		t.Fatalf("expected final tx to be included, got CandidateIncluded=%v", result.CandidateIncluded)
@@ -88,9 +134,9 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 
 func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
-		Workers:         2,
-		GasLimit:        100,
-		LookaheadBlocks: 1,
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 1,
 	})
 	if err != nil {
 		t.Fatalf("new conflict-aware policy: %v", err)
@@ -101,8 +147,8 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 	if err != nil {
 		t.Fatalf("push filler: %v", err)
 	}
-	if result.Block != nil {
-		t.Fatalf("expected no emitted block after filler push, got %+v", result.Block)
+	if result.EmittedBlock != nil {
+		t.Fatalf("expected no emitted block after filler push, got %+v", result.EmittedBlock)
 	}
 	if result.CandidateIncluded != true {
 		t.Fatalf("expected filler to be included, got CandidateIncluded=%v", result.CandidateIncluded)
@@ -113,8 +159,8 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 	if err != nil {
 		t.Fatalf("push oversized: %v", err)
 	}
-	if result.Block != nil {
-		t.Fatalf("expected no emitted block after oversized push, got %+v", result.Block)
+	if result.EmittedBlock != nil {
+		t.Fatalf("expected no emitted block after oversized push, got %+v", result.EmittedBlock)
 	}
 	if result.CandidateIncluded != true {
 		t.Fatalf("expected oversized tx to be included in an empty queue, got CandidateIncluded=%v", result.CandidateIncluded)
@@ -122,7 +168,7 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 
 	out, err := policy.ForceEmitCurrent()
 	if err != nil {
-		t.Fatalf("end source block 1: %v", err)
+		t.Fatalf("end transaction batch 1: %v", err)
 	}
 	if out == nil {
 		t.Fatalf("expected one emitted block, got nil")
@@ -140,9 +186,9 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 
 func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
-		Workers:         2,
-		GasLimit:        100,
-		LookaheadBlocks: 1,
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 1,
 	})
 	if err != nil {
 		t.Fatalf("new conflict-aware policy: %v", err)
@@ -155,7 +201,7 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push first: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected first independent tx to be included without emission, got %+v", result)
 	}
 
@@ -163,13 +209,13 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push second: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected second independent tx to be included without emission, got %+v", result)
 	}
 
 	out, err := policy.ForceEmitCurrent()
 	if err != nil {
-		t.Fatalf("end source block: %v", err)
+		t.Fatalf("end transaction batch: %v", err)
 	}
 	if out == nil {
 		t.Fatalf("expected emitted block, got nil")
@@ -190,9 +236,9 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 
 func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
-		Workers:         2,
-		GasLimit:        100,
-		LookaheadBlocks: 1,
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 1,
 	})
 	if err != nil {
 		t.Fatalf("new conflict-aware policy: %v", err)
@@ -205,7 +251,7 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push first: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected first tx to be included without emission, got %+v", result)
 	}
 
@@ -213,13 +259,13 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push second: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected second tx to be included without emission, got %+v", result)
 	}
 
 	out, err := policy.ForceEmitCurrent()
 	if err != nil {
-		t.Fatalf("end source block: %v", err)
+		t.Fatalf("end transaction batch: %v", err)
 	}
 	if out == nil {
 		t.Fatalf("expected emitted block, got nil")
@@ -235,11 +281,83 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 	}
 }
 
+func TestConflictAwarePolicyWriteWriteCanSpreadAcrossWorkers(t *testing.T) {
+	policy, err := NewConflictAwarePolicy(Constraints{
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 1,
+	})
+	if err != nil {
+		t.Fatalf("new conflict-aware policy: %v", err)
+	}
+
+	first := candidateWithAccess(0, 40, 30, nil, AccessSet{"slot:x": {}})
+	second := candidateWithAccess(1, 40, 20, nil, AccessSet{"slot:x": {}})
+
+	if result, err := policy.PushCandidate(first); err != nil {
+		t.Fatalf("push first: %v", err)
+	} else if result.EmittedBlock != nil || !result.CandidateIncluded {
+		t.Fatalf("expected first tx to be included without emission, got %+v", result)
+	}
+	if result, err := policy.PushCandidate(second); err != nil {
+		t.Fatalf("push second: %v", err)
+	} else if result.EmittedBlock != nil || !result.CandidateIncluded {
+		t.Fatalf("expected second tx to be included without emission, got %+v", result)
+	}
+
+	out, err := policy.ForceEmitCurrent()
+	if err != nil {
+		t.Fatalf("force emit current: %v", err)
+	}
+	if out.Txs[0].Placement.WorkerID == out.Txs[1].Placement.WorkerID {
+		t.Fatalf("expected write-write txs to spread across workers, got placements %+v", out.Txs)
+	}
+	if out.Txs[0].Placement.StartGas != out.Txs[1].Placement.StartGas {
+		t.Fatalf("expected write-write txs to be schedulable in parallel, got placements %+v", out.Txs)
+	}
+}
+
+func TestConflictAwarePolicyWriteAfterReadCanSpreadAcrossWorkers(t *testing.T) {
+	policy, err := NewConflictAwarePolicy(Constraints{
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 1,
+	})
+	if err != nil {
+		t.Fatalf("new conflict-aware policy: %v", err)
+	}
+
+	first := candidateWithAccess(0, 40, 30, AccessSet{"slot:x": {}}, nil)
+	second := candidateWithAccess(1, 40, 20, nil, AccessSet{"slot:x": {}})
+
+	if result, err := policy.PushCandidate(first); err != nil {
+		t.Fatalf("push first: %v", err)
+	} else if result.EmittedBlock != nil || !result.CandidateIncluded {
+		t.Fatalf("expected first tx to be included without emission, got %+v", result)
+	}
+	if result, err := policy.PushCandidate(second); err != nil {
+		t.Fatalf("push second: %v", err)
+	} else if result.EmittedBlock != nil || !result.CandidateIncluded {
+		t.Fatalf("expected second tx to be included without emission, got %+v", result)
+	}
+
+	out, err := policy.ForceEmitCurrent()
+	if err != nil {
+		t.Fatalf("force emit current: %v", err)
+	}
+	if out.Txs[0].Placement.WorkerID == out.Txs[1].Placement.WorkerID {
+		t.Fatalf("expected write-after-read txs to spread across workers, got placements %+v", out.Txs)
+	}
+	if out.Txs[0].Placement.StartGas != out.Txs[1].Placement.StartGas {
+		t.Fatalf("expected write-after-read txs to be schedulable in parallel, got placements %+v", out.Txs)
+	}
+}
+
 func TestConflictAwarePolicyEmitsWhenAllQueuesAreFull(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
-		Workers:         2,
-		GasLimit:        100,
-		LookaheadBlocks: 2,
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 2,
 	})
 	if err != nil {
 		t.Fatalf("new conflict-aware policy: %v", err)
@@ -252,7 +370,7 @@ func TestConflictAwarePolicyEmitsWhenAllQueuesAreFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push first: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected first tx to be included without emission, got %+v", result)
 	}
 
@@ -260,7 +378,7 @@ func TestConflictAwarePolicyEmitsWhenAllQueuesAreFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push second: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected second tx to be included without emission, got %+v", result)
 	}
 
@@ -269,25 +387,25 @@ func TestConflictAwarePolicyEmitsWhenAllQueuesAreFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push third: %v", err)
 	}
-	if result.Block == nil {
+	if result.EmittedBlock == nil {
 		t.Fatalf("expected saturated queues to emit current block")
 	}
 	if result.CandidateIncluded {
 		t.Fatalf("expected third tx to be deferred after emission")
 	}
-	if len(result.Block.Txs) != 2 {
-		t.Fatalf("expected emitted block to contain the first two txs, got %d", len(result.Block.Txs))
+	if len(result.EmittedBlock.Txs) != 2 {
+		t.Fatalf("expected emitted block to contain the first two txs, got %d", len(result.EmittedBlock.Txs))
 	}
-	if result.Block.Txs[0].Candidate.Sequence != first.Sequence || result.Block.Txs[1].Candidate.Sequence != second.Sequence {
-		t.Fatalf("unexpected emitted block contents: %+v", result.Block.Txs)
+	if result.EmittedBlock.Txs[0].Candidate.Sequence != first.Sequence || result.EmittedBlock.Txs[1].Candidate.Sequence != second.Sequence {
+		t.Fatalf("unexpected emitted block contents: %+v", result.EmittedBlock.Txs)
 	}
 }
 
 func TestConflictAwarePolicyConflictDoesNotEmitIfQueueNotFull(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
-		Workers:         2,
-		GasLimit:        100,
-		LookaheadBlocks: 2,
+		Workers:          2,
+		GasLimit:         100,
+		LookaheadBatches: 2,
 	})
 	if err != nil {
 		t.Fatalf("new conflict-aware policy: %v", err)
@@ -300,7 +418,7 @@ func TestConflictAwarePolicyConflictDoesNotEmitIfQueueNotFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push first: %v", err)
 	}
-	if result.Block != nil || !result.CandidateIncluded {
+	if result.EmittedBlock != nil || !result.CandidateIncluded {
 		t.Fatalf("expected first tx to be included without emission, got %+v", result)
 	}
 
@@ -308,8 +426,8 @@ func TestConflictAwarePolicyConflictDoesNotEmitIfQueueNotFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push second: %v", err)
 	}
-	if result.Block != nil {
-		t.Fatalf("expected no emission when conflicting queue is not full, got %+v", result.Block)
+	if result.EmittedBlock != nil {
+		t.Fatalf("expected no emission when conflicting queue is not full, got %+v", result.EmittedBlock)
 	}
 	if result.CandidateIncluded {
 		t.Fatalf("expected conflicting tx to be deferred")

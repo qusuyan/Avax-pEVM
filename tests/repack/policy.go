@@ -3,7 +3,7 @@ package repack
 import "fmt"
 
 type PushResult struct {
-	Block             *PackedBlock
+	EmittedBlock      *PackedBlock
 	CandidateIncluded bool
 }
 
@@ -24,8 +24,8 @@ func NormalizeConstraints(c Constraints) (Constraints, error) {
 	if c.Workers <= 0 {
 		c.Workers = 1
 	}
-	if c.LookaheadBlocks <= 0 {
-		c.LookaheadBlocks = 1
+	if c.LookaheadBatches == 0 {
+		c.LookaheadBatches = 1
 	}
 	return c, nil
 }

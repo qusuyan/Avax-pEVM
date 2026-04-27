@@ -8,26 +8,27 @@ import (
 )
 
 type scriptedPolicy struct {
-	gasLimit  uint64
-	workers   uint64
-	current   []*types.Transaction
-	seqByHash map[common.Hash]uint64
-	seen      map[uint64]int
-	deferOnce map[uint64]bool
-	emitOnSeq map[uint64]bool
-	deferAlways map[uint64]bool
-	pushCalls []uint64
-	forceEmit int
+	gasLimit     uint64
+	workers      uint64
+	current      []*types.Transaction
+	seqByHash    map[common.Hash]uint64
+	seen         map[uint64]int
+	deferOnce    map[uint64]bool
+	emitOnSeq    map[uint64]bool
+	deferAlways  map[uint64]bool
+	reverseFlush bool
+	pushCalls    []uint64
+	forceEmit    int
 }
 
 func newScriptedPolicy() *scriptedPolicy {
 	return &scriptedPolicy{
-		gasLimit:  1_000_000,
-		workers:   1,
-		seqByHash: make(map[common.Hash]uint64),
-		seen:      make(map[uint64]int),
-		deferOnce: make(map[uint64]bool),
-		emitOnSeq: make(map[uint64]bool),
+		gasLimit:    1_000_000,
+		workers:     1,
+		seqByHash:   make(map[common.Hash]uint64),
+		seen:        make(map[uint64]int),
+		deferOnce:   make(map[uint64]bool),
+		emitOnSeq:   make(map[uint64]bool),
 		deferAlways: make(map[uint64]bool),
 	}
 }
@@ -44,7 +45,7 @@ func (p *scriptedPolicy) PushCandidate(candidate Candidate) (PushResult, error) 
 		if block == nil {
 			return PushResult{}, nil
 		}
-		return PushResult{Block: block, CandidateIncluded: false}, nil
+		return PushResult{EmittedBlock: block, CandidateIncluded: false}, nil
 	}
 	p.seen[seq]++
 	if p.deferAlways[seq] {
@@ -71,6 +72,9 @@ func (p *scriptedPolicy) flush() *PackedBlock {
 		Txs:      make([]PackedTx, len(p.current)),
 	}
 	for i, tx := range p.current {
+		if p.reverseFlush {
+			tx = p.current[len(p.current)-1-i]
+		}
 		block.Txs[i] = PackedTx{
 			Candidate: Candidate{Tx: tx, Sequence: p.seqByHash[tx.Hash()]},
 		}
@@ -84,46 +88,59 @@ func (p *scriptedPolicy) GasLimit() uint64 { return p.gasLimit }
 func (p *scriptedPolicy) NumWorkers() uint64 { return p.workers }
 
 type fakeAssembler struct {
-	current []*types.Transaction
-	limits  []uint64
-	emitted [][]uint64
+	current             []*types.Transaction
+	limits              []uint64
+	emitted             [][]uint64
+	observeCount        map[uint64]int
+	currentLenAtObserve map[uint64][]int
 }
 
-func (a *fakeAssembler) observeCandidate(_ *Executor, tx *types.Transaction, sourceBlock uint64, sequence uint64) (Candidate, error) {
+func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error) {
+	if a.observeCount == nil {
+		a.observeCount = make(map[uint64]int)
+	}
+	if a.currentLenAtObserve == nil {
+		a.currentLenAtObserve = make(map[uint64][]int)
+	}
+	a.observeCount[sequence]++
+	a.currentLenAtObserve[sequence] = append(a.currentLenAtObserve[sequence], len(a.current))
 	return Candidate{
-		Tx:          tx,
-		SourceBlock: sourceBlock,
-		Sequence:    sequence,
+		Tx:       tx,
+		BatchID:  batchID,
+		Sequence: sequence,
 	}, nil
 }
 
-func (a *fakeAssembler) commitCandidate(candidate Candidate) error {
+func (a *fakeAssembler) CommitCandidate(candidate Candidate) error {
 	a.current = append(a.current, candidate.Tx)
 	return nil
 }
 
-func (a *fakeAssembler) setCurrentBlockGasLimit(gasLimit uint64) error {
+func (a *fakeAssembler) SetCurrentBlockGasLimit(gasLimit uint64) error {
 	a.limits = append(a.limits, gasLimit)
 	return nil
 }
 
-func (a *fakeAssembler) currentBlockGasLimit() uint64 {
+func (a *fakeAssembler) CurrentBlockGasLimit() uint64 {
 	if len(a.limits) == 0 {
 		return 0
 	}
 	return a.limits[len(a.limits)-1]
 }
 
-func (a *fakeAssembler) emitCurrent() (*types.Block, error) {
+func (a *fakeAssembler) EmitCurrent(packed *PackedBlock) (*types.Block, error) {
 	if len(a.current) == 0 {
 		return nil, nil
 	}
-	seqs := make([]uint64, len(a.current))
-	for i, tx := range a.current {
+	txs := append([]*types.Transaction(nil), a.current...)
+	if packed != nil {
+		txs = packed.Transactions()
+	}
+	seqs := make([]uint64, len(txs))
+	for i, tx := range txs {
 		seqs[i] = tx.Nonce()
 	}
 	a.emitted = append(a.emitted, seqs)
-	txs := append([]*types.Transaction(nil), a.current...)
 	a.current = nil
 	return types.NewBlockWithHeader(&types.Header{}).WithBody(types.Body{Transactions: txs}), nil
 }
@@ -138,14 +155,14 @@ func newTestTxWithNonce(nonce uint64) *types.Transaction {
 	return newTestTx(nonce)
 }
 
-func TestRepackBuilderEndSourceBlockFlushesOnlyOnLookaheadBoundary(t *testing.T) {
+func newTestTxnBatchBuilder(policy Policy, assembler TxnBatchAssembler, lookaheadBatches uint) *TxnBatchBuilder {
+	return NewTxnBatchBuilder(policy, assembler, lookaheadBatches)
+}
+
+func TestTxnBatchBuilderEndTxnBatchFlushesOnlyOnLookaheadBoundary(t *testing.T) {
 	policy := newScriptedPolicy()
 	assembler := &fakeAssembler{}
-	builder := &RepackBuilder{
-		policy:          policy,
-		builder:         assembler,
-		lookaheadBlocks: 2,
-	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 2)
 
 	if out, err := builder.ProcessTx(newTestTx(0), 1, 0); err != nil {
 		t.Fatalf("process first tx: %v", err)
@@ -153,8 +170,8 @@ func TestRepackBuilderEndSourceBlockFlushesOnlyOnLookaheadBoundary(t *testing.T)
 		t.Fatalf("expected no emitted blocks after first tx, got %d", len(out))
 	}
 
-	if out, err := builder.EndSourceBlock(); err != nil {
-		t.Fatalf("end source block 1: %v", err)
+	if out, err := builder.EndTxnBatch(); err != nil {
+		t.Fatalf("end transaction batch 1: %v", err)
 	} else if len(out) != 0 {
 		t.Fatalf("expected no emitted blocks before boundary, got %d", len(out))
 	}
@@ -165,9 +182,9 @@ func TestRepackBuilderEndSourceBlockFlushesOnlyOnLookaheadBoundary(t *testing.T)
 		t.Fatalf("expected no emitted blocks before boundary flush, got %d", len(out))
 	}
 
-	out, err := builder.EndSourceBlock()
+	out, err := builder.EndTxnBatch()
 	if err != nil {
-		t.Fatalf("end source block 2: %v", err)
+		t.Fatalf("end transaction batch 2: %v", err)
 	}
 	if len(out) != 1 {
 		t.Fatalf("expected exactly one emitted block at lookahead boundary, got %d", len(out))
@@ -186,26 +203,22 @@ func TestRepackBuilderEndSourceBlockFlushesOnlyOnLookaheadBoundary(t *testing.T)
 	}
 }
 
-func TestRepackBuilderFinishForceEmitsAndReplaysPending(t *testing.T) {
+func TestTxnBatchBuilderFinishForceEmitsAndReplaysPending(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.deferOnce[1] = true
 	assembler := &fakeAssembler{}
-	builder := &RepackBuilder{
-		policy:          policy,
-		builder:         assembler,
-		lookaheadBlocks: 8,
-	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 8)
 
 	for _, tx := range []struct {
-		tx          *types.Transaction
-		sourceBlock uint64
-		sequence    uint64
+		tx       *types.Transaction
+		batchID  uint64
+		sequence uint64
 	}{
 		{newTestTx(0), 1, 0},
 		{newTestTx(1), 1, 1},
 		{newTestTx(2), 2, 2},
 	} {
-		out, err := builder.ProcessTx(tx.tx, tx.sourceBlock, tx.sequence)
+		out, err := builder.ProcessTx(tx.tx, tx.batchID, tx.sequence)
 		if err != nil {
 			t.Fatalf("process tx %d: %v", tx.sequence, err)
 		}
@@ -253,16 +266,11 @@ func TestRepackBuilderFinishForceEmitsAndReplaysPending(t *testing.T) {
 	}
 }
 
-func TestRepackBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing.T) {
+func TestTxnBatchBuilderEmitsPolicyOrder(t *testing.T) {
 	policy := newScriptedPolicy()
-	// Defer sequence 1 once so it goes pending and gets replayed after boundary emit.
-	policy.deferOnce[1] = true
+	policy.reverseFlush = true
 	assembler := &fakeAssembler{}
-	builder := &RepackBuilder{
-		policy:          policy,
-		builder:         assembler,
-		lookaheadBlocks: 2,
-	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 1)
 
 	if _, err := builder.ProcessTx(newTestTx(0), 1, 0); err != nil {
 		t.Fatalf("process tx 0: %v", err)
@@ -270,8 +278,85 @@ func TestRepackBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing.T
 	if _, err := builder.ProcessTx(newTestTx(1), 1, 1); err != nil {
 		t.Fatalf("process tx 1: %v", err)
 	}
-	if _, err := builder.EndSourceBlock(); err != nil {
-		t.Fatalf("end source block 1: %v", err)
+
+	out, err := builder.EndTxnBatch()
+	if err != nil {
+		t.Fatalf("end transaction batch: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("expected one emitted block, got %d", len(out))
+	}
+	if out[0].Block.Transactions()[0].Nonce() != 1 || out[0].Block.Transactions()[1].Nonce() != 0 {
+		t.Fatalf("expected emitted block to follow policy order [1 0], got [%d %d]",
+			out[0].Block.Transactions()[0].Nonce(),
+			out[0].Block.Transactions()[1].Nonce(),
+		)
+	}
+}
+
+func TestPackedBlockBuilderReordersReceiptsWithPolicyOrder(t *testing.T) {
+	first := newTestTx(0)
+	second := newTestTx(1)
+	builder := &packedBlockBuilder{
+		txs: []*types.Transaction{first, second},
+	}
+	packed := &PackedBlock{
+		Txs: []PackedTx{
+			{Candidate: Candidate{
+				Tx:       second,
+				Sequence: 1,
+				receipt: &types.Receipt{
+					GasUsed:           20,
+					CumulativeGasUsed: 30,
+					TransactionIndex:  1,
+					Logs:              []*types.Log{{TxIndex: 1}},
+				},
+			}},
+			{Candidate: Candidate{
+				Tx:       first,
+				Sequence: 0,
+				receipt: &types.Receipt{
+					GasUsed:           10,
+					CumulativeGasUsed: 10,
+					TransactionIndex:  0,
+					Logs:              []*types.Log{{TxIndex: 0}},
+				},
+			}},
+		},
+	}
+
+	if err := builder.applyPackedOrder(packed); err != nil {
+		t.Fatalf("order current by packed block: %v", err)
+	}
+	if builder.txs[0] != second || builder.txs[1] != first {
+		t.Fatalf("unexpected tx order after reorder")
+	}
+	if builder.receipts[0].TransactionIndex != 0 || builder.receipts[1].TransactionIndex != 1 {
+		t.Fatalf("unexpected receipt tx indices: %d, %d", builder.receipts[0].TransactionIndex, builder.receipts[1].TransactionIndex)
+	}
+	if builder.receipts[0].CumulativeGasUsed != 20 || builder.receipts[1].CumulativeGasUsed != 30 {
+		t.Fatalf("unexpected cumulative gas: %d, %d", builder.receipts[0].CumulativeGasUsed, builder.receipts[1].CumulativeGasUsed)
+	}
+	if builder.receipts[0].Logs[0].TxIndex != 0 || builder.receipts[1].Logs[0].TxIndex != 1 {
+		t.Fatalf("unexpected log tx indices: %d, %d", builder.receipts[0].Logs[0].TxIndex, builder.receipts[1].Logs[0].TxIndex)
+	}
+}
+
+func TestTxnBatchBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing.T) {
+	policy := newScriptedPolicy()
+	// Defer sequence 1 once so it goes pending and gets replayed after boundary emit.
+	policy.deferOnce[1] = true
+	assembler := &fakeAssembler{}
+	builder := newTestTxnBatchBuilder(policy, assembler, 2)
+
+	if _, err := builder.ProcessTx(newTestTx(0), 1, 0); err != nil {
+		t.Fatalf("process tx 0: %v", err)
+	}
+	if _, err := builder.ProcessTx(newTestTx(1), 1, 1); err != nil {
+		t.Fatalf("process tx 1: %v", err)
+	}
+	if _, err := builder.EndTxnBatch(); err != nil {
+		t.Fatalf("end transaction batch 1: %v", err)
 	}
 	if out, err := builder.ProcessTx(newTestTx(2), 2, 2); err != nil {
 		t.Fatalf("process tx 2: %v", err)
@@ -279,9 +364,9 @@ func TestRepackBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing.T
 		t.Fatalf("expected no emission before boundary, got %d", len(out))
 	}
 
-	out, err := builder.EndSourceBlock()
+	out, err := builder.EndTxnBatch()
 	if err != nil {
-		t.Fatalf("end source block 2: %v", err)
+		t.Fatalf("end transaction batch 2: %v", err)
 	}
 	if len(out) != 1 {
 		t.Fatalf("expected exactly one boundary emission, got %d", len(out))
@@ -305,15 +390,11 @@ func TestRepackBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing.T
 	}
 }
 
-func TestRepackBuilderFinishBestEffortLeavesPermanentlyDeferredPending(t *testing.T) {
+func TestTxnBatchBuilderFinishBestEffortLeavesPermanentlyDeferredPending(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.deferAlways[42] = true
 	assembler := &fakeAssembler{}
-	builder := &RepackBuilder{
-		policy:          policy,
-		builder:         assembler,
-		lookaheadBlocks: 2,
-	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 2)
 
 	// nonce intentionally differs from sequence to validate we do not collapse
 	// ordering semantics in the test double.
@@ -336,17 +417,13 @@ func TestRepackBuilderFinishBestEffortLeavesPermanentlyDeferredPending(t *testin
 	}
 }
 
-func TestRepackBuilderProcessTxEmissionReplaysPendingWithoutForceEmit(t *testing.T) {
+func TestTxnBatchBuilderProcessTxEmissionReplaysPendingWithoutForceEmit(t *testing.T) {
 	policy := newScriptedPolicy()
 	// Emit current block when processing sequence 2 (defer current candidate).
 	policy.emitOnSeq[2] = true
 
 	assembler := &fakeAssembler{}
-	builder := &RepackBuilder{
-		policy:          policy,
-		builder:         assembler,
-		lookaheadBlocks: 8, // avoid boundary-driven drain/force emit
-	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 8) // avoid boundary-driven drain/force emit
 
 	if out, err := builder.ProcessTx(newTestTx(0), 1, 0); err != nil {
 		t.Fatalf("process tx 0: %v", err)
@@ -389,15 +466,81 @@ func TestRepackBuilderProcessTxEmissionReplaysPendingWithoutForceEmit(t *testing
 	}
 }
 
-func TestRepackBuilderWidenCurrentBlockGasLimitForLargeTx(t *testing.T) {
+func TestTxnBatchBuilderReExecutesConflictDeferredTxOnFreshStateAfterEmission(t *testing.T) {
+	policy := newScriptedPolicy()
+	// Simulate a conflict-style deferral: tx 1 is deferred on first observation.
+	// After the current block is emitted (triggered by tx 2), pending replay
+	// must re-observe tx 1 against the freshly created BlockState before
+	// including it in the new current block.
+	policy.deferOnce[1] = true
+	policy.emitOnSeq[2] = true
+
+	assembler := &fakeAssembler{}
+	builder := newTestTxnBatchBuilder(policy, assembler, 8)
+
+	if out, err := builder.ProcessTx(newTestTx(0), 1, 0); err != nil {
+		t.Fatalf("process tx 0: %v", err)
+	} else if len(out) != 0 {
+		t.Fatalf("expected no emission after tx 0, got %d", len(out))
+	}
+
+	if out, err := builder.ProcessTx(newTestTx(1), 1, 1); err != nil {
+		t.Fatalf("process tx 1: %v", err)
+	} else if len(out) != 0 {
+		t.Fatalf("expected no emission after deferring tx 1, got %d", len(out))
+	}
+	if len(builder.pending) != 1 {
+		t.Fatalf("expected tx 1 in pending after conflict-style deferral, got %d pending", len(builder.pending))
+	}
+	if policy.seen[1] != 1 {
+		t.Fatalf("expected tx 1 observed exactly once before emission, got %d", policy.seen[1])
+	}
+
+	out, err := builder.ProcessTx(newTestTx(2), 1, 2)
+	if err != nil {
+		t.Fatalf("process tx 2: %v", err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("expected exactly one emitted block from emission path, got %d", len(out))
+	}
+	if got := out[0].Block.Transactions().Len(); got != 1 {
+		t.Fatalf("expected emitted block to contain only tx 0, got %d txs", got)
+	}
+	if out[0].Block.Transactions()[0].Nonce() != 0 {
+		t.Fatalf("expected emitted block to contain tx 0, got nonce %d", out[0].Block.Transactions()[0].Nonce())
+	}
+
+	if policy.seen[1] != 2 {
+		t.Fatalf("expected deferred tx 1 to be re-executed (seen=2), got %d", policy.seen[1])
+	}
+	if assembler.observeCount[1] != 2 {
+		t.Fatalf("expected tx 1 to be re-observed via the assembler boundary, got %d ObserveCandidate calls", assembler.observeCount[1])
+	}
+	// First observation happened with [tx 0] already in the current block; the
+	// retry must observe against the fresh (empty) BlockState created after emission.
+	lensAtObserve := assembler.currentLenAtObserve[1]
+	if len(lensAtObserve) != 2 {
+		t.Fatalf("expected two observation events for tx 1, got %d", len(lensAtObserve))
+	}
+	if lensAtObserve[1] != 0 {
+		t.Fatalf("expected tx 1 retry to observe an empty current block (fresh state), got len=%d", lensAtObserve[1])
+	}
+	if len(builder.pending) != 0 {
+		t.Fatalf("expected pending drained after fresh-state replay, got %d", len(builder.pending))
+	}
+	if len(assembler.current) != 2 {
+		t.Fatalf("expected fresh current block to hold tx 1 and tx 2 after replay, got %d", len(assembler.current))
+	}
+	if assembler.current[0].Nonce() != 1 || assembler.current[1].Nonce() != 2 {
+		t.Fatalf("unexpected fresh current contents: nonces %d, %d", assembler.current[0].Nonce(), assembler.current[1].Nonce())
+	}
+}
+
+func TestTxnBatchBuilderWidenCurrentBlockGasLimitForLargeTx(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.workers = 3
 	assembler := &fakeAssembler{}
-	builder := &RepackBuilder{
-		policy:          policy,
-		builder:         assembler,
-		lookaheadBlocks: 4,
-	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 4)
 
 	largeGas := uint64(120_000)
 	tx := types.NewTransaction(0, common.HexToAddress("0x1"), nil, largeGas, nil, nil)

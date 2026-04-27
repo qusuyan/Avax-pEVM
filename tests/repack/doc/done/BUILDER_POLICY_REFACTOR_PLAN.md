@@ -109,7 +109,7 @@ Rules:
 ## Conflict-Aware Saturation Plan
 
 For `conflict_aware`, we should start emitting a block early once the current
-logical block is saturated, rather than waiting only for `EndSourceBlock()` or
+logical block is saturated, rather than waiting only for `EndTxnBatch()` or
 `Finish()`.
 
 The concrete plan is:
@@ -214,7 +214,7 @@ emit additional blocks.
 Possible builder hooks:
 
 - `ProcessTx(...)`
-- `EndSourceBlock() ([]*types.Block, error)` when draining pending can emit
+- `EndTxnBatch() ([]*types.Block, error)` when draining pending can emit
   additional blocks
 - `Finish() ([]*types.Block, error)` or repeated single-block
   draining

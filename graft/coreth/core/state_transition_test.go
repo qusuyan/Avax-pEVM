@@ -43,6 +43,8 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/crypto"
+	ethparams "github.com/ava-labs/libevm/params"
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 )
 
@@ -277,4 +279,125 @@ func TestNativeAssetDirectEOACall(t *testing.T) {
 			executeStateTransitionTest(t, stTest)
 		})
 	}
+}
+
+func TestSkipRepackAccountChecksGatesSelectedChecks(t *testing.T) {
+	previousSkipRepackAccountChecks := SkipRepackAccountChecks
+	defer func() {
+		SkipRepackAccountChecks = previousSkipRepackAccountChecks
+	}()
+
+	gasCost := new(big.Int).Mul(new(big.Int).SetUint64(ethparams.TxGas), big.NewInt(ap0.MinGasPrice))
+	tests := []struct {
+		name       string
+		tx         *types.Transaction
+		balance    *big.Int
+		wantErrOff string
+	}{
+		{
+			name:       "sender balance",
+			tx:         makeTx(0, common.Address{}, common.Big0, ethparams.TxGas, big.NewInt(ap0.MinGasPrice), nil),
+			balance:    common.Big0,
+			wantErrOff: ErrInsufficientFunds.Error(),
+		},
+		{
+			name:       "caller nonce",
+			tx:         makeTx(7, common.Address{}, common.Big0, ethparams.TxGas, big.NewInt(ap0.MinGasPrice), nil),
+			balance:    new(big.Int).Set(gasCost),
+			wantErrOff: ErrNonceTooHigh.Error(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			SkipRepackAccountChecks = false
+			require.ErrorContains(t, processSingleStateTransition(t, tt.tx, tt.balance), tt.wantErrOff)
+
+			SkipRepackAccountChecks = true
+			require.NoError(t, processSingleStateTransition(t, tt.tx, tt.balance))
+		})
+	}
+
+	t.Run("sender can transfer", func(t *testing.T) {
+		SkipRepackAccountChecks = false
+		require.ErrorContains(t, processSingleMessageTransition(t, common.Big1), ErrInsufficientFundsForTransfer.Error())
+
+		SkipRepackAccountChecks = true
+		require.NoError(t, processSingleMessageTransition(t, common.Big1))
+	})
+}
+
+func processSingleStateTransition(t *testing.T, tx *types.Transaction, balance *big.Int) error {
+	t.Helper()
+
+	var (
+		db    = rawdb.NewMemoryDatabase()
+		gspec = &Genesis{
+			Config: params.TestApricotPhase5Config,
+			Alloc: types.GenesisAlloc{
+				testAddr: types.Account{
+					Balance: balance,
+					Nonce:   0,
+				},
+			},
+			GasLimit: ap1.GasLimit,
+		}
+		genesis = gspec.ToBlock()
+		engine  = dummy.NewFaker()
+	)
+	blockchain, err := NewBlockChain(db, DefaultCacheConfig, gspec, engine, vm.Config{}, common.Hash{}, false)
+	require.NoError(t, err)
+	defer blockchain.Stop()
+
+	statedb, err := state.New(genesis.Root(), blockchain.stateCache, blockchain.snaps)
+	require.NoError(t, err)
+
+	block := GenerateBadBlock(genesis, engine, []*types.Transaction{tx}, blockchain.chainConfig)
+	_, _, _, err = blockchain.processor.Process(block, genesis.Header(), statedb, blockchain.vmConfig)
+	return err
+}
+
+func processSingleMessageTransition(t *testing.T, balance *big.Int) error {
+	t.Helper()
+
+	var (
+		db    = rawdb.NewMemoryDatabase()
+		gspec = &Genesis{
+			Config: params.TestApricotPhase5Config,
+			Alloc: types.GenesisAlloc{
+				testAddr: types.Account{
+					Balance: balance,
+					Nonce:   0,
+				},
+			},
+			GasLimit: ap1.GasLimit,
+		}
+		genesis = gspec.ToBlock()
+		engine  = dummy.NewFaker()
+	)
+	blockchain, err := NewBlockChain(db, DefaultCacheConfig, gspec, engine, vm.Config{}, common.Hash{}, false)
+	require.NoError(t, err)
+	defer blockchain.Stop()
+
+	statedb, err := state.New(genesis.Root(), blockchain.stateCache, blockchain.snaps)
+	require.NoError(t, err)
+
+	to := common.Address{}
+	header := GenerateBadBlock(genesis, engine, nil, blockchain.chainConfig).Header()
+	msg := &Message{
+		To:        &to,
+		From:      testAddr,
+		Value:     common.Big1,
+		GasLimit:  ethparams.TxGas,
+		GasPrice:  common.Big0,
+		GasFeeCap: common.Big0,
+		GasTipCap: common.Big0,
+	}
+	blockContext := NewEVMBlockContext(header, blockchain, nil)
+	blockContext.CanTransfer = func(vm.StateDB, common.Address, *uint256.Int) bool {
+		return false
+	}
+	evm := vm.NewEVM(blockContext, NewEVMTxContext(msg), statedb, blockchain.chainConfig, vm.Config{NoBaseFee: true})
+	_, err = ApplyMessage(evm, msg, new(GasPool).AddGas(ethparams.TxGas))
+	return err
 }

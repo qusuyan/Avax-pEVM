@@ -46,7 +46,7 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error)
 	}
 	remainingGas := p.current.GasLimit - p.usedGas
 	if gasLimit > remainingGas {
-		result.Block = p.flush()
+		result.EmittedBlock = p.flush()
 		return result, nil
 	}
 	tx := PackedTx{

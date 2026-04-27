@@ -28,7 +28,7 @@ func (e *Executor) ObserveCandidate(
 	blockState parallel.BlockState,
 	usedGas uint64,
 	tx *types.Transaction,
-	sourceBlock uint64,
+	batchID uint64,
 	sequence uint64,
 	txIndex int,
 ) (Candidate, error) {
@@ -52,12 +52,12 @@ func (e *Executor) ObserveCandidate(
 		return Candidate{}, fmt.Errorf("execute tx %s for metadata: %w", tx.Hash(), err)
 	}
 	return Candidate{
-		Tx:          tx,
-		Metadata:    TxMetadata{GasUsed: receipt.GasUsed, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet())},
-		SourceBlock: sourceBlock,
-		Sequence:    sequence,
-		txState:     txState,
-		receipt:     receipt,
+		Tx:       tx,
+		Metadata: TxMetadata{GasUsed: receipt.GasUsed, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet())},
+		BatchID:  batchID,
+		Sequence: sequence,
+		txState:  txState,
+		receipt:  receipt,
 	}, nil
 }
 
@@ -74,9 +74,14 @@ func (e *Executor) execute(
 	if err != nil {
 		return nil, err
 	}
-	msg.SkipAccountChecks = true
 	evm.Reset(core.NewEVMTxContext(msg), txState)
 	gp := new(core.GasPool).AddGas(tx.Gas())
+
+	previousSkipRepackAccountChecks := core.SkipRepackAccountChecks
+	core.SkipRepackAccountChecks = true
+	defer func() {
+		core.SkipRepackAccountChecks = previousSkipRepackAccountChecks
+	}()
 	result, err := core.ApplyMessage(evm, msg, gp)
 	if err != nil {
 		return nil, err

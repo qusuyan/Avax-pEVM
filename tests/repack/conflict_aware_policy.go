@@ -61,7 +61,7 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 			block := p.current
 			block.SortByStartGas()
 			p.resetCurrent()
-			return PushResult{Block: &block, CandidateIncluded: false}, nil
+			return PushResult{EmittedBlock: &block, CandidateIncluded: false}, nil
 		}
 		return PushResult{CandidateIncluded: false}, nil
 	}

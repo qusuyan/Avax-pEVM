@@ -23,7 +23,8 @@ const defaultRepackedBlockGapSeconds = 1200
 
 // BuildOptions configures emitted repacked block materialization.
 type BuildOptions struct {
-	BlockWriter BlockWriter
+	BlockWriter        BlockWriter
+	ScaleBlockGasLimit bool
 }
 
 type EmittedBlock struct {
@@ -31,28 +32,35 @@ type EmittedBlock struct {
 	Block  *types.Block
 }
 
-type packedBlockAssembler interface {
-	observeCandidate(executor *Executor, tx *types.Transaction, sourceBlock uint64, sequence uint64) (Candidate, error)
-	commitCandidate(candidate Candidate) error
-	setCurrentBlockGasLimit(gasLimit uint64) error
-	currentBlockGasLimit() uint64
-	emitCurrent() (*types.Block, error)
+// TxnBatchAssembler is the execution/materialization adapter used by
+// TxnBatchBuilder. Repack uses a chain-backed assembler; synthetic generators
+// such as microbench can provide their own implementation over generated
+// transaction streams.
+type TxnBatchAssembler interface {
+	ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error)
+	CommitCandidate(candidate Candidate) error
+	SetCurrentBlockGasLimit(gasLimit uint64) error
+	CurrentBlockGasLimit() uint64
+	EmitCurrent(packed *PackedBlock) (*types.Block, error)
 	Close() error
 }
 
-type RepackBuilder struct {
-	executor         *Executor
+// TxnBatchBuilder packs an incoming transaction stream into emitted blocks.
+// The stream can come from source-chain blocks, synthetic microbench generation, or
+// any other producer. EndTxnBatch acts as a lookahead barrier: once enough
+// batches have ended, the builder drains the current packing window.
+type TxnBatchBuilder struct {
 	policy           Policy
-	builder          packedBlockAssembler
-	lookaheadBlocks  uint
-	sourceBlocksSeen uint
+	builder          TxnBatchAssembler
+	lookaheadBatches uint
+	batchesSeen      uint
 	pending          []pendingEntry
 }
 
 type pendingEntry struct {
-	tx          *types.Transaction
-	sourceBlock uint64
-	sequence    uint64
+	tx       *types.Transaction
+	batchID  uint64
+	sequence uint64
 }
 
 // packedBlockBuilder owns the live state of the repacked block currently under construction.
@@ -64,6 +72,7 @@ type packedBlockBuilder struct {
 	blockGasLimit uint64
 	blockWriter   BlockWriter
 	chainView     *repackedChainView
+	executor      *Executor
 
 	statedb    *state.StateDB
 	blockState parallel.BlockState
@@ -100,10 +109,15 @@ func newPackedBlockBuilder(
 		sourceChain: sourceChain,
 		parent:      parent,
 		engine:      engine,
+		executor:    NewExecutor(sourceChain),
 	}
 	if opts != nil {
-		// For simplicity, set scale block gas limit by number of workers
-		builder.blockGasLimit = policy.GasLimit() * policy.NumWorkers()
+		if opts.ScaleBlockGasLimit {
+			// Research-only mode: scale the logical per-worker gas limit into a
+			// concrete block gas limit. The default uses the normal Coreth
+			// gas-limit rule for validator-compatible blocks.
+			builder.blockGasLimit = policy.GasLimit() * policy.NumWorkers()
+		}
 		builder.blockWriter = opts.BlockWriter
 	}
 	builder.chainView = newRepackedChainView(sourceChain, config, parent, engine)
@@ -113,15 +127,16 @@ func newPackedBlockBuilder(
 	return builder, nil
 }
 
-func NewRepackBuilder(
+// NewChainTxnBatchBuilder creates a stream builder backed by live Coreth chain state.
+func NewChainTxnBatchBuilder(
 	config *params.ChainConfig,
 	sourceChain *core.BlockChain,
 	parent *types.Block,
 	engine consensus.Engine,
 	policy Policy,
-	lookaheadBlocks uint,
+	lookaheadBatches uint,
 	opts *BuildOptions,
-) (*RepackBuilder, error) {
+) (*TxnBatchBuilder, error) {
 	if policy == nil {
 		return nil, fmt.Errorf("nil policy")
 	}
@@ -129,15 +144,18 @@ func NewRepackBuilder(
 	if err != nil {
 		return nil, err
 	}
-	if lookaheadBlocks == 0 {
-		lookaheadBlocks = 1
+	return NewTxnBatchBuilder(policy, builder, lookaheadBatches), nil
+}
+
+func NewTxnBatchBuilder(policy Policy, builder TxnBatchAssembler, lookaheadBatches uint) *TxnBatchBuilder {
+	if lookaheadBatches == 0 {
+		lookaheadBatches = 1
 	}
-	return &RepackBuilder{
-		executor:        NewExecutor(sourceChain),
-		policy:          policy,
-		builder:         builder,
-		lookaheadBlocks: lookaheadBlocks,
-	}, nil
+	return &TxnBatchBuilder{
+		policy:           policy,
+		builder:          builder,
+		lookaheadBatches: lookaheadBatches,
+	}
 }
 
 // Close flushes and closes any optional output writer owned by the builder.
@@ -155,7 +173,7 @@ func (b *packedBlockBuilder) Close() error {
 	return firstErr
 }
 
-func (b *RepackBuilder) Close() error {
+func (b *TxnBatchBuilder) Close() error {
 	if b == nil {
 		return nil
 	}
@@ -165,28 +183,28 @@ func (b *RepackBuilder) Close() error {
 	return b.builder.Close()
 }
 
-// observeCandidate speculatively executes a transaction against the current repacked block state.
-func (b *packedBlockBuilder) observeCandidate(executor *Executor, tx *types.Transaction, sourceBlock uint64, sequence uint64) (Candidate, error) {
+// ObserveCandidate speculatively executes a transaction against the current repacked block state.
+func (b *packedBlockBuilder) ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error) {
 	if b == nil {
 		return Candidate{}, fmt.Errorf("nil packed block builder")
 	}
-	if executor == nil {
+	if b.executor == nil {
 		return Candidate{}, fmt.Errorf("nil executor")
 	}
-	return executor.ObserveCandidate(
+	return b.executor.ObserveCandidate(
 		b.header,
 		b.evm,
 		b.blockState,
 		b.usedGas,
 		tx,
-		sourceBlock,
+		batchID,
 		sequence,
 		len(b.txs),
 	)
 }
 
-// commitCandidate applies an included candidate into the current in-progress block state.
-func (b *packedBlockBuilder) commitCandidate(candidate Candidate) error {
+// CommitCandidate applies an included candidate into the current in-progress block state.
+func (b *packedBlockBuilder) CommitCandidate(candidate Candidate) error {
 	if b == nil {
 		return fmt.Errorf("nil packed block builder")
 	}
@@ -206,13 +224,16 @@ func (b *packedBlockBuilder) commitCandidate(candidate Candidate) error {
 	return nil
 }
 
-// emitCurrent finalizes, commits, and optionally writes the current repacked block.
-func (b *packedBlockBuilder) emitCurrent() (*types.Block, error) {
+// EmitCurrent finalizes, commits, and optionally writes the current repacked block.
+func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock) (*types.Block, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil packed block builder")
 	}
 	if len(b.txs) == 0 {
 		return nil, nil
+	}
+	if err := b.applyPackedOrder(packed); err != nil {
+		return nil, err
 	}
 	if err := b.blockState.WriteBack(true); err != nil {
 		return nil, fmt.Errorf("write back block state: %w", err)
@@ -245,6 +266,45 @@ func (b *packedBlockBuilder) emitCurrent() (*types.Block, error) {
 	return block, nil
 }
 
+func (b *packedBlockBuilder) applyPackedOrder(packed *PackedBlock) error {
+	if packed == nil {
+		return nil
+	}
+	if len(packed.Txs) != len(b.txs) {
+		return fmt.Errorf("mismatch between policy-packed tx count %d and committed tx count %d", len(packed.Txs), len(b.txs))
+	}
+	orderedTxs := make([]*types.Transaction, 0, len(packed.Txs))
+	orderedReceipts := make(types.Receipts, 0, len(packed.Txs))
+	var cumulativeGas uint64
+	for i, packedTx := range packed.Txs {
+		candidate := packedTx.Candidate
+		if candidate.Tx == nil {
+			return fmt.Errorf("packed tx at index %d missing transaction", i)
+		}
+		if candidate.receipt == nil {
+			return fmt.Errorf("candidate %d missing receipt", candidate.Sequence)
+		}
+		receipt := cloneReceipt(candidate.receipt)
+		cumulativeGas += receipt.GasUsed
+		receipt.CumulativeGasUsed = cumulativeGas
+		receipt.TransactionIndex = uint(i)
+		for _, txLog := range receipt.Logs {
+			if txLog != nil {
+				txLog.TxIndex = uint(i)
+			}
+		}
+		orderedTxs = append(orderedTxs, candidate.Tx)
+		orderedReceipts = append(orderedReceipts, receipt)
+	}
+	b.txs = orderedTxs
+	b.receipts = orderedReceipts
+	b.usedGas = cumulativeGas
+	if b.header != nil {
+		b.header.GasUsed = cumulativeGas
+	}
+	return nil
+}
+
 // setCurrentBlockGasLimit updates the gas limit of the block currently under
 // construction.
 //
@@ -252,7 +312,7 @@ func (b *packedBlockBuilder) emitCurrent() (*types.Block, error) {
 // block were already speculatively executed. We currently allow that as a
 // research approximation, even though it means those earlier txs were observed
 // under a smaller block-gas-limit context than the final emitted block.
-func (b *packedBlockBuilder) setCurrentBlockGasLimit(gasLimit uint64) error {
+func (b *packedBlockBuilder) SetCurrentBlockGasLimit(gasLimit uint64) error {
 	if b == nil {
 		return fmt.Errorf("nil packed block builder")
 	}
@@ -263,27 +323,27 @@ func (b *packedBlockBuilder) setCurrentBlockGasLimit(gasLimit uint64) error {
 	return nil
 }
 
-func (b *packedBlockBuilder) currentBlockGasLimit() uint64 {
+func (b *packedBlockBuilder) CurrentBlockGasLimit() uint64 {
 	return b.header.GasLimit
 }
 
-func (b *RepackBuilder) ProcessTx(tx *types.Transaction, sourceBlock uint64, sequence uint64) ([]*EmittedBlock, error) {
+func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, sequence uint64) ([]*EmittedBlock, error) {
 	if b == nil {
-		return nil, fmt.Errorf("nil repack builder")
+		return nil, fmt.Errorf("nil transaction batch builder")
 	}
 	if b.builder == nil {
 		return nil, fmt.Errorf("nil packed block builder")
 	}
 	var out []*EmittedBlock
-	emitted, included, err := b.tryCandidate(tx, sourceBlock, sequence)
+	emitted, included, err := b.tryCandidate(tx, batchID, sequence)
 	if err != nil {
 		return nil, err
 	}
 	if !included {
 		b.pending = append(b.pending, pendingEntry{
-			tx:          tx,
-			sourceBlock: sourceBlock,
-			sequence:    sequence,
+			tx:       tx,
+			batchID:  batchID,
+			sequence: sequence,
 		})
 	}
 	if emitted != nil {
@@ -297,32 +357,32 @@ func (b *RepackBuilder) ProcessTx(tx *types.Transaction, sourceBlock uint64, seq
 	return out, nil
 }
 
-func (b *RepackBuilder) EndSourceBlock() ([]*EmittedBlock, error) {
+func (b *TxnBatchBuilder) EndTxnBatch() ([]*EmittedBlock, error) {
 	if b == nil {
-		return nil, fmt.Errorf("nil repack builder")
+		return nil, fmt.Errorf("nil transaction batch builder")
 	}
-	b.sourceBlocksSeen++
-	if b.lookaheadBlocks == 0 {
-		b.lookaheadBlocks = 1
+	b.batchesSeen++
+	if b.lookaheadBatches == 0 {
+		b.lookaheadBatches = 1
 	}
-	if b.sourceBlocksSeen%b.lookaheadBlocks != 0 {
+	if b.batchesSeen%b.lookaheadBatches != 0 {
 		return nil, nil
 	}
 	return b.drainCurrentAndPending(false)
 }
 
-func (b *RepackBuilder) Finish() ([]*EmittedBlock, error) {
+func (b *TxnBatchBuilder) Finish() ([]*EmittedBlock, error) {
 	if b == nil {
-		return nil, fmt.Errorf("nil repack builder")
+		return nil, fmt.Errorf("nil transaction batch builder")
 	}
 	return b.drainCurrentAndPending(true)
 }
 
-func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, error) {
+func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, error) {
 	if packed == nil {
 		return nil, nil
 	}
-	block, err := b.builder.emitCurrent()
+	block, err := b.builder.EmitCurrent(packed)
 	if err != nil {
 		return nil, err
 	}
@@ -336,10 +396,11 @@ func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, err
 	if len(packed.Txs) != block.Transactions().Len() {
 		return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted block tx count %d", len(packed.Txs), block.Transactions().Len())
 	}
-	// NOTE: We currently validate tx count only. Emitted tx order is the
-	// execution/commit order produced by the builder, not a reordering to match
-	// policy placements (e.g. StartGas ordering). Keep this limitation explicit
-	// for now to avoid silently depending on ordering equivalence.
+	for i, packedTx := range packed.Txs {
+		if packedTx.Candidate.Tx.Hash() != block.Transactions()[i].Hash() {
+			return nil, fmt.Errorf("packed tx order mismatch at index %d: packed %s emitted %s", i, packedTx.Candidate.Tx.Hash(), block.Transactions()[i].Hash())
+		}
+	}
 	return &EmittedBlock{
 		Packed: packed,
 		Block:  block,
@@ -360,7 +421,7 @@ func (b *RepackBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, err
 // - emitted blocks produced during replay,
 // - whether any replay progress occurred,
 // - an error if replay failed.
-func (b *RepackBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
+func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
 	progressed := false
 	stagnantPasses := 0
@@ -369,7 +430,7 @@ func (b *RepackBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 		passEmitted := false
 		remaining := make([]pendingEntry, 0, len(b.pending))
 		for _, entry := range b.pending {
-			emitted, included, err := b.tryCandidate(entry.tx, entry.sourceBlock, entry.sequence)
+			emitted, included, err := b.tryCandidate(entry.tx, entry.batchID, entry.sequence)
 			if err != nil {
 				return nil, false, err
 			}
@@ -418,8 +479,8 @@ func (b *RepackBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 //
 // When flushTail is false (lookahead boundaries), the method keeps the final
 // underfilled current block open once pending replay is exhausted so future
-// source blocks can continue filling it.
-func (b *RepackBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
+// input batches can continue filling it.
+func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
 	var out []*EmittedBlock
 	block, err := b.policy.ForceEmitCurrent()
 	if err != nil {
@@ -459,8 +520,8 @@ func (b *RepackBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock,
 	return out, nil
 }
 
-func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, sequence uint64) (*EmittedBlock, bool, error) {
-	candidate, err := b.builder.observeCandidate(b.executor, tx, sourceBlock, sequence)
+func (b *TxnBatchBuilder) tryCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (*EmittedBlock, bool, error) {
+	candidate, err := b.builder.ObserveCandidate(tx, batchID, sequence)
 	if err != nil {
 		return nil, false, err
 	}
@@ -468,22 +529,22 @@ func (b *RepackBuilder) tryCandidate(tx *types.Transaction, sourceBlock uint64, 
 	if err != nil {
 		return nil, false, err
 	}
-	if result.Block != nil {
+	if result.EmittedBlock != nil {
 		if result.CandidateIncluded {
 			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", tx.Hash())
 		}
-		emitted, err := b.emitPackedBlock(result.Block)
+		emitted, err := b.emitPackedBlock(result.EmittedBlock)
 		return emitted, false, err
 	}
 	if !result.CandidateIncluded {
 		return nil, false, nil
 	}
-	if b.builder.currentBlockGasLimit() < candidate.Tx.Gas() {
-		if err := b.builder.setCurrentBlockGasLimit(candidate.Tx.Gas() * b.policy.NumWorkers()); err != nil {
+	if b.builder.CurrentBlockGasLimit() < candidate.Tx.Gas() {
+		if err := b.builder.SetCurrentBlockGasLimit(candidate.Tx.Gas() * b.policy.NumWorkers()); err != nil {
 			return nil, false, err
 		}
 	}
-	if err := b.builder.commitCandidate(candidate); err != nil {
+	if err := b.builder.CommitCandidate(candidate); err != nil {
 		return nil, false, err
 	}
 	return nil, true, nil
@@ -526,7 +587,11 @@ func makeRepackedHeader(
 	extra := params.GetExtra(config)
 	gasLimit := blockGasLimit
 	if gasLimit == 0 {
-		return nil, fmt.Errorf("invalid block gas limit 0")
+		var err error
+		gasLimit, err = customheader.GasLimit(extra, parent.Header(), timeMS)
+		if err != nil {
+			return nil, fmt.Errorf("calculate gas limit: %w", err)
+		}
 	}
 	baseFee, err := customheader.BaseFee(extra, parent.Header(), timeMS)
 	if err != nil {

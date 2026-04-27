@@ -61,12 +61,12 @@ func (m TxMetadata) EffectiveGas(fallback uint64) uint64 {
 
 // Candidate is a transaction in the repacking stream.
 type Candidate struct {
-	Tx          *types.Transaction
-	Metadata    TxMetadata
-	SourceBlock uint64
-	Sequence    uint64
-	txState     parallel.TxnState
-	receipt     *types.Receipt
+	Tx       *types.Transaction
+	Metadata TxMetadata
+	BatchID  uint64
+	Sequence uint64
+	txState  parallel.TxnState
+	receipt  *types.Receipt
 }
 
 // Placement records queue-local timing assigned by a policy.
@@ -130,7 +130,7 @@ func (b *PackedBlock) SortByStartGas() {
 
 // Constraints controls the offline packing policies.
 type Constraints struct {
-	Workers         uint64
-	GasLimit        uint64
-	LookaheadBlocks uint
+	Workers          uint64
+	GasLimit         uint64
+	LookaheadBatches uint
 }

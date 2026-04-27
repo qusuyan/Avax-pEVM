@@ -1042,7 +1042,7 @@ func TestDeltaTxnStateSequentialBlockStateMatchesDirectStateDBMutations(t *testi
 	tx.AddBalance(created, uint256.NewInt(5))
 	tx.SetNonce(created, 1)
 	tx.SetState(created, slot1, common.HexToHash("0xbb"))
-	if err := tx.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit txn state: %v", err)
 	}
 
@@ -1097,7 +1097,7 @@ func TestDeltaTxnStateSequentialBlockStateExactOpposingDeltasAreNoOp(t *testing.
 	tx := NewDeltaTxnState(NewSequentialBlockState(txBacked), common.HexToHash("0x2222"), 7, 0, 0)
 	tx.AddBalance(addr, uint256.NewInt(5))
 	tx.SubBalance(addr, uint256.NewInt(5))
-	if err := tx.CommitTxn(ERROR_VERSION); err != nil {
+	if err := tx.CommitTxn(ERROR_VERSION, 0); err != nil {
 		t.Fatalf("failed to commit txn state: %v", err)
 	}
 

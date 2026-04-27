@@ -19,7 +19,7 @@ import (
 	"github.com/ava-labs/libevm/log"
 )
 
-const defaultRepackedBlockGapSeconds = 600
+const defaultRepackedBlockGapSeconds = 1200
 
 // BuildOptions configures emitted repacked block materialization.
 type BuildOptions struct {
@@ -196,7 +196,7 @@ func (b *packedBlockBuilder) commitCandidate(candidate Candidate) error {
 	if candidate.receipt == nil {
 		return fmt.Errorf("candidate %s missing receipt", candidate.Tx.Hash())
 	}
-	if err := candidate.txState.CommitTxn(candidate.Sequence); err != nil {
+	if err := candidate.txState.CommitTxn(candidate.Sequence, 0); err != nil {
 		return fmt.Errorf("commit candidate %s: %w", candidate.Tx.Hash(), err)
 	}
 	b.txs = append(b.txs, candidate.Tx)

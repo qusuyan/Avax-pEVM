@@ -44,6 +44,8 @@ import (
 	"github.com/holiman/uint256"
 )
 
+var SkipCoinbase = false
+
 // ExecutionResult includes all output after executing given evm
 // message no matter the execution itself is successful or not.
 type ExecutionResult struct {
@@ -459,6 +461,7 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining, gas)
 	}
 	st.gasRemaining -= gas
+	st.evm.ConsumeTopLevelGas(gas - ethparams.TxGas) // the minimum intrinsic gas (ethparams.TxGas) has been charged upfront in `runtime_state.go`
 
 	// Check clause 6
 	value, overflow := uint256.FromBig(msg.Value)
@@ -498,7 +501,9 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	gasRefund := st.refundGas(rulesExtra.IsApricotPhase1)
 	fee := new(uint256.Int).SetUint64(st.gasUsed())
 	fee.Mul(fee, price)
-	st.state.AddBalance(st.evm.Context.Coinbase, fee)
+	if !SkipCoinbase {
+		st.state.AddBalance(st.evm.Context.Coinbase, fee)
+	}
 
 	if err := st.evm.ExecutionInvalidated(); err != nil {
 		log.Warn(

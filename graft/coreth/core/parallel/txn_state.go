@@ -20,7 +20,13 @@ type TxnState interface {
 	// This is intentionally not the original execution snapshot: validation should observe
 	// intervening commits that happened during speculative execution.
 	ValidateTxn(snapshotVersion ObjectVersion, validateWorkerID int) (bool, error)
-	CommitTxn(commitVersion ObjectVersion) error
+	// CommitTxn applies the write set, logs, and preimages to the BlockState.
+	// commitWorkerID is the worker performing the commit (may differ from the
+	// execution worker) and is used to advance that worker's gas clock.
+	CommitTxn(commitVersion ObjectVersion, commitWorkerID int) error
+	// EstimateCommitGas returns the scheduler-accounting gas for the pending
+	// commit payload without publishing any writes, logs, or preimages.
+	EstimateCommitGas() (uint64, error)
 	GetLogs(hash common.Hash, blockNumber uint64, blockHash common.Hash) []*types.Log
 }
 

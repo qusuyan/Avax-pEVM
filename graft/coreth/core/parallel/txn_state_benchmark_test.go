@@ -38,11 +38,15 @@ func (b *benchmarkBalanceBlockState) Read(addr common.Address, key AccountFieldK
 
 func (b *benchmarkBalanceBlockState) Logs() []*types.Log { return nil }
 
-func (b *benchmarkBalanceBlockState) ApplyWriteSet(int, ObjectVersion, *TxWriteSet) error { return nil }
+func (b *benchmarkBalanceBlockState) ApplyWriteSet(int, ObjectVersion, int, *TxWriteSet) error {
+	return nil
+}
 
-func (b *benchmarkBalanceBlockState) AddLogs(int, []*types.Log) error { return nil }
+func (b *benchmarkBalanceBlockState) AddLogs(int, int, []*types.Log) error { return nil }
 
-func (b *benchmarkBalanceBlockState) AddPreimages(int, map[common.Hash][]byte) error { return nil }
+func (b *benchmarkBalanceBlockState) AddPreimages(int, int, map[common.Hash][]byte) error {
+	return nil
+}
 
 func (b *benchmarkBalanceBlockState) ValidateReadSet(*TxReadSet, ObjectVersion, int) bool {
 	return true

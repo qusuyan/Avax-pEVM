@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft. This document captures the current design for task 1 only: a deterministic EVM for executing the transactions in a fixed block. It does not yet cover the full block-construction algorithm from a transaction set.
+Done. This document captures the finished core design for task 1: a deterministic EVM for executing the transactions in a fixed block. It does not cover the full block-construction algorithm from a transaction set.
 
 ## Goal
 
@@ -29,20 +29,20 @@ This design does not yet cover:
 
 - the new algorithm that turns a transaction set into a chain of blocks
 - the final per-worker gas admission model for block construction
-- replacing the existing non-MVCC block state
 
 ## High-Level Model
 
 Each worker is assigned a monotonically increasing logical clock derived from gas consumption. Transactions use that clock to define:
 
-- a `startVersion`, sampled when execution begins
+- a speculative-execution `startVersion`, sampled when execution begins
+- a tagged snapshot version, sampled when validation or re-execution begins
 - a `commitVersion`, sampled when the transaction commits
 
-All state reads during execution must resolve against the transaction's fixed `startVersion`. A transaction may only observe values whose version is strictly less than its `startVersion`.
+All state reads during speculative execution must resolve against the transaction's fixed `startVersion`. A transaction may only observe values whose version is strictly less than its `startVersion`.
 
 All writes committed by a transaction are tagged with its `commitVersion`.
 
-If validation later determines that a recorded read is no longer the correct predecessor under the transaction's fixed `startVersion`, the transaction aborts and re-executes with a fresh `startVersion`.
+If validation later determines that a recorded read is no longer the correct predecessor under the transaction's fixed `startVersion`, the transaction aborts and re-executes with a fresh tagged snapshot version.
 
 ## Ordering Model
 
@@ -52,9 +52,13 @@ Each committed version is:
 
 - `Version = (gasConsumed, txIndex)`
 
-Execution snapshots use a cutoff form:
+Speculative execution snapshots use a cutoff form:
 
 - `startVersion = (gasConsumedAtTaskStart, 0)`
+
+Validation, re-execution, and commit use tagged versions:
+
+- `taggedVersion = (gasConsumedAtTaskBoundary, txIndex)`
 
 Versions are totally ordered lexicographically:
 
@@ -64,6 +68,7 @@ Versions are totally ordered lexicographically:
 This separation is intentional:
 
 - `startVersion` is only a snapshot cutoff and is never assigned to committed writes
+- validation and re-execution may use a tagged cutoff so they include same-gas predecessors at the current canonical boundary
 - `commitVersion` is assigned only to committed writes and uses `txIndex` to break ties deterministically
 
 ### Intended Ordering Invariant
@@ -149,22 +154,11 @@ The driver should be responsible for:
 - reusing the per-worker EVM
 - reusing or resetting `TxnState`
 - running `ApplyMessage`
-- validating the transaction read set against the transaction's already-assigned `startVersion`
+- validating the transaction read set against the transaction's already-assigned validation snapshot
 - committing the already-versioned write set
 - building receipts and writing block state back
 
 This keeps version ownership in exactly one place. The driver should not invent snapshot or commit versions on its own, because doing so spreads deterministic ordering logic across two layers.
-
-### Current Phase-2 Implementation Note
-
-The long-term target remains worker-gas-based version assignment.
-
-However, until the full worker gas clock and scheduling rules are wired through end-to-end, phase 2 should still keep the ownership boundary above:
-
-- the executor assigns versions
-- the driver consumes them
-
-In the current implementation, that means the executor may temporarily assign versions from a monotonic committed-gas frontier that is globally ordered by canonical commit order. This preserves MVCC append ordering while keeping the API and responsibility split aligned with the eventual worker-clock design.
 
 ### Start Version
 
@@ -176,6 +170,26 @@ When a worker is allowed to schedule a transaction execution task:
 4. it claims the task
 5. it executes the transaction against that fixed snapshot
 
+For task 1, the intended concrete form is:
+
+- `startVersion = (workerGasAtTaskStart, 0)`
+
+This strict cutoff prevents speculative execution from observing same-gas commits that may still be running in parallel.
+
+### Validation And Re-Execution Snapshot
+
+When a transaction is validated or re-executed:
+
+1. the worker samples the current worker gas clock at that boundary
+2. it forms a tagged snapshot version using the transaction index
+3. validation or re-execution runs against that tagged cutoff
+
+For task 1, the intended concrete form is:
+
+- `taggedVersion = (workerGasAtTaskBoundary, txIndex)`
+
+Validation and re-execution are allowed to use this tagged cutoff because they are intended to run without another commit racing on the same visibility boundary. This makes same-gas predecessors visible when they should be.
+
 ### Commit Version
 
 When a transaction is ready to commit:
@@ -184,16 +198,15 @@ When a transaction is ready to commit:
 2. it samples `commitVersion` from the worker gas clock
 3. it publishes the write set into MVCC block state at `commitVersion`
 
-For task 1, the intended concrete forms are:
+For task 1, the intended concrete form is:
 
-- `startVersion = (workerGasAtTaskStart, 0)`
 - `commitVersion = (workerGasAtCommit, txIndex)`
 
 If validation succeeds without re-execution, the gas component of `commitVersion` may be unchanged from the earlier task boundary. The `txIndex` tie-breaker still makes the committed version unique and deterministic.
 
 ## Snapshot Visibility Rule
 
-During execution, each transaction reads from a fixed snapshot defined by `startVersion`.
+During speculative execution, each transaction reads from a fixed snapshot defined by `startVersion`.
 
 For any account field or storage slot:
 
@@ -208,7 +221,7 @@ Validation is predecessor-based.
 Execution and validation intentionally use different cutoffs:
 
 - execution reads resolve against the transaction's fixed `startVersion`
-- validation re-resolves those same keys against the later validation snapshot
+- validation re-resolves those same keys against the later tagged validation snapshot
 
 The purpose of validation is to detect writes that committed after execution began but before the transaction is validated.
 
@@ -229,14 +242,14 @@ Validation does not fail merely because:
 
 That newer write is outside the validation cutoff being checked.
 
-Because the validation snapshot is also a strict cutoff, same-gas writes are included only if their committed version is strictly less than that validation snapshot.
+Because the validation snapshot is tagged with `txIndex`, same-gas writes from earlier canonical transactions are included when they should be.
 
 ## Re-Execution Rule
 
 If validation fails:
 
 - discard the speculative result
-- sample a fresh `startVersion`
+- sample a fresh tagged snapshot version
 - re-execute the transaction
 - produce a fresh read set and write set
 - commit under a fresh `commitVersion`
@@ -245,13 +258,7 @@ This retry behavior is deterministic because both visibility and scheduling are 
 
 ## Block State Design
 
-### Existing State
-
-The current block state should remain unchanged.
-
-### New State
-
-Add a new MVCC block-state implementation alongside the current implementation.
+Use an MVCC block-state implementation.
 
 The new implementation must support:
 
@@ -382,8 +389,8 @@ This prevents races where one worker makes a validation task available at the sa
 For task 1, the driver should support:
 
 - worker-scoped gas clock sampling
-- `startVersion` assignment
-- `commitVersion` assignment
+- executor-provided `startVersion` consumption
+- executor-provided `commitVersion` consumption
 - deterministic interaction with the MVCC block state
 - atomic enable-and-handoff of validation+commit tasks
 
@@ -407,7 +414,7 @@ This project is intended to keep both:
 - the existing OCC path
 - the new deterministic MVCC path described in this document
 
-The deterministic work should therefore be added alongside the current implementation rather than replacing it.
+The deterministic work should therefore be added alongside the current implementation so the two approaches can be compared directly.
 
 ### Phase 1: Add MVCC Block State
 
@@ -446,7 +453,7 @@ Tests to add in this phase:
 
 - repeated reads within one execution attempt stay pinned to the same snapshot
 - local writes override snapshot reads
-- re-execution gets a fresh `startVersion`
+- re-execution gets a fresh tagged snapshot version
 - re-execution produces a fresh read set and write set
 
 ### Phase 3: Expose Worker Gas Progress From EVM
@@ -476,6 +483,7 @@ Tests to add in this phase:
 5. implement deterministic scheduler-owned version sampling:
    - expose or consume worker gas clocks at the scheduler boundary
    - sample `startVersion` as `(workerGasAtTaskStart, 0)`
+   - sample validation/re-execution snapshots as `(workerGasAtTaskBoundary, txIndex)`
    - sample `commitVersion` as `(workerGasAtCommit, txIndex)`
    - keep this policy specific to the deterministic scheduler so other schedulers can coexist unchanged
 6. implement the validation availability rule:
@@ -487,7 +495,8 @@ Tests to add in this phase:
 
 - workers respect min-gas deterministic gating
 - validation has priority over execution
-- `startVersion` is sampled as `(workerGasAtTaskStart, 0)`
+- speculative `startVersion` is sampled as `(workerGasAtTaskStart, 0)`
+- validation and re-execution use tagged snapshots `(workerGasAtTaskBoundary, txIndex)`
 - `commitVersion` is sampled as `(workerGasAtCommit, txIndex)`
 - commit versions remain unique and deterministic even when multiple commits happen at the same gas value
 - a newly enabled validation task is immediately handed to the worker that unblocked it

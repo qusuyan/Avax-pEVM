@@ -13,8 +13,8 @@ type SequentialExecutor struct {
 	core *executorCore
 }
 
-func NewSequentialExecutor(runtime *Runtime) (*SequentialExecutor, error) {
-	core, err := newExecutorCore(runtime, 1)
+func newSequentialExecutor(runtime *Runtime) (*SequentialExecutor, error) {
+	core, err := newExecutorCore(runtime, 1, newSharedGasAdmission(runtime.BlockGasLimit))
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +44,7 @@ func (e *SequentialExecutor) Run(ctx context.Context) (RunResult, error) {
 		}
 		firstExecutionTimes[i] = time.Since(start)
 		commitVersion := uint64(i)<<32 | uint64(1) // workerID=0, nonce=1 for sequential execution
-		result, err := e.core.commitTx(i, data, commitVersion)
+		result, err := e.core.commitTx(i, data, commitVersion, 0)
 		e.core.releaseExecutionData(data)
 		if err != nil {
 			return RunResult{}, &TxIndexedError{Index: i, Err: err}

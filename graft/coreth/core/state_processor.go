@@ -176,6 +176,24 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		txFirstExecutionTimer.Inc(result.FirstExecutionTimes[i].Nanoseconds())
 		txReexecutionTimer.Inc(result.ReexecutionTimes[i].Nanoseconds())
 		txReexecutionCounter.Inc(result.ReexecCounts[i])
+		if i < len(result.ReadSetValidationTimes) {
+			txReadSetValidationTimer.Inc(result.ReadSetValidationTimes[i].Nanoseconds())
+		}
+		if i < len(result.WriteSetCommitTimes) {
+			txWriteSetCommitTimer.Inc(result.WriteSetCommitTimes[i].Nanoseconds())
+		}
+		if i < len(result.FirstExecutionGasRatios) {
+			txFirstExecutionGasRatioCounter.Inc(result.FirstExecutionGasRatios[i])
+		}
+		if i < len(result.ReadSetValidationGasRatios) {
+			txReadSetValidationGasRatioCounter.Inc(result.ReadSetValidationGasRatios[i])
+		}
+		if i < len(result.ReexecutionGasRatios) {
+			txReexecutionGasRatioCounter.Inc(result.ReexecutionGasRatios[i])
+		}
+		if i < len(result.WriteSetCommitGasRatios) {
+			txWriteSetCommitGasRatioCounter.Inc(result.WriteSetCommitGasRatios[i])
+		}
 		if result.ReexecCounts[i] > 0 {
 			txReexecutionFirstExecTimer.Inc(result.FirstExecutionTimes[i].Nanoseconds())
 		}

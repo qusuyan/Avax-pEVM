@@ -129,6 +129,13 @@ var (
 	txReexecutionFirstExecTimer = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-first", nil)
 	txReexecutionCounter        = metrics.GetOrRegisterCounter("chain/txs/reexec/count", nil)
 	txFistExecFinishTimer       = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-only", nil)
+	txReadSetValidationTimer    = metrics.GetOrRegisterCounter("chain/txs/validations/readset", nil)
+	txWriteSetCommitTimer       = metrics.GetOrRegisterCounter("chain/txs/commits/writeset", nil)
+
+	txFirstExecutionGasRatioCounter    = metrics.GetOrRegisterCounterFloat64("chain/txs/gas-ratio/first-execution", nil)
+	txReadSetValidationGasRatioCounter = metrics.GetOrRegisterCounterFloat64("chain/txs/gas-ratio/readset-validation", nil)
+	txReexecutionGasRatioCounter       = metrics.GetOrRegisterCounterFloat64("chain/txs/gas-ratio/reexecution", nil)
+	txWriteSetCommitGasRatioCounter    = metrics.GetOrRegisterCounterFloat64("chain/txs/gas-ratio/commit-writeset", nil)
 
 	acceptedLogsCounter  = metrics.GetOrRegisterCounter("chain/logs/accepted", nil)
 	processedLogsCounter = metrics.GetOrRegisterCounter("chain/logs/processed", nil)
@@ -397,14 +404,20 @@ func cpuTotals(times cpu.TimesStat) (total float64, busy float64) {
 }
 
 type blockTimingLogger struct {
-	file                      *os.File
-	cacheDiskTracker          *cacheDiskTracker
-	cpuTracker                *cpuTracker
-	reexecuteStart            int64
-	firstExecutionStart       int64
-	reexecutionTimeStart      int64
-	reexecutionFirstExecStart int64
-	firstExecutionFinishStart int64
+	file                        *os.File
+	cacheDiskTracker            *cacheDiskTracker
+	cpuTracker                  *cpuTracker
+	reexecuteStart              int64
+	firstExecutionStart         int64
+	reexecutionTimeStart        int64
+	reexecutionFirstExecStart   int64
+	firstExecutionFinishStart   int64
+	readSetValidationStart      int64
+	writeSetCommitStart         int64
+	firstExecutionRatioStart    float64
+	readSetValidationRatioStart float64
+	reexecutionRatioStart       float64
+	writeSetCommitRatioStart    float64
 }
 
 func newBlockTimingLoggerFromEnv(cacheDiskTracker *cacheDiskTracker, cpuTracker *cpuTracker) *blockTimingLogger {
@@ -453,7 +466,7 @@ func newBlockTimingLoggerFromEnv(cacheDiskTracker *cacheDiskTracker, cpuTracker 
 		}
 	}
 	if shouldWriteHeader {
-		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,reexecution_first_execution_time_ns,first_execution_finish_time_ns,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
+		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,reexecution_first_execution_time_ns,first_execution_finish_time_ns,readset_validation_time_ns,write_set_commit_time_ns,avg_first_execution_gas_ratio,avg_readset_validation_gas_ratio,avg_reexecution_gas_ratio,avg_write_set_commit_gas_ratio,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
 			log.Error("Failed to write per-block timing log header", "path", path, "err", err)
 			if closeErr := file.Close(); closeErr != nil {
 				log.Error("Failed to close per-block timing log file after header write failure", "path", path, "err", closeErr)
@@ -490,6 +503,12 @@ func (l *blockTimingLogger) StartSample() {
 	l.reexecutionTimeStart = txReexecutionTimer.Snapshot().Count()
 	l.reexecutionFirstExecStart = txReexecutionFirstExecTimer.Snapshot().Count()
 	l.firstExecutionFinishStart = txFistExecFinishTimer.Snapshot().Count()
+	l.readSetValidationStart = txReadSetValidationTimer.Snapshot().Count()
+	l.writeSetCommitStart = txWriteSetCommitTimer.Snapshot().Count()
+	l.firstExecutionRatioStart = txFirstExecutionGasRatioCounter.Snapshot().Count()
+	l.readSetValidationRatioStart = txReadSetValidationGasRatioCounter.Snapshot().Count()
+	l.reexecutionRatioStart = txReexecutionGasRatioCounter.Snapshot().Count()
+	l.writeSetCommitRatioStart = txWriteSetCommitGasRatioCounter.Snapshot().Count()
 }
 
 func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration, validationTime time.Duration, commitTime time.Duration, storageReadTime time.Duration) {
@@ -527,12 +546,20 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 	reexecutionTime := txReexecutionTimer.Snapshot().Count() - l.reexecutionTimeStart
 	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count() - l.reexecutionFirstExecStart
 	firstExecutionFinishTime := txFistExecFinishTimer.Snapshot().Count() - l.firstExecutionFinishStart
+	readSetValidationTime := txReadSetValidationTimer.Snapshot().Count() - l.readSetValidationStart
+	writeSetCommitTime := txWriteSetCommitTimer.Snapshot().Count() - l.writeSetCommitStart
+
+	txCount := block.Transactions().Len()
+	avgFirstExecutionGasRatio := averageFloatDelta(txFirstExecutionGasRatioCounter.Snapshot().Count(), l.firstExecutionRatioStart, int64(txCount))
+	avgReadSetValidationGasRatio := averageFloatDelta(txReadSetValidationGasRatioCounter.Snapshot().Count(), l.readSetValidationRatioStart, int64(txCount))
+	avgReexecutionGasRatio := averageFloatDelta(txReexecutionGasRatioCounter.Snapshot().Count(), l.reexecutionRatioStart, reexecutes)
+	avgWriteSetCommitGasRatio := averageFloatDelta(txWriteSetCommitGasRatioCounter.Snapshot().Count(), l.writeSetCommitRatioStart, int64(txCount))
 
 	if _, err := fmt.Fprintf(
 		l.file,
-		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f\n",
+		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.12f,%.12f,%.12f,%.12f,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f\n",
 		block.NumberU64(),
-		block.Transactions().Len(),
+		txCount,
 		execTime.Nanoseconds(),
 		validationTime.Nanoseconds(),
 		commitTime.Nanoseconds(),
@@ -541,6 +568,12 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 		reexecutionTime,
 		reexecutionFirstExecTime,
 		firstExecutionFinishTime,
+		readSetValidationTime,
+		writeSetCommitTime,
+		avgFirstExecutionGasRatio,
+		avgReadSetValidationGasRatio,
+		avgReexecutionGasRatio,
+		avgWriteSetCommitGasRatio,
 		storageReadTime.Nanoseconds(),
 		readRequests,
 		writeRequests,
@@ -554,6 +587,13 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 	); err != nil {
 		log.Error("Failed to write per-block timing log entry", "block", block.NumberU64(), "hash", block.Hash(), "err", err)
 	}
+}
+
+func averageFloatDelta(current float64, start float64, denominator int64) float64 {
+	if denominator <= 0 {
+		return 0
+	}
+	return (current - start) / float64(denominator)
 }
 
 // CacheConfig contains the configuration values for the trie database
@@ -2622,7 +2662,7 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 	return nil
 }
 
-func ReportStats() (int64, int64, int64, int64) {
+func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64, int64, int64, int64, float64, float64, float64, float64) {
 	accountReadTime := accountReadTimer.Snapshot()
 	storageReadTime := storageReadTimer.Snapshot()
 	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
@@ -2641,12 +2681,23 @@ func ReportStats() (int64, int64, int64, int64) {
 	triedbCommitTime := triedbCommitTimer.Snapshot()
 	blockWriteTime := blockWriteTimer.Snapshot()
 
-	execTime := accountReadTime.Count() + storageReadTime.Count() + snapshotAccountReadTime.Count() + snapshotStorageReadTime.Count() + blockExecTime.Count()
+	parallelReaderTime := accountReadTime.Count() + storageReadTime.Count() + snapshotAccountReadTime.Count() + snapshotStorageReadTime.Count()
+	execTime := parallelReaderTime + blockExecTime.Count()
 	validationTime := accountHashTime.Count() + storageHashTime.Count() + accountUpdateTime.Count() + storageUpdateTime.Count() + blockValidationTime.Count()
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
 	reexecCount := txReexecutionCounter.Snapshot().Count()
-	return execTime, validationTime, commitTime, reexecCount
+	firstExecutionTime := txFirstExecutionTimer.Snapshot().Count()
+	reexecutionTime := txReexecutionTimer.Snapshot().Count()
+	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count()
+	firstExecutionFinishTime := txFistExecFinishTimer.Snapshot().Count()
+	readSetValidationTime := txReadSetValidationTimer.Snapshot().Count()
+	writeSetCommitTime := txWriteSetCommitTimer.Snapshot().Count()
+	firstExecutionGasRatio := txFirstExecutionGasRatioCounter.Snapshot().Count()
+	readSetValidationGasRatio := txReadSetValidationGasRatioCounter.Snapshot().Count()
+	reexecutionGasRatio := txReexecutionGasRatioCounter.Snapshot().Count()
+	writeSetCommitGasRatio := txWriteSetCommitGasRatioCounter.Snapshot().Count()
+	return execTime, validationTime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio
 }
 
 func ClearStats() {
@@ -2669,4 +2720,14 @@ func ClearStats() {
 	blockWriteTimer.Clear()
 
 	txReexecutionCounter.Clear()
+	txFirstExecutionTimer.Clear()
+	txReexecutionTimer.Clear()
+	txReexecutionFirstExecTimer.Clear()
+	txFistExecFinishTimer.Clear()
+	txReadSetValidationTimer.Clear()
+	txWriteSetCommitTimer.Clear()
+	txFirstExecutionGasRatioCounter.Clear()
+	txReadSetValidationGasRatioCounter.Clear()
+	txReexecutionGasRatioCounter.Clear()
+	txWriteSetCommitGasRatioCounter.Clear()
 }

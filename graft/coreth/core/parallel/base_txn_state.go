@@ -203,28 +203,39 @@ func (t *BaseTxnState) ValidateTxn(snapshotVersion ObjectVersion, validateWorker
 	return t.base.ValidateReadSet(t.readSet, snapshotVersion, validateWorkerID), nil
 }
 
-func (t *BaseTxnState) CommitTxn(commitVersion ObjectVersion) error {
+func (t *BaseTxnState) CommitTxn(commitVersion ObjectVersion, commitWorkerID int) error {
 	if t.base == nil {
 		return fmt.Errorf("nil base state")
 	}
 	if t.refundPanic != "" {
 		panic(t.refundPanic)
 	}
-	if err := t.base.ApplyWriteSet(t.txIndex, commitVersion, t.writeSet); err != nil {
+	if err := t.base.ApplyWriteSet(t.txIndex, commitVersion, commitWorkerID, t.writeSet); err != nil {
 		return err
 	}
-	if err := t.base.AddLogs(t.txIndex, t.logs); err != nil {
+	if err := t.base.AddLogs(t.txIndex, commitWorkerID, t.logs); err != nil {
 		return err
 	}
-	if err := t.base.AddPreimages(t.txIndex, t.preimage); err != nil {
+	if err := t.base.AddPreimages(t.txIndex, commitWorkerID, t.preimage); err != nil {
 		return err
 	}
 	return nil
 }
 
+func (t *BaseTxnState) EstimateCommitGas() (uint64, error) {
+	if t == nil || t.base == nil {
+		return 0, nil
+	}
+	estimator, ok := t.base.(CommitGasEstimator)
+	if !ok {
+		return 0, nil
+	}
+	return estimator.EstimateCommitGas(t.writeSet, t.logs, t.preimage)
+}
+
 // This function is used for testing purposes
 func (t *BaseTxnState) Finalise(deleteEmptyObjects bool) {
-	if err := t.CommitTxn(ERROR_VERSION); err != nil {
+	if err := t.CommitTxn(ERROR_VERSION, t.workerID); err != nil {
 		panic(err)
 	}
 }
@@ -601,7 +612,7 @@ func (t *BaseTxnState) SetExtra(addr common.Address, extra *types.StateAccountEx
 
 // For testing purposes - in the common case, BlockState will write changes back to database
 func (t *BaseTxnState) Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error) {
-	if err := t.CommitTxn(ERROR_VERSION); err != nil {
+	if err := t.CommitTxn(ERROR_VERSION, t.workerID); err != nil {
 		return common.Hash{}, err
 	}
 	return t.base.Commit(block, deleteEmptyObjects, opts...)

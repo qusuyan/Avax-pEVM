@@ -124,6 +124,8 @@ func (c *stateReaderCache) getOrCreateStorageEntry(addr common.Address, slot com
 }
 
 func (c *stateReaderCache) getOrLoadAccountCache(addr common.Address, workerID int) (*state.ParallelAccountCache, error) {
+	// Validate workerID before touching the cache. An invalid ID must not
+	// poison the entry for subsequent callers that supply a valid ID.
 	reader, err := c.stateReaderForWorker(workerID)
 	if err != nil {
 		return nil, err
@@ -144,10 +146,6 @@ func (c *stateReaderCache) getOrLoadStorage(addr common.Address, slot common.Has
 	if value, ok := c.loadStorageCache(addr, slot); ok {
 		return value, nil
 	}
-	reader, err := c.stateReaderForWorker(workerID)
-	if err != nil {
-		return nil, err
-	}
 	entry, loaded := c.getOrCreateStorageEntry(addr, slot)
 	if loaded {
 		<-entry.ready
@@ -163,6 +161,12 @@ func (c *stateReaderCache) getOrLoadStorage(addr common.Address, slot common.Has
 		close(entry.ready)
 		return nil, nil
 	}
+	reader, err := c.stateReaderForWorker(workerID)
+	if err != nil {
+		entry.err = err
+		close(entry.ready)
+		return nil, err
+	}
 	value, err := reader.GetState(addr, account.Data.Root, slot)
 	if err != nil {
 		entry.err = err
@@ -177,5 +181,16 @@ func (c *stateReaderCache) getOrLoadStorage(addr common.Address, slot common.Has
 func (c *stateReaderCache) nilOutReader(workerID int) {
 	if workerID >= 0 && workerID < len(c.readers) {
 		c.readers[workerID] = nil
+	}
+}
+
+func (c *stateReaderCache) accumulateDurations(statedb *state.StateDB) {
+	if c == nil || statedb == nil {
+		return
+	}
+	for _, reader := range c.readers {
+		if reader != nil {
+			reader.AccumulateDurations(statedb)
+		}
 	}
 }

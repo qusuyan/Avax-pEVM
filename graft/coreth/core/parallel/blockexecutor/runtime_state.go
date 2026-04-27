@@ -21,15 +21,90 @@ type txPlan struct {
 }
 
 type txExecutionData struct {
-	txState         parallel.TxnState
-	exec            *ExecutionResult
-	workerID        int
-	snapshotVersion parallel.ObjectVersion
+	txState  parallel.TxnState
+	exec     *ExecutionResult
+	workerID int
 }
 
-type txExecutionSlot struct {
-	state atomic.Uint32
-	data  atomic.Pointer[txExecutionData]
+type gasAdmission interface {
+	RemainingGas(workerID int) (uint64, error)
+	ConsumeGas(workerID int, gasUsed uint64) (uint64, error)
+}
+
+type sharedGasAdmission struct {
+	remaining atomic.Uint64
+}
+
+func newSharedGasAdmission(initialGas uint64) *sharedGasAdmission {
+	admission := &sharedGasAdmission{}
+	admission.remaining.Store(initialGas)
+	return admission
+}
+
+func (g *sharedGasAdmission) RemainingGas(_ int) (uint64, error) {
+	return g.remaining.Load(), nil
+}
+
+func (g *sharedGasAdmission) ConsumeGas(_ int, gasUsed uint64) (uint64, error) {
+	for {
+		remaining := g.remaining.Load()
+		if gasUsed > remaining {
+			return 0, fmt.Errorf("gas limit reached")
+		}
+		remainingAfter := remaining - gasUsed
+		if g.remaining.CompareAndSwap(remaining, remainingAfter) {
+			return remainingAfter, nil
+		}
+	}
+}
+
+type perWorkerGasAdmission struct {
+	remaining []atomic.Uint64
+}
+
+func newPerWorkerGasAdmission(workerCount int, initialGas uint64) *perWorkerGasAdmission {
+	if workerCount <= 0 {
+		workerCount = 1
+	}
+	admission := &perWorkerGasAdmission{
+		remaining: make([]atomic.Uint64, workerCount),
+	}
+	for i := range admission.remaining {
+		admission.remaining[i].Store(initialGas)
+	}
+	return admission
+}
+
+func (g *perWorkerGasAdmission) RemainingGas(workerID int) (uint64, error) {
+	slot, err := g.slot(workerID)
+	if err != nil {
+		return 0, err
+	}
+	return slot.Load(), nil
+}
+
+func (g *perWorkerGasAdmission) ConsumeGas(workerID int, gasUsed uint64) (uint64, error) {
+	slot, err := g.slot(workerID)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		remaining := slot.Load()
+		if gasUsed > remaining {
+			return 0, fmt.Errorf("gas limit reached")
+		}
+		remainingAfter := remaining - gasUsed
+		if slot.CompareAndSwap(remaining, remainingAfter) {
+			return remainingAfter, nil
+		}
+	}
+}
+
+func (g *perWorkerGasAdmission) slot(workerID int) (*atomic.Uint64, error) {
+	if workerID < 0 || workerID >= len(g.remaining) {
+		return nil, fmt.Errorf("worker ID %d out of range [0,%d)", workerID, len(g.remaining))
+	}
+	return &g.remaining[workerID], nil
 }
 
 type executorCore struct {
@@ -39,13 +114,11 @@ type executorCore struct {
 	evmByWorker     []*vm.EVM
 	txStatePool     sync.Pool
 	initialGasLimit uint64
-	remainingGas    atomic.Uint64
+	gasAdmission    gasAdmission
+	cumulativeGas   atomic.Uint64
 }
 
-func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error) {
-	if runtimeCfg == nil {
-		return nil, fmt.Errorf("nil runtime")
-	}
+func newExecutorCore(runtimeCfg *Runtime, workerCount int, gasAdmission gasAdmission) (*executorCore, error) {
 	if runtimeCfg.BlockState == nil {
 		return nil, fmt.Errorf("nil block state")
 	}
@@ -67,6 +140,9 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 	if runtimeCfg.WriteBack == nil {
 		return nil, fmt.Errorf("nil writeback callback")
 	}
+	if gasAdmission == nil {
+		return nil, fmt.Errorf("nil gas admission controller")
+	}
 
 	normalizedWorkers := workerCount
 	if normalizedWorkers <= 0 {
@@ -82,6 +158,7 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 		plans:           make([]txPlan, len(runtimeCfg.Txs)),
 		evmByWorker:     make([]*vm.EVM, normalizedWorkers),
 		initialGasLimit: runtimeCfg.BlockGasLimit,
+		gasAdmission:    gasAdmission,
 	}
 	for i := range runtimeCfg.Txs {
 		core.plans[i].tx = runtimeCfg.Txs[i]
@@ -92,7 +169,9 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int) (*executorCore, error
 	if err := core.initWorkerEVMs(); err != nil {
 		return nil, err
 	}
-	core.remainingGas.Store(runtimeCfg.BlockGasLimit)
+	if bindable, ok := runtimeCfg.BlockState.(parallel.WorkerGasBindable); ok {
+		bindable.BindWorkerGasMeter(core)
+	}
 	return core, nil
 }
 
@@ -123,36 +202,44 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
+	evm.ConsumeTopLevelGas(2500)
 	if err != nil {
 		return nil, err
 	}
 	tx := c.txs[txIndex]
 	txState := c.acquireTxnState()
 	txState.Reset(c.runtime.BlockState, tx.Hash(), txIndex, workerID, snapshotVersion)
-	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, c.remainingGas.Load())
+	remainingGas, err := c.remainingGas(workerID)
+	if err != nil {
+		c.releaseTxnState(txState)
+		return nil, err
+	}
+	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
 	if err != nil {
 		c.releaseTxnState(txState)
 		return nil, err
 	}
 	return &txExecutionData{
-		txState:         txState,
-		exec:            exec,
-		workerID:        workerID,
-		snapshotVersion: snapshotVersion,
+		txState:  txState,
+		exec:     exec,
+		workerID: workerID,
 	}, nil
 }
 
-func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExecutionData, workerID int) (bool, error) {
+func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExecutionData, workerID int, validationSnapshotVersion parallel.ObjectVersion) (bool, error) {
 	if txIndex < 0 || txIndex >= len(c.txs) {
 		return false, fmt.Errorf("tx index %d out of range", txIndex)
 	}
 	if data == nil {
 		return false, fmt.Errorf("tx %d has no execution data", txIndex)
 	}
-	return data.txState.ValidateTxn(data.snapshotVersion, workerID)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return data.txState.ValidateTxn(validationSnapshotVersion, workerID)
 }
 
-func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion) (*TxResult, error) {
+func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion, commitWorkerID int) (*TxResult, error) {
 	if txIndex < 0 || txIndex >= len(c.txs) {
 		return nil, fmt.Errorf("tx index %d out of range", txIndex)
 	}
@@ -163,17 +250,22 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 		return &TxResult{Err: data.exec.Err}, nil
 	}
 	txGasLimit := c.txs[txIndex].Gas()
-	if txGasLimit > c.remainingGas.Load() {
-		return nil, fmt.Errorf("gas limit reached")
-	}
-	remainingAfter, err := c.consumeGas(data.exec.GasUsed)
+	remainingGas, err := c.remainingGas(data.workerID)
 	if err != nil {
 		return nil, err
 	}
-	if err := data.txState.CommitTxn(version); err != nil {
+	if txGasLimit > remainingGas {
+		return nil, fmt.Errorf("gas limit reached")
+	}
+	if _, err := c.consumeGas(data.workerID, data.exec.GasUsed); err != nil {
 		return nil, err
 	}
-	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, c.initialGasLimit-remainingAfter)
+	cumulativeGasUsed := c.cumulativeGas.Add(data.exec.GasUsed)
+	if err := data.txState.CommitTxn(version, commitWorkerID); err != nil {
+		return nil, err
+	}
+	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, cumulativeGasUsed)
+	c.AddTopLevelGas(commitWorkerID, 1)
 	return &TxResult{Receipt: receipt}, nil
 }
 
@@ -223,15 +315,52 @@ func (c *executorCore) acquireWorkerEVM(workerID int) (*vm.EVM, error) {
 	return evm, nil
 }
 
-func (c *executorCore) consumeGas(gasUsed uint64) (uint64, error) {
-	for {
-		remaining := c.remainingGas.Load()
-		if gasUsed > remaining {
-			return 0, fmt.Errorf("gas limit reached")
-		}
-		remainingAfter := remaining - gasUsed
-		if c.remainingGas.CompareAndSwap(remaining, remainingAfter) {
-			return remainingAfter, nil
-		}
+func (c *executorCore) workerCount() int {
+	return len(c.evmByWorker)
+}
+
+// workerGasConsumed exposes the worker EVM's cumulative top-level gas signal to
+// schedulers that need to make deterministic task-selection decisions.
+func (c *executorCore) workerGasConsumed(workerID int) (uint64, error) {
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		return 0, err
 	}
+	return evm.TopLevelGasConsumed(), nil
+}
+
+// AddTopLevelGas implements parallel.WorkerGasMeter. It advances the worker
+// EVM's cumulative top-level gas counter by delta, making validation and commit
+// work visible to the deterministic scheduler's gas-ordering signal.
+func (c *executorCore) AddTopLevelGas(workerID int, delta uint64) error {
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		return err
+	}
+	evm.ConsumeTopLevelGas(delta)
+	return nil
+}
+
+func (c *executorCore) remainingGas(workerID int) (uint64, error) {
+	return c.gasAdmission.RemainingGas(workerID)
+}
+
+func (c *executorCore) remainingGasFromContext(ctx context.Context) (uint64, error) {
+	workerID, ok := WorkerIDFromContext(ctx)
+	if !ok {
+		return 0, fmt.Errorf("worker ID missing from context")
+	}
+	return c.remainingGas(workerID)
+}
+
+func (c *executorCore) consumeGas(workerID int, gasUsed uint64) (uint64, error) {
+	return c.gasAdmission.ConsumeGas(workerID, gasUsed)
+}
+
+func (c *executorCore) consumeGasFromContext(ctx context.Context, gasUsed uint64) (uint64, error) {
+	workerID, ok := WorkerIDFromContext(ctx)
+	if !ok {
+		return 0, fmt.Errorf("worker ID missing from context")
+	}
+	return c.consumeGas(workerID, gasUsed)
 }

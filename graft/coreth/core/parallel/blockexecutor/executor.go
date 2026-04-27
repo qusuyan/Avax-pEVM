@@ -3,6 +3,7 @@ package blockexecutor
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -13,16 +14,23 @@ const (
 	ExecutorTypeSequential             = "sequential"
 	ExecutorTypeSequentialValidate     = "sequential-validate"
 	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
+	ExecutorTypeDeterministicMVCC      = "deterministic-mvcc"
 )
 
 type Factory func(cfg Config, b Builder) (Executor, error)
 
 type RunResult struct {
-	Receipts            types.Receipts
-	FirstExecutionTimes []time.Duration
-	FirstExecFinish     time.Duration
-	ReexecutionTimes    []time.Duration
-	ReexecCounts        []int64
+	Receipts                   types.Receipts
+	FirstExecutionTimes        []time.Duration
+	FirstExecFinish            time.Duration
+	ReexecutionTimes           []time.Duration
+	ReexecCounts               []int64
+	ReadSetValidationTimes     []time.Duration
+	WriteSetCommitTimes        []time.Duration
+	FirstExecutionGasRatios    []float64
+	ReadSetValidationGasRatios []float64
+	ReexecutionGasRatios       []float64
+	WriteSetCommitGasRatios    []float64
 }
 
 type Executor interface {
@@ -47,7 +55,10 @@ func NewSequentialExecutorFactory(_ Config, b Builder) (Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialExecutor(r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newSequentialExecutor(r)
 }
 
 func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, error) {
@@ -55,7 +66,10 @@ func NewSequentialValidateExecutorFactory(cfg Config, b Builder) (Executor, erro
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialValidateExecutor(cfg, r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newSequentialValidateExecutor(cfg, r)
 }
 
 func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
@@ -63,11 +77,27 @@ func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, 
 	if err != nil {
 		return nil, err
 	}
-	return NewSequentialValidateExecutor(cfg, r)
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newSequentialValidateExecutor(cfg, r)
+}
+
+func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewMVCCRuntime()
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newDeterministicExecutor(cfg, r)
 }
 
 func FactoryByType(executorType string) Factory {
 	switch executorType {
+	case ExecutorTypeDeterministicMVCC:
+		return NewDeterministicMVCCExecutorFactory
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
 	case ExecutorTypeSequentialValidateMVCC:
@@ -92,3 +122,28 @@ func (e *TxIndexedError) Error() string {
 }
 
 func (e *TxIndexedError) Unwrap() error { return e.Err }
+
+// slotMeta stores per-transaction scheduler state.
+//
+// The same struct is shared by both schedulers, but the invariants are
+// executor-specific:
+//   - sequential-validate primarily treats state as a ready/claimed/idle marker
+//   - deterministic additionally requires the packed completion positions below
+//     to be published before state transitions that expose the slot to peers
+//
+// In the deterministic executor:
+//   - execCompletionPos stores the packed (workerGas, workerID) position at which
+//     execution finished
+//   - commitCompletionPos stores the packed (workerGas, workerID) position at
+//     which validation/commit finished
+type slotMeta struct {
+	state               atomic.Uint64
+	execCompletionPos   atomic.Uint64
+	commitCompletionPos atomic.Uint64
+	_                   [5]uint64 // padding to avoid false sharing
+}
+
+type slotData struct {
+	data atomic.Pointer[txExecutionData]
+	_    [7]uint64 // padding to avoid false sharing
+}

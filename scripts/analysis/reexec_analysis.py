@@ -25,6 +25,7 @@ OPTIONAL_COLUMNS = [
     "txns",
     "first_execution_time_ns",
     "reexecution_time_ns",
+    "reexecution_first_execution_time_ns",
     "first_execution_finish_time_ns",
     "cache_disk_read_requests",
     "cache_disk_write_requests",
@@ -157,6 +158,10 @@ def build_summary(all_runs: pd.DataFrame) -> pd.DataFrame:
             reexec_total=("reexecutes", "sum"),
             first_execution_total_ns=("first_execution_time_ns", lambda s: s.sum(min_count=1)),
             reexecution_total_ns=("reexecution_time_ns", lambda s: s.sum(min_count=1)),
+            reexecution_first_execution_total_ns=(
+                "reexecution_first_execution_time_ns",
+                lambda s: s.sum(min_count=1),
+            ),
             first_execution_finish_avg_ns=("first_execution_finish_time_ns", "mean"),
             reexecution_phase_avg_ns=("reexecution_time_ns", "mean"),
             exec_avg_ns=("exec_time_ns", "mean"),
@@ -194,6 +199,21 @@ def build_summary(all_runs: pd.DataFrame) -> pd.DataFrame:
     invalid_reexecution = summary["reexec_total"].isna() | (summary["reexec_total"] <= 0)
     summary.loc[invalid_reexecution, "reexecution_avg_per_txn_ns"] = pd.NA
 
+    summary["reexecution_first_execution_avg_per_txn_ns"] = (
+        summary["reexecution_first_execution_total_ns"] / summary["reexec_total"]
+    )
+    summary.loc[invalid_reexecution, "reexecution_first_execution_avg_per_txn_ns"] = pd.NA
+    summary["reexecution_speedup_vs_first_execution"] = (
+        summary["reexecution_first_execution_avg_per_txn_ns"]
+        / summary["reexecution_avg_per_txn_ns"]
+    )
+    invalid_speedup = (
+        summary["reexecution_first_execution_avg_per_txn_ns"].isna()
+        | summary["reexecution_avg_per_txn_ns"].isna()
+        | (summary["reexecution_avg_per_txn_ns"] <= 0)
+    )
+    summary.loc[invalid_speedup, "reexecution_speedup_vs_first_execution"] = pd.NA
+
     summary["cache_disk_total_iops_avg"] = (
         summary["cache_disk_read_iops_avg"].fillna(0.0)
         + summary["cache_disk_write_iops_avg"].fillna(0.0)
@@ -226,6 +246,7 @@ def build_summary(all_runs: pd.DataFrame) -> pd.DataFrame:
         "exec_max_ns",
         "first_execution_avg_per_txn_ns",
         "reexecution_avg_per_txn_ns",
+        "reexecution_first_execution_avg_per_txn_ns",
     ]:
         summary[column.replace("_ns", "_ms")] = summary[column] / 1_000_000
 
@@ -799,8 +820,8 @@ def plot_execution_latencies(parallel_summary: pd.DataFrame, output_path: Path) 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     plot_summary = parallel_summary.loc[
-        parallel_summary["first_execution_avg_per_txn_ms"].notna()
-        | parallel_summary["reexecution_avg_per_txn_ms"].notna()
+        parallel_summary["reexecution_first_execution_avg_per_txn_ms"].notna()
+        | parallel_summary["reexecution_speedup_vs_first_execution"].notna()
     ].copy()
     if plot_summary.empty:
         return
@@ -822,11 +843,17 @@ def plot_execution_latencies(parallel_summary: pd.DataFrame, output_path: Path) 
         "delta": "..",
     }
     metrics = [
-        ("first_execution_avg_per_txn_ms", "Average first execution latency per txn (ms)"),
-        ("reexecution_avg_per_txn_ms", "Average reexecution latency per reexecute (ms)"),
+        (
+            "reexecution_first_execution_avg_per_txn_ms",
+            "Average first execution latency of reexecuted txns (ms)",
+        ),
+        (
+            "reexecution_speedup_vs_first_execution",
+            "Reexecution speedup vs first execution (x)",
+        ),
     ]
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6), sharex=True, sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6), sharex=True)
     for ax, (metric_column, title) in zip(axes, metrics):
         metric_rows = plot_summary.loc[plot_summary[metric_column].notna()].copy()
         if metric_rows.empty:
@@ -856,7 +883,11 @@ def plot_execution_latencies(parallel_summary: pd.DataFrame, output_path: Path) 
 
         ax.set_title(title)
         ax.set_xlabel("Workers")
-        ax.set_ylabel("Latency (ms)")
+        if metric_column.endswith("_ms"):
+            ax.set_ylabel("Latency (ms)")
+        else:
+            ax.set_ylabel("Speedup (x)")
+            ax.axhline(1.0, color="#444444", linestyle=":", linewidth=1.5)
         ax.set_xticks(x_positions)
         ax.set_xticklabels([str(worker) for worker in workers])
         ax.grid(True, axis="y", alpha=0.3)
@@ -887,7 +918,7 @@ def build_output_paths(output_dir: Path, plot_type: str) -> dict[str, Path]:
         "iops_plot": output_dir / "disk-iops.png",
         "bandwidth_plot": output_dir / "disk-bandwidth.png",
         "cpu_plot": output_dir / "cpu-utilization.png",
-        "execution_latency_plot": output_dir / "execution-latency-per-txn.png",
+        "execution_latency_plot": output_dir / "reexecuted-txn-latency.png",
     }
 
 
@@ -906,7 +937,7 @@ def print_frames(summary: pd.DataFrame, comparison: pd.DataFrame) -> None:
         "exec_p95_ms",
         "reexec_total",
         "reexec_avg",
-        "first_execution_avg_per_txn_ms",
+        "reexecution_first_execution_avg_per_txn_ms",
         "reexecution_avg_per_txn_ms",
         "cache_disk_total_iops_avg",
         "cache_disk_total_bandwidth_mib_per_second_avg",

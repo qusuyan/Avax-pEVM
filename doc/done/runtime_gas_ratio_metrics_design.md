@@ -112,7 +112,7 @@ type slotDurations struct {
 
 `stateAccessGasMeter.chargeValidationRead` already charges scheduler-visible worker gas for validation reads when a pricer and meter are installed.
 
-`stateAccessGasMeter.chargeCommitLifecycle`, `chargeCommitWrite`, `chargeCommitLog`, and `chargeCommitPreimage` currently do not charge worker gas. This is intentional to avoid partial write-set visibility issues; see `doc/todo_commit_end_version_write_gas_design.md`.
+`stateAccessGasMeter.chargeCommitLifecycle`, `chargeCommitWrite`, `chargeCommitLog`, and `chargeCommitPreimage` currently do not charge worker gas. This is intentional to avoid partial write-set visibility issues; see `doc/done/commit_end_version_write_gas_design.md`.
 
 `StateProcessor.processParallel` already aggregates:
 

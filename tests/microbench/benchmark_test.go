@@ -35,6 +35,8 @@ import (
 const (
 	microbenchScenarioEnv = "PEVM_MICROBENCH_SCENARIO"
 	microbenchScenarioCSV = "PEVM_MICROBENCH_SCENARIO_CSV"
+
+	txnStateTypeSkipCoinbase = "skip-coinbase"
 )
 
 type executorCase struct {
@@ -81,8 +83,8 @@ func TestMain(m *testing.M) {
 //	BenchmarkParallelEVM/{executor}/numkeys_{k}/txperblock_{tpb}/zipf_{z}/op_{op}
 //
 // Sweep axes:
-//   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta},
-//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta}
+//   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta,skip-coinbase},
+//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta,skip-coinbase}
 //   - operation: read (ReadOnly), write (WriteOnly)
 //   - zipfS: 0.0, 0.5, 1.0, 1.5, 2.0
 //   - numKeys: 1, 1000
@@ -131,24 +133,34 @@ func buildBenchmarkScenarios() []benchmarkScenario {
 		{name: blockexecutor.ExecutorTypeSequential, executorType: blockexecutor.ExecutorTypeSequential, workers: 0, txnStateType: ""},
 		{name: "sequential-validate_w1_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: parallel.TxnStateTypeBase},
 		{name: "sequential-validate_w1_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w1_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "deterministic-mvcc_w1_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: parallel.TxnStateTypeBase},
 		{name: "deterministic-mvcc_w1_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w1_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "sequential-validate_w2_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: parallel.TxnStateTypeBase},
 		{name: "sequential-validate_w2_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w2_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "deterministic-mvcc_w2_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: parallel.TxnStateTypeBase},
 		{name: "deterministic-mvcc_w2_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w2_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "sequential-validate_w4_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: parallel.TxnStateTypeBase},
 		{name: "sequential-validate_w4_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w4_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "deterministic-mvcc_w4_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: parallel.TxnStateTypeBase},
 		{name: "deterministic-mvcc_w4_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w4_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "sequential-validate_w6_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: parallel.TxnStateTypeBase},
 		{name: "sequential-validate_w6_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w6_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "deterministic-mvcc_w6_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: parallel.TxnStateTypeBase},
 		{name: "deterministic-mvcc_w6_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w6_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "sequential-validate_w8_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: parallel.TxnStateTypeBase},
 		{name: "sequential-validate_w8_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "sequential-validate_w8_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: txnStateTypeSkipCoinbase},
 		{name: "deterministic-mvcc_w8_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: parallel.TxnStateTypeBase},
 		{name: "deterministic-mvcc_w8_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: parallel.TxnStateTypeDelta},
+		{name: "deterministic-mvcc_w8_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: txnStateTypeSkipCoinbase},
 	}
 
 	operations := []opCase{
@@ -229,7 +241,6 @@ func runSingleScenarioBenchmark(b *testing.B, encoded string) {
 	}()
 
 	metrics.EnabledExpensive = true
-	core.SkipCoinbase = true
 	runBenchmark(b, scenario.Config, scenario.OpName, writer)
 }
 
@@ -381,9 +392,9 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 
 	// Fixed seed for reproducibility across runs and executor types.
 	rng := rand.New(rand.NewPCG(42, 0))
-	setup := NewSetup(b, cfg, rng)
-
+	// If we want to skip coinbase, we need to do it before setup so that we skip coinbase during chain creation
 	vmCfg := buildVMConfig(cfg)
+	setup := NewSetup(b, cfg, rng)
 
 	b.StopTimer()
 	// b.ReportAllocs()
@@ -722,6 +733,7 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 // buildVMConfig returns the vm.Config for the given executor selection.
 func buildVMConfig(cfg Config) vm.Config {
+	txnStateType := normalizeBenchmarkTxnStateType(cfg.TxnStateType)
 	if cfg.NumWorkers == 0 {
 		return vm.Config{} // default serial executor
 	}
@@ -737,6 +749,15 @@ func buildVMConfig(cfg Config) vm.Config {
 	return vm.Config{
 		ParallelExecutionType:    executorFactory,
 		ParallelExecutionWorkers: cfg.NumWorkers,
-		ParallelTxnStateType:     parallel.TxnStateFactoryByType(cfg.TxnStateType),
+		ParallelTxnStateType:     parallel.TxnStateFactoryByType(txnStateType),
 	}
+}
+
+func normalizeBenchmarkTxnStateType(txnStateType string) string {
+	if parallel.NormalizeTxnStateType(txnStateType) != txnStateTypeSkipCoinbase {
+		core.SkipCoinbase = false
+		return txnStateType
+	}
+	core.SkipCoinbase = true
+	return parallel.TxnStateTypeBase
 }

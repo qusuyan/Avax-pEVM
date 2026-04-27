@@ -23,6 +23,12 @@ type BlockState interface {
 	Commit(block uint64, deleteEmptyObjects bool, opts ...stateconf.StateDBCommitOption) (common.Hash, error)
 }
 
+// CommitGasEstimator computes scheduler-accounting gas for a transaction's
+// pending commit payload without mutating block state.
+type CommitGasEstimator interface {
+	EstimateCommitGas(ws *TxWriteSet, logs []*types.Log, preimages map[common.Hash][]byte) (uint64, error)
+}
+
 // SequentialBlockState adapts state.StateDB to BlockState for phase-2 wiring.
 // This is a placeholder implementation that treats all reads as committed and does not perform any validation,
 // but it allows us to wire up the TxnState and test the plumbing of speculative execution.
@@ -183,4 +189,9 @@ func (b *SequentialBlockState) Commit(block uint64, deleteEmptyObjects bool, opt
 	return b.base.Commit(block, deleteEmptyObjects, opts...)
 }
 
+func (b *SequentialBlockState) EstimateCommitGas(*TxWriteSet, []*types.Log, map[common.Hash][]byte) (uint64, error) {
+	return 0, nil
+}
+
 var _ BlockState = (*SequentialBlockState)(nil)
+var _ CommitGasEstimator = (*SequentialBlockState)(nil)

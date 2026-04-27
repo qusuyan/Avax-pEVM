@@ -451,9 +451,25 @@ func (e *DeterministicExecutor) runValidationTask(
 		durations[txIndex].reExecutionRatio = runtimeGasRatio(workerGas-reexecutionStartGas, reexecutionDuration)
 	}
 
-	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
 	writeSetCommitStartGas := workerGas
 	writeSetCommitStart := time.Now()
+	if data.exec.Err == nil {
+		commitGas, err := data.txState.EstimateCommitGas()
+		if err != nil {
+			e.txMeta[txIndex].state.Store(slotReady)
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		if err := e.core.AddTopLevelGas(workerID, commitGas); err != nil {
+			e.txMeta[txIndex].state.Store(slotReady)
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		workerGas, err = e.core.workerGasConsumed(workerID)
+		if err != nil {
+			e.txMeta[txIndex].state.Store(slotReady)
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+	}
+	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
 	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
 	writeSetCommitDuration := time.Since(writeSetCommitStart)
 	e.txExecData[txIndex].data.Store(nil)
@@ -467,9 +483,9 @@ func (e *DeterministicExecutor) runValidationTask(
 		return &TxIndexedError{Index: txIndex, Err: result.Err}
 	}
 	durations[txIndex].writeSetCommit = writeSetCommitDuration
-	// Re-sample after commit to publish the completed boundary. Commit does not
-	// charge worker gas, so this should match the version used for writes while
-	// still being recorded only after the full write set is visible.
+	// Re-sample after commit to publish the completed boundary. Commit gas was
+	// charged before publication to derive the write version; commitTx then adds
+	// a separate +1 progress bump after the full write set is visible.
 	workerGas, err = e.core.workerGasConsumed(workerID)
 	if err != nil {
 		e.txMeta[txIndex].state.Store(slotCommitted)

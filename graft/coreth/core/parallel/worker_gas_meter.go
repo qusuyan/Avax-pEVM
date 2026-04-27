@@ -3,6 +3,8 @@ package parallel
 import (
 	"fmt"
 
+	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/common/math"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/params"
@@ -35,12 +37,10 @@ type StateAccessGasPricer interface {
 // defaultStateAccessGasPricer implements StateAccessGasPricer by drawing costs
 // from the VM's fork-aware instruction set via LookupSchedulerAccountingCost.
 type defaultStateAccessGasPricer struct {
-	sloadCost        uint64
-	balanceCost      uint64 // used for balance/nonce/codeHash/code validation reads
-	sstoreCost       uint64
-	createCost       uint64
-	selfdestructCost uint64
-	logCosts         [5]uint64 // LOG0..LOG4
+	sloadCost   uint64
+	balanceCost uint64 // used for balance/nonce/codeHash/code validation reads
+	sstoreCost  uint64
+	logCosts    [5]uint64 // LOG0..LOG4
 }
 
 // NewDefaultStateAccessGasPricer constructs a pricer that draws its constants
@@ -66,15 +66,6 @@ func NewDefaultStateAccessGasPricer(rules params.Rules) (StateAccessGasPricer, e
 	if err != nil {
 		return nil, err
 	}
-	create, err := lookup(vm.CREATE)
-	if err != nil {
-		return nil, err
-	}
-	selfdestruct, err := lookup(vm.SELFDESTRUCT)
-	if err != nil {
-		return nil, err
-	}
-
 	var logCosts [5]uint64
 	for n := 0; n <= 4; n++ {
 		op := vm.OpCode(int(vm.LOG0) + n)
@@ -86,12 +77,10 @@ func NewDefaultStateAccessGasPricer(rules params.Rules) (StateAccessGasPricer, e
 	}
 
 	return &defaultStateAccessGasPricer{
-		sloadCost:        sload,
-		balanceCost:      balance,
-		sstoreCost:       sstore,
-		createCost:       create,
-		selfdestructCost: selfdestruct,
-		logCosts:         logCosts,
+		sloadCost:   sload,
+		balanceCost: balance,
+		sstoreCost:  sstore,
+		logCosts:    logCosts,
 	}, nil
 }
 
@@ -112,22 +101,20 @@ func (p *defaultStateAccessGasPricer) ValidationReadCost(key AccountFieldKey) ui
 
 func (p *defaultStateAccessGasPricer) CommitLifecycleCost(lifecycle AccountLifecycle) uint64 {
 	switch lifecycle {
-	case lifecycleCreated:
-		return p.createCost
-	case lifecycleDestructed:
-		return p.selfdestructCost
-	case lifecycleCreatedAndDestructed:
-		return p.createCost + p.selfdestructCost
+	case lifecycleCreated, lifecycleDestructed, lifecycleCreatedAndDestructed:
+		return p.sstoreCost
 	default:
 		return 0
 	}
 }
 
 func (p *defaultStateAccessGasPricer) CommitWriteCost(key AccountFieldKey) uint64 {
-	if key.Kind == StateObjectStorage {
+	switch key.Kind {
+	case StateObjectBalance, StateObjectNonce, StateObjectCodeHash, StateObjectCode, StateObjectExtra, StateObjectStorage:
 		return p.sstoreCost
+	default:
+		return 0
 	}
-	return 0
 }
 
 func (p *defaultStateAccessGasPricer) CommitLogCost(topicCount int) uint64 {
@@ -171,7 +158,7 @@ func (m *stateAccessGasMeter) chargeCommitLifecycle(workerID int, lifecycle Acco
 	// Commit-time writes publish versioned state incrementally. Charging worker
 	// gas here can make the write version lag the worker's live gas while the
 	// write set is still partially visible, so commit currently has zero
-	// scheduler-gas cost. See doc/todo_commit_end_version_write_gas_design.md.
+	// scheduler-gas cost. See doc/done/commit_end_version_write_gas_design.md.
 }
 
 func (m *stateAccessGasMeter) chargeCommitWrite(workerID int, key AccountFieldKey) {
@@ -184,4 +171,75 @@ func (m *stateAccessGasMeter) chargeCommitLog(workerID int, log *types.Log) {
 
 func (m *stateAccessGasMeter) chargeCommitPreimage(workerID int, preimage []byte) {
 	// See chargeCommitLifecycle.
+}
+
+func (m *stateAccessGasMeter) estimateCommitCost(ws *TxWriteSet, logs []*types.Log, preimages map[common.Hash][]byte) (uint64, error) {
+	if m == nil || m.pricer == nil {
+		return 0, nil
+	}
+	var total uint64
+	add := func(cost uint64) error {
+		var overflow bool
+		total, overflow = math.SafeAdd(total, cost)
+		if overflow {
+			return fmt.Errorf("commit scheduler gas overflow")
+		}
+		return nil
+	}
+	if ws != nil {
+		var rangeErr error
+		ws.Range(func(_ common.Address, writes *AccountWriteSet) {
+			if rangeErr != nil || writes == nil {
+				return
+			}
+			deleted := writes.lifecycle == lifecycleDestructed || writes.lifecycle == lifecycleCreatedAndDestructed
+			if writes.lifecycle != lifecycleUndoAbsent {
+				rangeErr = add(m.pricer.CommitLifecycleCost(writes.lifecycle))
+				if rangeErr != nil {
+					return
+				}
+			}
+			if writes.balance != nil {
+				rangeErr = add(m.pricer.CommitWriteCost(BalanceKey()))
+				if rangeErr != nil {
+					return
+				}
+			}
+			if deleted {
+				return
+			}
+			for _, key := range []AccountFieldKey{NonceKey(), CodeHashKey(), CodeKey(), ExtraKey()} {
+				if writes.get(key) != nil {
+					rangeErr = add(m.pricer.CommitWriteCost(key))
+					if rangeErr != nil {
+						return
+					}
+				}
+			}
+			for slot := range writes.storage {
+				rangeErr = add(m.pricer.CommitWriteCost(StorageKey(slot)))
+				if rangeErr != nil {
+					return
+				}
+			}
+		})
+		if rangeErr != nil {
+			return 0, rangeErr
+		}
+	}
+	for _, log := range logs {
+		topicCount := 0
+		if log != nil {
+			topicCount = len(log.Topics)
+		}
+		if err := add(m.pricer.CommitLogCost(topicCount)); err != nil {
+			return 0, err
+		}
+	}
+	for _, preimage := range preimages {
+		if err := add(m.pricer.CommitPreimageCost(len(preimage))); err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }

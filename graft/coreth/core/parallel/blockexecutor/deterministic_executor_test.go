@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/vm"
-	ethparams "github.com/ava-labs/libevm/params"
 )
 
 func TestDeterministicExecutorSamplesVersionsFromWorkerGas(t *testing.T) {
@@ -42,8 +42,8 @@ func TestDeterministicExecutorSamplesVersionsFromWorkerGas(t *testing.T) {
 		if txIndex == 0 && gotStart[0] != wantStart[0] {
 			t.Fatalf("unexpected first start version: got %d want %d", gotStart[0], wantStart[0])
 		}
-		if txIndex > 0 && versionGas(gotStart[0]) != versionGas(recorder.commitVersions[txIndex-1][0]) {
-			t.Fatalf("tx %d start gas %d does not match previous commit gas %d", txIndex, versionGas(gotStart[0]), versionGas(recorder.commitVersions[txIndex-1][0]))
+		if txIndex > 0 && versionGas(gotStart[0]) != versionGas(recorder.commitVersions[txIndex-1][0])+1 {
+			t.Fatalf("tx %d start gas %d does not match previous commit gas plus progress bump %d", txIndex, versionGas(gotStart[0]), versionGas(recorder.commitVersions[txIndex-1][0])+1)
 		}
 		if want := recorder.execEndGas[txIndex][0]; versionGas(gotCommit[0]) != want {
 			t.Fatalf("tx %d commit gas mismatch: got %d want %d", txIndex, versionGas(gotCommit[0]), want)
@@ -57,6 +57,45 @@ func TestDeterministicExecutorSamplesVersionsFromWorkerGas(t *testing.T) {
 		if versionIndex(gotCommit[0]) != uint64(txIndex+1) {
 			t.Fatalf("tx %d commit index mismatch: got %d want %d", txIndex, versionIndex(gotCommit[0]), txIndex+1)
 		}
+	}
+}
+
+func TestDeterministicExecutorCommitVersionUsesPrechargedCommitGas(t *testing.T) {
+	const commitGas = uint64(77)
+	recorder := newRuntimeRecorder(map[int]bool{})
+	runtimeCfg := newTestRuntime(2, recorder)
+	runtimeCfg.TxnStateFactory = func(base parallel.BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion parallel.ObjectVersion) parallel.TxnState {
+		return &fixedEstimateTxnState{
+			recordingTxnState: &recordingTxnState{
+				TxnState: parallel.NewParallelBaseTxnState(base, txHash, txIndex, workerID, snapshotVersion),
+				recorder: recorder,
+				txIndex:  txIndex,
+			},
+			estimate: commitGas,
+		}
+	}
+
+	ex, err := newDeterministicExecutor(Config{Workers: 1}, runtimeCfg)
+	if err != nil {
+		t.Fatalf("new executor failed: %v", err)
+	}
+	if _, err := ex.Run(context.Background()); err != nil {
+		t.Fatalf("executor run failed: %v", err)
+	}
+
+	tx0Commit := recorder.commitVersions[0]
+	if len(tx0Commit) != 1 {
+		t.Fatalf("unexpected tx0 commit versions: %v", tx0Commit)
+	}
+	if got, want := versionGas(tx0Commit[0]), recorder.execEndGas[0][0]+commitGas; got != want {
+		t.Fatalf("tx0 commit gas = %d, want execution end gas + commit gas = %d", got, want)
+	}
+	tx1Start := recorder.executionSnapshots[1]
+	if len(tx1Start) != 1 {
+		t.Fatalf("unexpected tx1 start versions: %v", tx1Start)
+	}
+	if got, want := versionGas(tx1Start[0]), versionGas(tx0Commit[0])+1; got != want {
+		t.Fatalf("tx1 start gas = %d, want tx0 commit gas + progress bump = %d", got, want)
 	}
 }
 
@@ -602,7 +641,7 @@ func TestDeterministicExecutorReexecUsesFreshSnapshot(t *testing.T) {
 	if got[0] != startVersionForWorkerGas(0) {
 		t.Fatalf("unexpected first snapshot for tx1: got %d want %d", got[0], startVersionForWorkerGas(0))
 	}
-	if want := versionGas(recorder.commitVersions[0][0]); versionGas(got[1]) != want {
+	if want := versionGas(recorder.commitVersions[0][0]) + 1; versionGas(got[1]) != want {
 		t.Fatalf("unexpected reexecution snapshot gas: got %d want %d", versionGas(got[1]), want)
 	}
 	if recorder.execCalls[1] != 2 {
@@ -651,7 +690,7 @@ func TestDeterministicExecutorCommitVersionsUniqueAtSameGas(t *testing.T) {
 		if len(cv) != 1 {
 			t.Fatalf("tx %d: expected 1 commit version, got %v", i, cv)
 		}
-		wantGas := uint64(i+1) * ethparams.TxGas
+		wantGas := recorder.execEndGas[i][0]
 		if versionGas(cv[0]) != wantGas {
 			t.Fatalf("tx %d: expected gas=%d, got gas=%d", i, wantGas, versionGas(cv[0]))
 		}

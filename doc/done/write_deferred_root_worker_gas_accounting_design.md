@@ -6,7 +6,7 @@ Draft. This document refines `doc/done/validation_commit_worker_gas_accounting_d
 
 The existing implementation makes deterministic validation visible to the scheduler, but it still treats write opcode gas as if it corresponded to time spent during block execution. For `SSTORE`, `CREATE`, and `SELFDESTRUCT`, some of the gas cost represents work that is paid later when the updated trie/Merkle root is computed during block validation and commit. That later work is important for end-to-end block processing, but it is not part of the block execution phase we are trying to schedule.
 
-Deterministic write-set commit gas is intentionally out of scope for this step. Charging gas while `CommitTxn` is publishing a write set can make a later-gas transaction observe a snapshot that should include the committing transaction before all of that transaction's writes are visible. For now, deterministic commit writes, logs, and preimages should not advance worker gas. A future end-version design is tracked in `doc/todo_commit_end_version_write_gas_design.md`.
+Deterministic write-set commit gas is intentionally out of scope for this step. Charging gas while `CommitTxn` is publishing a write set can make a later-gas transaction observe a snapshot that should include the committing transaction before all of that transaction's writes are visible. For now, deterministic commit writes, logs, and preimages should not advance worker gas. The follow-up end-version design is tracked in `doc/done/commit_end_version_write_gas_design.md`.
 
 Follow-up questions that are intentionally outside this first implementation are tracked in `doc/write_gas_accounting_open_questions.md`.
 
@@ -106,7 +106,7 @@ This keeps the implementation small:
 - EVM gas-left, refunds, receipts, and block admission stay unchanged
 - `topLevelGasUsed` becomes the scheduler signal and may differ from ordinary gas for write opcodes
 - validation-read gas accounting remains scheduler-visible
-- commit write/log/preimage gas accounting is deferred to `doc/todo_commit_end_version_write_gas_design.md`
+- commit write/log/preimage gas accounting is deferred to `doc/done/commit_end_version_write_gas_design.md`
 - deterministic executor scheduling logic remains unchanged
 
 ## Transaction Execution Accounting
@@ -235,7 +235,7 @@ For now:
 
 The current commit helper functions may remain in place as explicit no-ops. This keeps the call-site shape available for the future design without reintroducing the visibility race.
 
-Reintroducing commit scheduler gas requires computing a commit-end version before publishing the write set and then publishing every write at that end version. That future work is tracked in `doc/todo_commit_end_version_write_gas_design.md`.
+Reintroducing commit scheduler gas requires computing a commit-end version before publishing the write set and then publishing every write at that end version. That follow-up work is tracked in `doc/done/commit_end_version_write_gas_design.md`.
 
 ## Initial Pricing Policy
 

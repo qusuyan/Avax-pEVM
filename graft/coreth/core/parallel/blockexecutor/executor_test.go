@@ -73,6 +73,15 @@ type recordingTxnState struct {
 	lastValidateWorker int
 }
 
+type fixedEstimateTxnState struct {
+	*recordingTxnState
+	estimate uint64
+}
+
+func (t *fixedEstimateTxnState) EstimateCommitGas() (uint64, error) {
+	return t.estimate, nil
+}
+
 func (t *recordingTxnState) Reset(base parallel.BlockState, txHash common.Hash, txIndex int, workerID int, snapshotVersion parallel.ObjectVersion) {
 	t.txIndex = txIndex
 	t.TxnState.Reset(base, txHash, txIndex, workerID, snapshotVersion)

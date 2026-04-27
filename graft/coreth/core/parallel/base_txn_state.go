@@ -222,6 +222,17 @@ func (t *BaseTxnState) CommitTxn(commitVersion ObjectVersion, commitWorkerID int
 	return nil
 }
 
+func (t *BaseTxnState) EstimateCommitGas() (uint64, error) {
+	if t == nil || t.base == nil {
+		return 0, nil
+	}
+	estimator, ok := t.base.(CommitGasEstimator)
+	if !ok {
+		return 0, nil
+	}
+	return estimator.EstimateCommitGas(t.writeSet, t.logs, t.preimage)
+}
+
 // This function is used for testing purposes
 func (t *BaseTxnState) Finalise(deleteEmptyObjects bool) {
 	if err := t.CommitTxn(ERROR_VERSION, t.workerID); err != nil {

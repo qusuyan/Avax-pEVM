@@ -5,7 +5,9 @@ import (
 
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
+	"github.com/ava-labs/libevm/core/vm"
 	"github.com/ava-labs/libevm/params"
+	"github.com/holiman/uint256"
 )
 
 // mockWorkerGasMeter records charges per worker for test assertions.
@@ -56,56 +58,44 @@ func TestDefaultStateAccessGasPricerValidationRead(t *testing.T) {
 }
 
 func TestDefaultStateAccessGasPricerCommitLifecycle(t *testing.T) {
+	rules := berlinRulesForTest()
 	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
 	if err != nil {
 		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)
+	}
+	want, err := vm.LookupSchedulerAccountingCost(rules, vm.SSTORE)
+	if err != nil {
+		t.Fatalf("LookupSchedulerAccountingCost(SSTORE): %v", err)
 	}
 	tests := []struct {
-		lifecycle   AccountLifecycle
-		wantNonZero bool
+		lifecycle AccountLifecycle
+		want      uint64
 	}{
-		{lifecycleCreated, true},
-		{lifecycleDestructed, true},
-		{lifecycleCreatedAndDestructed, true},
-		{lifecycleUndoAbsent, false},
+		{lifecycleCreated, want},
+		{lifecycleDestructed, want},
+		{lifecycleCreatedAndDestructed, want},
+		{lifecycleUndoAbsent, 0},
 	}
 	for _, tt := range tests {
-		cost := pricer.CommitLifecycleCost(tt.lifecycle)
-		if tt.wantNonZero && cost == 0 {
-			t.Errorf("CommitLifecycleCost(%v) = 0, want non-zero", tt.lifecycle)
+		if got := pricer.CommitLifecycleCost(tt.lifecycle); got != tt.want {
+			t.Errorf("CommitLifecycleCost(%v) = %d, want %d", tt.lifecycle, got, tt.want)
 		}
-		if !tt.wantNonZero && cost != 0 {
-			t.Errorf("CommitLifecycleCost(%v) = %d, want 0", tt.lifecycle, cost)
-		}
-	}
-}
-
-func TestDefaultStateAccessGasPricerCommitLifecycleBothEqualsSum(t *testing.T) {
-	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
-	if err != nil {
-		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)
-	}
-	createCost := pricer.CommitLifecycleCost(lifecycleCreated)
-	destructCost := pricer.CommitLifecycleCost(lifecycleDestructed)
-	bothCost := pricer.CommitLifecycleCost(lifecycleCreatedAndDestructed)
-	if bothCost != createCost+destructCost {
-		t.Errorf("createdAndDestructed cost %d != create %d + destruct %d", bothCost, createCost, destructCost)
 	}
 }
 
 func TestDefaultStateAccessGasPricerCommitWrite(t *testing.T) {
+	rules := berlinRulesForTest()
 	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
 	if err != nil {
 		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)
 	}
-	// Storage writes are charged.
-	if got := pricer.CommitWriteCost(testSlot); got == 0 {
-		t.Error("CommitWriteCost(storage) = 0, want non-zero")
+	want, err := vm.LookupSchedulerAccountingCost(rules, vm.SSTORE)
+	if err != nil {
+		t.Fatalf("LookupSchedulerAccountingCost(SSTORE): %v", err)
 	}
-	// Non-storage writes are not charged.
-	for _, key := range []AccountFieldKey{BalanceKey(), NonceKey(), CodeHashKey(), CodeKey(), ExtraKey()} {
-		if got := pricer.CommitWriteCost(key); got != 0 {
-			t.Errorf("CommitWriteCost(%v) = %d, want 0", key, got)
+	for _, key := range []AccountFieldKey{BalanceKey(), NonceKey(), CodeHashKey(), CodeKey(), ExtraKey(), testSlot} {
+		if got := pricer.CommitWriteCost(key); got != want {
+			t.Errorf("CommitWriteCost(%v) = %d, want %d", key, got, want)
 		}
 	}
 }
@@ -217,5 +207,58 @@ func TestStateAccessGasMeterDoesNotChargeCommitPath(t *testing.T) {
 
 	if total := mock.charges[0]; total != 0 {
 		t.Fatalf("commit path charged worker gas: got %d want 0", total)
+	}
+}
+
+func TestStateAccessGasMeterEstimateCommitCostMirrorsMVCCPublish(t *testing.T) {
+	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
+	if err != nil {
+		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)
+	}
+	m := &stateAccessGasMeter{pricer: pricer}
+
+	addrLive := common.HexToAddress("0x1")
+	addrDeleted := common.HexToAddress("0x2")
+	slotA := common.HexToHash("0xa")
+	slotB := common.HexToHash("0xb")
+	ws := NewTxWriteSet()
+	ws.SetLifecycle(addrLive, lifecycleCreated)
+	balance := NewBalanceSetValue(uint256.NewInt(1))
+	nonce := NewNonceValue(7)
+	codeHash := NewCodeHashValue(common.HexToHash("0xc0de"))
+	code := NewCodeValue([]byte{0x60, 0x00})
+	extra := NewExtraValue(&types.StateAccountExtra{})
+	storageA := NewStorageValue(common.HexToHash("0xaa"))
+	ws.Set(addrLive, BalanceKey(), &balance)
+	ws.Set(addrLive, NonceKey(), &nonce)
+	ws.Set(addrLive, CodeHashKey(), &codeHash)
+	ws.Set(addrLive, CodeKey(), &code)
+	ws.Set(addrLive, ExtraKey(), &extra)
+	ws.Set(addrLive, StorageKey(slotA), &storageA)
+
+	ws.SetLifecycle(addrDeleted, lifecycleDestructed)
+	deletedBalance := NewBalanceSetValue(uint256.NewInt(0))
+	deletedNonce := NewNonceValue(9)
+	deletedStorage := NewStorageValue(common.HexToHash("0xbb"))
+	ws.Set(addrDeleted, BalanceKey(), &deletedBalance)
+	ws.Set(addrDeleted, NonceKey(), &deletedNonce)
+	ws.Set(addrDeleted, StorageKey(slotB), &deletedStorage)
+
+	logs := []*types.Log{{Topics: []common.Hash{{}, {}}}}
+	preimages := map[common.Hash][]byte{
+		common.HexToHash("0x1234"): make([]byte, 33),
+	}
+
+	got, err := m.estimateCommitCost(ws, logs, preimages)
+	if err != nil {
+		t.Fatalf("estimateCommitCost: %v", err)
+	}
+	sstore := pricer.CommitWriteCost(testSlot)
+	wantWrites := uint64(9) * sstore // live lifecycle + 6 live writes + deleted lifecycle + deleted balance
+	wantLog := params.LogGas + 2*params.LogTopicGas
+	wantPreimage := uint64(2) * params.MemoryGas
+	want := wantWrites + wantLog + wantPreimage
+	if got != want {
+		t.Fatalf("estimateCommitCost = %d, want %d", got, want)
 	}
 }

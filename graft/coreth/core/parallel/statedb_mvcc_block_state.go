@@ -298,6 +298,10 @@ func (b *StateDBMVCCBlockState) BindWorkerGasMeter(meter WorkerGasMeter) {
 	b.gasMeter.meter = meter
 }
 
+func (b *StateDBMVCCBlockState) EstimateCommitGas(ws *TxWriteSet, logs []*types.Log, preimages map[common.Hash][]byte) (uint64, error) {
+	return b.gasMeter.estimateCommitCost(ws, logs, preimages)
+}
+
 func (b *StateDBMVCCBlockState) getOrCreateAccount(addr common.Address) *mvccAccountObjectStates {
 	account, ok := b.objectStates.Load(addr)
 	if ok {
@@ -457,7 +461,7 @@ func (b *StateDBMVCCBlockState) Logs() []*types.Log {
 	return out
 }
 
-func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, workerID int, ws *TxWriteSet) error {
+func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, _ int, ws *TxWriteSet) error {
 	if ws == nil {
 		return nil
 	}
@@ -468,7 +472,6 @@ func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, work
 		addressesToPrefetch = append(addressesToPrefetch, addr[:])
 		account := b.getOrCreateAccount(addr)
 		deleted := false
-		b.gasMeter.chargeCommitLifecycle(workerID, writes.lifecycle)
 		switch writes.lifecycle {
 		case lifecycleCreated:
 			if err := account.existence.append(VersionedExistence{Exists: true, Version: version}); err != nil {
@@ -512,7 +515,6 @@ func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, work
 			}
 		}
 		for slot, storageWrite := range writes.storage {
-			b.gasMeter.chargeCommitWrite(workerID, StorageKey(slot))
 			if err := account.getOrCreateObjectHistory(StorageKey(slot)).append(VersionedValue{Value: *storageWrite, Version: version}); err != nil {
 				panic(err)
 			}
@@ -522,12 +524,9 @@ func (b *StateDBMVCCBlockState) ApplyWriteSet(_ int, version ObjectVersion, work
 	return nil
 }
 
-func (b *StateDBMVCCBlockState) AddLogs(txIndex int, workerID int, logs []*types.Log) error {
+func (b *StateDBMVCCBlockState) AddLogs(txIndex int, _ int, logs []*types.Log) error {
 	if txIndex < 0 || txIndex >= len(b.logsByTx) {
 		return fmt.Errorf("tx index %d out of range for logs", txIndex)
-	}
-	for _, log := range logs {
-		b.gasMeter.chargeCommitLog(workerID, log)
 	}
 	wrapped := txLogsPool.Get().(*txLogs)
 	wrapped.entries = logs
@@ -535,12 +534,9 @@ func (b *StateDBMVCCBlockState) AddLogs(txIndex int, workerID int, logs []*types
 	return nil
 }
 
-func (b *StateDBMVCCBlockState) AddPreimages(txIndex int, workerID int, preimages map[common.Hash][]byte) error {
+func (b *StateDBMVCCBlockState) AddPreimages(txIndex int, _ int, preimages map[common.Hash][]byte) error {
 	if txIndex < 0 || txIndex >= len(b.preimagesByTx) {
 		return fmt.Errorf("tx index %d out of range for preimages", txIndex)
-	}
-	for _, preimage := range preimages {
-		b.gasMeter.chargeCommitPreimage(workerID, preimage)
 	}
 	wrapped := txPreimagesPool.Get().(*txPreimages)
 	wrapped.entries = preimages
@@ -771,3 +767,4 @@ func (b *StateDBMVCCBlockState) Commit(block uint64, deleteEmptyObjects bool, op
 }
 
 var _ BlockState = (*StateDBMVCCBlockState)(nil)
+var _ CommitGasEstimator = (*StateDBMVCCBlockState)(nil)

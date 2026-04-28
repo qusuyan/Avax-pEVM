@@ -138,6 +138,9 @@ type stateAccessGasMeter struct {
 }
 
 func (m *stateAccessGasMeter) charge(workerID int, cost uint64) {
+	if !vm.AlignSchedulerGasWithExecutionTime {
+		return
+	}
 	if m == nil || m.meter == nil || cost == 0 {
 		return
 	}
@@ -174,6 +177,9 @@ func (m *stateAccessGasMeter) chargeCommitPreimage(workerID int, preimage []byte
 }
 
 func (m *stateAccessGasMeter) estimateCommitCost(ws *TxWriteSet, logs []*types.Log, preimages map[common.Hash][]byte) (uint64, error) {
+	if !vm.AlignSchedulerGasWithExecutionTime {
+		return 0, nil
+	}
 	if m == nil || m.pricer == nil {
 		return 0, nil
 	}

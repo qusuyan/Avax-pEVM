@@ -11,6 +11,7 @@ import (
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
+	ethparams "github.com/ava-labs/libevm/params"
 )
 
 type txPlan struct {
@@ -202,7 +203,14 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
-	evm.ConsumeTopLevelGas(2500)
+	if vm.AlignSchedulerGasWithExecutionTime {
+		evm.ConsumeTopLevelGas(2500)
+	} else {
+		// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
+		// matches the receipt's gasUsed; the remaining (gas - TxGas) is added
+		// in state_transition.go once the full intrinsic cost is known.
+		evm.ConsumeTopLevelGas(ethparams.TxGas)
+	}
 	if err != nil {
 		return nil, err
 	}

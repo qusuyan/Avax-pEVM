@@ -10,6 +10,16 @@ import (
 	"github.com/holiman/uint256"
 )
 
+// withAlignSchedulerGas enables vm.AlignSchedulerGasWithExecutionTime for the
+// duration of the test. Required for tests that exercise the gated charge
+// paths (validation reads, commit-cost estimation) directly.
+func withAlignSchedulerGas(t *testing.T) {
+	t.Helper()
+	prev := vm.AlignSchedulerGasWithExecutionTime
+	vm.AlignSchedulerGasWithExecutionTime = true
+	t.Cleanup(func() { vm.AlignSchedulerGasWithExecutionTime = prev })
+}
+
 // mockWorkerGasMeter records charges per worker for test assertions.
 type mockWorkerGasMeter struct {
 	charges map[int]uint64
@@ -173,6 +183,7 @@ func TestStateAccessGasMeterNilMeterNoOp(t *testing.T) {
 }
 
 func TestStateAccessGasMeterChargesCorrectWorker(t *testing.T) {
+	withAlignSchedulerGas(t)
 	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
 	if err != nil {
 		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)
@@ -211,6 +222,7 @@ func TestStateAccessGasMeterDoesNotChargeCommitPath(t *testing.T) {
 }
 
 func TestStateAccessGasMeterEstimateCommitCostMirrorsMVCCPublish(t *testing.T) {
+	withAlignSchedulerGas(t)
 	pricer, err := NewDefaultStateAccessGasPricer(berlinRulesForTest())
 	if err != nil {
 		t.Fatalf("NewDefaultStateAccessGasPricer: %v", err)

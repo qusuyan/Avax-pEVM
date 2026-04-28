@@ -212,26 +212,13 @@ func buildExecutorCases() []executorCase {
 		{name: blockexecutor.ExecutorTypeSequential, executorType: blockexecutor.ExecutorTypeSequential, workers: 0, txnStateType: ""},
 	}
 	workerCounts := []int{1, 2, 4, 6, 8}
-	txnStateTypes := []string{parallel.TxnStateTypeBase, parallel.TxnStateTypeDelta, txnStateTypeSkipCoinbase}
-	parallelExecutorTypes := []struct {
-		name         string
-		executorType string
-	}{
-		{name: "sequential-validate", executorType: blockexecutor.ExecutorTypeSequentialValidate},
-		{name: "deterministic-mvcc", executorType: blockexecutor.ExecutorTypeDeterministicMVCC},
-		{name: executorTypeDeterministicMVCCAligned, executorType: executorTypeDeterministicMVCCAligned},
-	}
 	for _, workers := range workerCounts {
-		for _, executorType := range parallelExecutorTypes {
-			for _, txnStateType := range txnStateTypes {
-				executors = append(executors, executorCase{
-					name:         fmt.Sprintf("%s_w%d_%s", executorType.name, workers, txnStateType),
-					executorType: executorType.executorType,
-					workers:      workers,
-					txnStateType: txnStateType,
-				})
-			}
-		}
+		seqValBase := executorCase{name: fmt.Sprintf("sequential-validate_base_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeBase}
+		seqValSkipCoinbase := executorCase{name: fmt.Sprintf("sequential-validate_skip-coinbase_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: txnStateTypeSkipCoinbase}
+		seqValDelta := executorCase{name: fmt.Sprintf("sequential-validate_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		deterministic := executorCase{name: fmt.Sprintf("deterministic-mvcc_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		deterministicTimeAligned := executorCase{name: fmt.Sprintf("deterministic-mvcc-aligned_base_w%d", workers), executorType: executorTypeDeterministicMVCCAligned, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		executors = append(executors, seqValBase, seqValSkipCoinbase, seqValDelta, deterministic, deterministicTimeAligned)
 	}
 	return executors
 }

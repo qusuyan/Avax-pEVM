@@ -1,6 +1,7 @@
 package microbench
 
 import (
+	"context"
 	crand "crypto/rand"
 	"encoding/csv"
 	"encoding/hex"
@@ -37,6 +38,8 @@ const (
 	microbenchScenarioCSV = "PEVM_MICROBENCH_SCENARIO_CSV"
 
 	txnStateTypeSkipCoinbase = "skip-coinbase"
+
+	executorTypeDeterministicMVCCAligned = "deterministic-mvcc-aligned"
 )
 
 type executorCase struct {
@@ -57,6 +60,27 @@ type benchmarkScenario struct {
 	Config Config
 }
 
+type alignedSchedulerGasExecutor struct {
+	inner blockexecutor.Executor
+}
+
+func (e alignedSchedulerGasExecutor) Run(ctx context.Context) (blockexecutor.RunResult, error) {
+	prev := vm.AlignSchedulerGasWithExecutionTime
+	vm.AlignSchedulerGasWithExecutionTime = true
+	defer func() {
+		vm.AlignSchedulerGasWithExecutionTime = prev
+	}()
+	return e.inner.Run(ctx)
+}
+
+func newDeterministicMVCCAlignedExecutorFactory(cfg blockexecutor.Config, b blockexecutor.Builder) (blockexecutor.Executor, error) {
+	executor, err := blockexecutor.NewDeterministicMVCCExecutorFactory(cfg, b)
+	if err != nil {
+		return nil, err
+	}
+	return alignedSchedulerGasExecutor{inner: executor}, nil
+}
+
 // TestMain registers all libevm/coreth extras before any test or benchmark runs.
 // Keep in sync with graft/coreth/core/main_test.go.
 func TestMain(m *testing.M) {
@@ -72,7 +96,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// BenchmarkParallelEVM measures serial, OCC, and deterministic-MVCC EVM
+// BenchmarkParallelEVM measures serial, OCC, deterministic-MVCC, and
+// scheduler-gas-aligned deterministic-MVCC EVM
 // execution across a matrix of conflict scenarios. Each b.N iteration creates
 // a fresh chain, inserts the deploy block outside the timer, then inserts
 // NumBlocks benchmark blocks inside the timer so deployment overhead is
@@ -84,7 +109,8 @@ func TestMain(m *testing.M) {
 //
 // Sweep axes:
 //   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta,skip-coinbase},
-//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta,skip-coinbase}
+//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta,skip-coinbase},
+//     deterministic-mvcc-aligned_w{1,2,4,6,8}_{base,delta,skip-coinbase}
 //   - operation: read (ReadOnly), write (WriteOnly)
 //   - zipfS: 0.0, 0.5, 1.0, 1.5, 2.0
 //   - numKeys: 1, 1000
@@ -115,7 +141,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_ms", "validate_time_ms", "commit_time_ms", "reexec", "first_execution_time_ms", "readset_validation_time_ms", "reexecution_time_ms", "write_set_commit_time_ms", "reexecution_first_exec_time_ms", "first_execution_finish_time_ms", "parallel_reader_time_ms", "first_execution_gas_ratio", "readset_validation_gas_ratio", "reexecution_gas_ratio", "write_set_commit_gas_ratio"}
+	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_us", "validate_time_us", "commit_time_us", "reexec", "first_execution_time_us", "readset_validation_time_us", "reexecution_time_us", "write_set_commit_time_us", "reexecution_first_exec_time_us", "first_execution_finish_time_us", "parallel_reader_time_us", "first_execution_gas_ratio", "readset_validation_gas_ratio", "reexecution_gas_ratio", "write_set_commit_gas_ratio"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
@@ -129,42 +155,10 @@ func BenchmarkParallelEVM(b *testing.B) {
 }
 
 func buildBenchmarkScenarios() []benchmarkScenario {
-	executors := []executorCase{
-		{name: blockexecutor.ExecutorTypeSequential, executorType: blockexecutor.ExecutorTypeSequential, workers: 0, txnStateType: ""},
-		{name: "sequential-validate_w1_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: parallel.TxnStateTypeBase},
-		{name: "sequential-validate_w1_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "sequential-validate_w1_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 1, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "deterministic-mvcc_w1_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: parallel.TxnStateTypeBase},
-		{name: "deterministic-mvcc_w1_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "deterministic-mvcc_w1_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 1, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "sequential-validate_w2_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: parallel.TxnStateTypeBase},
-		{name: "sequential-validate_w2_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "sequential-validate_w2_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 2, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "deterministic-mvcc_w2_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: parallel.TxnStateTypeBase},
-		{name: "deterministic-mvcc_w2_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "deterministic-mvcc_w2_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 2, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "sequential-validate_w4_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: parallel.TxnStateTypeBase},
-		{name: "sequential-validate_w4_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "sequential-validate_w4_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 4, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "deterministic-mvcc_w4_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: parallel.TxnStateTypeBase},
-		{name: "deterministic-mvcc_w4_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "deterministic-mvcc_w4_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 4, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "sequential-validate_w6_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: parallel.TxnStateTypeBase},
-		{name: "sequential-validate_w6_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "sequential-validate_w6_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 6, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "deterministic-mvcc_w6_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: parallel.TxnStateTypeBase},
-		{name: "deterministic-mvcc_w6_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "deterministic-mvcc_w6_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 6, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "sequential-validate_w8_base", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: parallel.TxnStateTypeBase},
-		{name: "sequential-validate_w8_delta", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "sequential-validate_w8_skip-coinbase", executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: 8, txnStateType: txnStateTypeSkipCoinbase},
-		{name: "deterministic-mvcc_w8_base", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: parallel.TxnStateTypeBase},
-		{name: "deterministic-mvcc_w8_delta", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: parallel.TxnStateTypeDelta},
-		{name: "deterministic-mvcc_w8_skip-coinbase", executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: 8, txnStateType: txnStateTypeSkipCoinbase},
-	}
+	executors := buildExecutorCases()
 
 	operations := []opCase{
-		{"read", ReadOnly},
+		// {"read", ReadOnly},
 		{"write", WriteOnly},
 		// Note: since gas computation requires reading the state, write-only workloads behave exactly like read-write
 		// {"rw", ReadWrite},
@@ -211,6 +205,35 @@ func buildBenchmarkScenarios() []benchmarkScenario {
 	}
 
 	return scenarios
+}
+
+func buildExecutorCases() []executorCase {
+	executors := []executorCase{
+		{name: blockexecutor.ExecutorTypeSequential, executorType: blockexecutor.ExecutorTypeSequential, workers: 0, txnStateType: ""},
+	}
+	workerCounts := []int{1, 2, 4, 6, 8}
+	txnStateTypes := []string{parallel.TxnStateTypeBase, parallel.TxnStateTypeDelta, txnStateTypeSkipCoinbase}
+	parallelExecutorTypes := []struct {
+		name         string
+		executorType string
+	}{
+		{name: "sequential-validate", executorType: blockexecutor.ExecutorTypeSequentialValidate},
+		{name: "deterministic-mvcc", executorType: blockexecutor.ExecutorTypeDeterministicMVCC},
+		{name: executorTypeDeterministicMVCCAligned, executorType: executorTypeDeterministicMVCCAligned},
+	}
+	for _, workers := range workerCounts {
+		for _, executorType := range parallelExecutorTypes {
+			for _, txnStateType := range txnStateTypes {
+				executors = append(executors, executorCase{
+					name:         fmt.Sprintf("%s_w%d_%s", executorType.name, workers, txnStateType),
+					executorType: executorType.executorType,
+					workers:      workers,
+					txnStateType: txnStateType,
+				})
+			}
+		}
+	}
+	return executors
 }
 
 func runSingleScenarioBenchmark(b *testing.B, encoded string) {
@@ -501,11 +524,12 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	writeSetCommitGasRatio := float64(0)
 	if b.N > 0 {
 		latencyPerOp = b.Elapsed().Nanoseconds() / int64(b.N)
-		execTime = float64(cumulativeExecTime) / float64(b.N)
-		validationTime = float64(cumulativeValidationTime) / float64(b.N)
-		commitTime = float64(cumulativeCommitTime) / float64(b.N)
-		reexecute = float64(cumulativeReexec) / float64(b.N)
-		totalTxs := b.N * cfg.NumBlocks * cfg.TxsPerBlock
+		totalBlocks := b.N * cfg.NumBlocks
+		execTime = float64(cumulativeExecTime) / float64(totalBlocks)
+		validationTime = float64(cumulativeValidationTime) / float64(totalBlocks)
+		commitTime = float64(cumulativeCommitTime) / float64(totalBlocks)
+		reexecute = float64(cumulativeReexec) / float64(totalBlocks)
+		totalTxs := totalBlocks * cfg.TxsPerBlock
 		parallelReaderTime = float64(cumulativeParallelReaderTime) / float64(totalTxs)
 		firstExecutionTime = float64(cumulativeFirstExecutionTime) / float64(totalTxs)
 		readSetValidationTime = float64(cumulativeReadSetValidationTime) / float64(totalTxs)
@@ -530,17 +554,17 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		strconv.Itoa(cfg.NumWorkers),
 		cfg.TxnStateType,
 		strconv.FormatInt(latencyPerOp, 10),
-		strconv.FormatFloat(execTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(validationTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(commitTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(execTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(validationTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(commitTime/1e3, 'f', 3, 64),
 		strconv.FormatFloat(reexecute, 'f', 2, 64),
-		strconv.FormatFloat(firstExecutionTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(readSetValidationTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(reexecutionTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(writeSetCommitTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(reexecutionFirstExecTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(firstExecutionFinishTime/1e6, 'f', 3, 64),
-		strconv.FormatFloat(parallelReaderTime/1e6, 'f', 3, 64),
+		strconv.FormatFloat(firstExecutionTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(readSetValidationTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(reexecutionTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(writeSetCommitTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(reexecutionFirstExecTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(firstExecutionFinishTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(parallelReaderTime/1e3, 'f', 3, 64),
 		strconv.FormatFloat(firstExecutionGasRatio, 'f', 12, 64),
 		strconv.FormatFloat(readSetValidationGasRatio, 'f', 12, 64),
 		strconv.FormatFloat(reexecutionGasRatio, 'f', 12, 64),
@@ -557,9 +581,9 @@ func BenchmarkProfileParallelEVM(b *testing.B) {
 		ZipfS:        0.0,
 		NumKeys:      1,
 		KeysPerTx:    5,
-		TxsPerBlock:  100,
-		NumBlocks:    200,
-		Operation:    ReadOnly,
+		TxsPerBlock:  20,
+		NumBlocks:    100,
+		Operation:    WriteOnly,
 		TxnStateType: parallel.TxnStateTypeDelta,
 		GasLimit:     defaultGasLimit,
 		StateScheme:  customrawdb.FirewoodScheme,
@@ -578,49 +602,15 @@ func BenchmarkProfileParallelEVM(b *testing.B) {
 		profileBenchmark(b, setup, vmCfg, "serial.prof")
 	})
 
-	b.Run("parallel_w1_proc32", func(b *testing.B) {
-		// Run parallel with 1 worker
+	b.Run("sequential-validate_w8_delta", func(b *testing.B) {
 		cfg := baseCfg
-		cfg.NumWorkers = 1           // serial execution for profiling baseline
-		setup.TempBase = b.TempDir() // use new directory for new experiment
+		cfg.NumWorkers = 8
+		cfg.ExecutorType = blockexecutor.ExecutorTypeSequentialValidate
+		setup.TempBase = b.TempDir()
 		vmCfg := buildVMConfig(cfg)
-		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(32)
-		defer restoreGOMAXPROCS()
-		profileBenchmark(b, setup, vmCfg, "parallel_w1_proc32.prof")
+		profileBenchmark(b, setup, vmCfg, "sequential-validate_w8_delta.prof")
 	})
 
-	b.Run("parallel_w1_proc2", func(b *testing.B) {
-		// Run parallel with 1 worker
-		cfg := baseCfg
-		cfg.NumWorkers = 1           // serial execution for profiling baseline
-		setup.TempBase = b.TempDir() // use new directory for new experiment
-		vmCfg := buildVMConfig(cfg)
-		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(2)
-		defer restoreGOMAXPROCS()
-		profileBenchmark(b, setup, vmCfg, "parallel_w1_proc2.prof")
-	})
-
-	b.Run("parallel_w2_proc32", func(b *testing.B) {
-		// Run parallel with 2 workers
-		cfg := baseCfg
-		cfg.NumWorkers = 2           // serial execution for profiling baseline
-		setup.TempBase = b.TempDir() // use new directory for new experiment
-		vmCfg := buildVMConfig(cfg)
-		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(32)
-		defer restoreGOMAXPROCS()
-		profileBenchmark(b, setup, vmCfg, "parallel_w2_proc32.prof")
-	})
-
-	b.Run("parallel_w2_proc2", func(b *testing.B) {
-		// Run parallel with 2 workers
-		cfg := baseCfg
-		cfg.NumWorkers = 2           // serial execution for profiling baseline
-		setup.TempBase = b.TempDir() // use new directory for new experiment
-		vmCfg := buildVMConfig(cfg)
-		restoreGOMAXPROCS := setBenchmarkGOMAXPROCS(2)
-		defer restoreGOMAXPROCS()
-		profileBenchmark(b, setup, vmCfg, "parallel_w2_proc2.prof")
-	})
 }
 
 func setBenchmarkGOMAXPROCS(numWorkers int) func() {
@@ -684,8 +674,6 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 		}
 		b.StartTimer()
 
-		fmt.Printf("Benchmark Start\n")
-
 		// Insert all benchmark blocks; this is the measured work.
 		if _, err := chain.InsertChain(setup.BenchmarkBlocks); err != nil {
 			b.StopTimer()
@@ -702,24 +690,24 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 		b.StopTimer()
 		pprof.StopCPUProfile()
 		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio := core.ReportStats()
-		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
-		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
-		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
+		b.ReportMetric(float64(execTime)/float64(numBlocks)/1e3, "execTimeUs")
+		b.ReportMetric(float64(validationTime)/float64(numBlocks)/1e3, "validationTimeUs")
+		b.ReportMetric(float64(commitTime)/float64(numBlocks)/1e3, "commitTimeUs")
 		b.ReportMetric(float64(reexec), "reexec")
 		if numBlocks > 0 && txsPerBlock > 0 {
 			totalTxs := float64(numBlocks * txsPerBlock)
-			b.ReportMetric(float64(firstExecutionTime)/totalTxs/1e6, "firstExecTimeMs")
-			b.ReportMetric(float64(readSetValidationTime)/totalTxs/1e6, "readSetValidationTimeMs")
-			b.ReportMetric(float64(writeSetCommitTime)/totalTxs/1e6, "writeSetCommitTimeMs")
-			b.ReportMetric(float64(parallelReaderTime)/totalTxs/1e6, "parallelReaderTimeMs")
+			b.ReportMetric(float64(firstExecutionTime)/totalTxs/1e3, "firstExecTimeUs")
+			b.ReportMetric(float64(readSetValidationTime)/totalTxs/1e3, "readSetValidationTimeUs")
+			b.ReportMetric(float64(writeSetCommitTime)/totalTxs/1e3, "writeSetCommitTimeUs")
+			b.ReportMetric(float64(parallelReaderTime)/totalTxs/1e3, "parallelReaderTimeUs")
 			b.ReportMetric(firstExecutionGasRatio/totalTxs, "firstExecutionGasRatio")
 			b.ReportMetric(readSetValidationGasRatio/totalTxs, "readSetValidationGasRatio")
 			b.ReportMetric(writeSetCommitGasRatio/totalTxs, "writeSetCommitGasRatio")
 		}
 		if reexec > 0 {
-			b.ReportMetric(float64(reexecutionTime)/float64(reexec)/1e6, "reexecTimeMs")
-			b.ReportMetric(float64(reexecutionFirstExecTime)/float64(reexec)/1e6, "reexecFirstExecTimeMs")
-			b.ReportMetric(float64(firstExecutionFinishTime)/float64(reexec)/1e6, "firstExecFinishTimeMs")
+			b.ReportMetric(float64(reexecutionTime)/float64(reexec)/1e3, "reexecTimeUs")
+			b.ReportMetric(float64(reexecutionFirstExecTime)/float64(reexec)/1e3, "reexecFirstExecTimeUs")
+			b.ReportMetric(float64(firstExecutionFinishTime)/float64(reexec)/1e3, "firstExecFinishTimeUs")
 			b.ReportMetric(reexecutionGasRatio/float64(reexec), "reexecutionGasRatio")
 		}
 		chain.Stop()
@@ -743,6 +731,8 @@ func buildVMConfig(cfg Config) vm.Config {
 		executorFactory = blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicMVCC:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory)
+	case executorTypeDeterministicMVCCAligned:
+		executorFactory = blockexecutor.Factory(newDeterministicMVCCAlignedExecutorFactory)
 	default:
 		panic(fmt.Sprintf("unsupported benchmark executor type %q", cfg.executorType()))
 	}

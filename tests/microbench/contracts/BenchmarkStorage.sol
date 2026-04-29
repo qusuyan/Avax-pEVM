@@ -46,19 +46,27 @@ contract BenchmarkStorage {
     }
 
     /**
-     * @dev Add `delta` to each slot in `slotIds` (SLOAD then SSTORE).
+     * @dev Read each slot in `slotIds`, hash the read value, then write the
+     *      hash back to the same slot (SLOAD, KECCAK256, then SSTORE).
      *      Produces true read-write conflicts: a transaction that reads a slot
      *      will fail parallel read-set validation if another transaction commits
      *      a write to the same slot first, causing a retry.
      *
-     * Minimum gas: 21_000 + numSlots * (2_100 + 22_100)  (cold SLOAD + cold SSTORE)
+     * Minimum gas: 21_000 + numSlots * (2_100 + 30 + 22_100)
+     *              (cold SLOAD + KECCAK256 + cold SSTORE)
      */
-    function incrementSlots(
-        uint256[] calldata slotIds,
-        uint256 delta
-    ) external payable {
+    function hashSlots(uint256[] calldata slotIds) external payable {
         for (uint256 i = 0; i < slotIds.length; i++) {
-            _slots[slotIds[i]] += delta;
+            uint256 slotId = slotIds[i];
+            assembly ("memory-safe") {
+                // mapping key slot = keccak256(abi.encode(slotId, _slots.slot))
+                mstore(0x00, slotId)
+                mstore(0x20, _slots.slot)
+                let storageKey := keccak256(0x00, 0x40)
+
+                mstore(0x00, sload(storageKey))
+                sstore(storageKey, keccak256(0x00, 0x20))
+            }
         }
     }
 

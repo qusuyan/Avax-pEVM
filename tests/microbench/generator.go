@@ -268,7 +268,7 @@ func packCalldata(parsedABI abi.ABI, cfg Config, keyIDs []int) ([]byte, error) {
 	case WriteOnly: // WriteOnly
 		return parsedABI.Pack("writeSlots", bigKeys, big.NewInt(1))
 	case ReadWrite:
-		return parsedABI.Pack("incrementSlots", bigKeys, big.NewInt(1))
+		return parsedABI.Pack("hashSlots", bigKeys)
 	default:
 		return nil, fmt.Errorf("invalid operation type: %d", cfg.Operation)
 	}

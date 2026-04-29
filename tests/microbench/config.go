@@ -18,7 +18,7 @@ const (
 	// Two txs conflict only when they write the same key of the same contract.
 	WriteOnly OperationType = iota
 
-	// ReadWrite calls incrementSlots(keys, delta): one cold SLOAD + SSTORE per key.
+	// ReadWrite calls hashSlots(keys): one cold SLOAD + KECCAK256 + SSTORE per key.
 	// Conflicting txs trigger parallel-executor retries.
 	ReadWrite
 )

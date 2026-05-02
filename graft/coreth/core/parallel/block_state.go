@@ -29,6 +29,20 @@ type CommitGasEstimator interface {
 	EstimateCommitGas(ws *TxWriteSet, logs []*types.Log, preimages map[common.Hash][]byte) (uint64, error)
 }
 
+// ErrEstimateDependency is returned by a BlockState's Read/Exists method when
+// the resolved view at the reader's snapshot version is shadowed by an
+// Estimate marker from a prior transaction. The reader (BaseTxnState) catches
+// this error, records BlockingTx on its txState, and falls through to default
+// values; the executor then drops the speculative attempt and registers the
+// dependency with the scheduler.
+type ErrEstimateDependency struct {
+	BlockingTx int
+}
+
+func (e *ErrEstimateDependency) Error() string {
+	return fmt.Sprintf("block-stm: read shadowed by estimate from tx %d", e.BlockingTx)
+}
+
 // SequentialBlockState adapts state.StateDB to BlockState for phase-2 wiring.
 // This is a placeholder implementation that treats all reads as committed and does not perform any validation,
 // but it allows us to wire up the TxnState and test the plumbing of speculative execution.

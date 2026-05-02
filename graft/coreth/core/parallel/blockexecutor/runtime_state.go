@@ -353,22 +353,6 @@ func (c *executorCore) remainingGas(workerID int) (uint64, error) {
 	return c.gasAdmission.RemainingGas(workerID)
 }
 
-func (c *executorCore) remainingGasFromContext(ctx context.Context) (uint64, error) {
-	workerID, ok := WorkerIDFromContext(ctx)
-	if !ok {
-		return 0, fmt.Errorf("worker ID missing from context")
-	}
-	return c.remainingGas(workerID)
-}
-
 func (c *executorCore) consumeGas(workerID int, gasUsed uint64) (uint64, error) {
 	return c.gasAdmission.ConsumeGas(workerID, gasUsed)
-}
-
-func (c *executorCore) consumeGasFromContext(ctx context.Context, gasUsed uint64) (uint64, error) {
-	workerID, ok := WorkerIDFromContext(ctx)
-	if !ok {
-		return 0, fmt.Errorf("worker ID missing from context")
-	}
-	return c.consumeGas(workerID, gasUsed)
 }

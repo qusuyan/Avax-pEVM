@@ -85,8 +85,6 @@ type StateDBLastWriterBlockState struct {
 	statedb  *state.StateDB
 	txHashes []common.Hash
 
-	mu sync.RWMutex
-
 	// Canonical last-writer-wins entries are grouped by account so lifecycle and
 	// objects share one container and account recreation can reset state locally.
 	objectStates sync.Map // map[common.Address]*accountObjectStates

@@ -15,9 +15,9 @@ import (
 // Runtime contains immutable block execution inputs plus helper callbacks.
 // Executors own the mutable tx/worker state built on top of this runtime.
 type Runtime struct {
-	Txs             types.Transactions
-	BlockState      BlockState
-	BlockGasLimit   uint64
+	Txs           types.Transactions
+	BlockState    BlockState
+	BlockGasLimit uint64
 	// Rules holds the chain rules active for the block being executed.
 	// Used to look up fork-correct scheduler-accounting gas costs.
 	Rules           params.Rules
@@ -38,6 +38,7 @@ type ExecutionResult struct {
 type RuntimeBuilder interface {
 	NewLastWriterWinsRuntime() (*Runtime, error)
 	NewMVCCRuntime() (*Runtime, error)
+	NewBlockSTMRuntime() (*Runtime, error)
 }
 
 type DefaultRuntimeBuilder struct {
@@ -63,6 +64,16 @@ func (b DefaultRuntimeBuilder) NewLastWriterWinsRuntime() (*Runtime, error) {
 func (b DefaultRuntimeBuilder) NewMVCCRuntime() (*Runtime, error) {
 	pricer, _ := NewDefaultStateAccessGasPricer(b.Rules)
 	blockState := NewStateDBMVCCBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount(), pricer)
+	return b.newRuntime(blockState)
+}
+
+// NewBlockSTMRuntime builds a Runtime backed by StateDBBlockSTMBlockState.
+// Honors the caller's TxnStateFactory: the BlockSTM block state aggregates
+// Set/Delta entries via mergeBalanceWrites and validates them with both
+// version and value comparison (see doc/block_stm_delta_design.md), so both
+// NewParallelBaseTxnState and NewParallelDeltaTxnState are valid choices.
+func (b DefaultRuntimeBuilder) NewBlockSTMRuntime() (*Runtime, error) {
+	blockState := NewStateDBBlockSTMBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount())
 	return b.newRuntime(blockState)
 }
 

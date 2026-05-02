@@ -126,6 +126,17 @@ var (
 			"parallel-execution-type": "deterministic-mvcc",
 			"parallel-txn-state-type": "skip-coinbase"
 		}`,
+		// BlockSTM accepts both Base and Delta txn states. The delta variant
+		// aggregates BalanceWriteDelta entries through the per-key history;
+		// see doc/block_stm_delta_design.md.
+		"parallel-block-stm-base": `{
+			"parallel-execution-type": "block-stm",
+			"parallel-txn-state-type": "base"
+		}`,
+		"parallel-block-stm-delta": `{
+			"parallel-execution-type": "block-stm",
+			"parallel-txn-state-type": "delta"
+		}`,
 	}
 
 	configNameArg  string

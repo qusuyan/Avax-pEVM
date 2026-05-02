@@ -15,6 +15,7 @@ const (
 	ExecutorTypeSequentialValidate     = "sequential-validate"
 	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
 	ExecutorTypeDeterministicMVCC      = "deterministic-mvcc"
+	ExecutorTypeBlockSTM               = "block-stm"
 )
 
 type Factory func(cfg Config, b Builder) (Executor, error)
@@ -94,6 +95,21 @@ func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error
 	return newDeterministicExecutor(cfg, r)
 }
 
+// NewBlockSTMExecutorFactory builds the research BlockSTM executor described
+// in doc/block_stm_design.md. It refuses to run with anything other than the
+// BaseTxnState contract: lazy-delta balance writes are an explicit non-goal
+// for the baseline figure.
+func NewBlockSTMExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewBlockSTMRuntime()
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	return newBlockSTMExecutor(cfg, r)
+}
+
 func FactoryByType(executorType string) Factory {
 	switch executorType {
 	case ExecutorTypeDeterministicMVCC:
@@ -104,6 +120,8 @@ func FactoryByType(executorType string) Factory {
 		return NewSequentialValidateMVCCExecutorFactory
 	case ExecutorTypeSequential:
 		return NewSequentialExecutorFactory
+	case ExecutorTypeBlockSTM:
+		return NewBlockSTMExecutorFactory
 	default:
 		return nil
 	}

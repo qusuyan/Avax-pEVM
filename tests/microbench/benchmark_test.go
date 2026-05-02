@@ -214,11 +214,14 @@ func buildExecutorCases() []executorCase {
 	workerCounts := []int{1, 2, 4, 6, 8}
 	for _, workers := range workerCounts {
 		seqValBase := executorCase{name: fmt.Sprintf("sequential-validate_base_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeBase}
-		seqValSkipCoinbase := executorCase{name: fmt.Sprintf("sequential-validate_skip-coinbase_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: txnStateTypeSkipCoinbase}
 		seqValDelta := executorCase{name: fmt.Sprintf("sequential-validate_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		deterministic := executorCase{name: fmt.Sprintf("deterministic-mvcc_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		deterministic := executorCase{name: fmt.Sprintf("deterministic-mvcc_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		deterministicTimeAligned := executorCase{name: fmt.Sprintf("deterministic-mvcc-aligned_base_w%d", workers), executorType: executorTypeDeterministicMVCCAligned, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		executors = append(executors, seqValBase, seqValSkipCoinbase, seqValDelta, deterministic, deterministicTimeAligned)
+		// BlockSTM accepts both Base and Delta txn states (see
+		// doc/block_stm_delta_design.md). skip-coinbase is not exposed.
+		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
+		blockSTMDelta := executorCase{name: fmt.Sprintf("block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta)
 	}
 	return executors
 }
@@ -720,6 +723,8 @@ func buildVMConfig(cfg Config) vm.Config {
 		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory)
 	case executorTypeDeterministicMVCCAligned:
 		executorFactory = blockexecutor.Factory(newDeterministicMVCCAlignedExecutorFactory)
+	case blockexecutor.ExecutorTypeBlockSTM:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory)
 	default:
 		panic(fmt.Sprintf("unsupported benchmark executor type %q", cfg.executorType()))
 	}

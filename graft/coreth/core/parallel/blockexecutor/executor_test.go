@@ -21,13 +21,6 @@ import (
 	"github.com/holiman/uint256"
 )
 
-type testRuntimeBuilder struct {
-	runtime *Runtime
-}
-
-func (b testRuntimeBuilder) NewLastWriterWinsRuntime() (*Runtime, error) { return b.runtime, nil }
-func (b testRuntimeBuilder) NewMVCCRuntime() (*Runtime, error)           { return b.runtime, nil }
-
 type runtimeRecorder struct {
 	mu sync.Mutex
 
@@ -227,6 +220,7 @@ type nilRuntimeBuilder struct{}
 
 func (nilRuntimeBuilder) NewLastWriterWinsRuntime() (*Runtime, error) { return nil, nil }
 func (nilRuntimeBuilder) NewMVCCRuntime() (*Runtime, error)           { return nil, nil }
+func (nilRuntimeBuilder) NewBlockSTMRuntime() (*Runtime, error)       { return nil, nil }
 
 func versionGas(v parallel.ObjectVersion) uint64 {
 	return uint64(v) >> deterministicVersionIndexShift

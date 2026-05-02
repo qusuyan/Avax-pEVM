@@ -2,6 +2,7 @@ package parallel
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/ava-labs/libevm/common"
@@ -42,6 +43,13 @@ type BaseTxnState struct {
 	refundPanic string
 	transient   state.TransientStorage
 	accessList  *state.AccessList
+
+	// pendingDep is the txIndex of the earliest predecessor whose Estimate
+	// shadowed a Read during this execution attempt, or -1 if none. The EVM
+	// runs single-threaded per tx so no synchronization is needed. The
+	// executor consumes this via TakePendingDep after execution returns and
+	// drops the speculative attempt when set.
+	pendingDep int
 }
 
 type txnUndo interface {
@@ -160,6 +168,7 @@ func (t *BaseTxnState) Reset(base BlockState, txHash common.Hash, txIndex int, w
 	t.txIndex = txIndex
 	t.workerID = workerID
 	t.snapshotVersion = snapshotVersion
+	t.pendingDep = -1
 
 	t.writeSet.Reset()
 	t.readSet.Reset()
@@ -189,6 +198,35 @@ func (t *BaseTxnState) TxIndex() int {
 
 func (t *BaseTxnState) WorkerID() int {
 	return t.workerID
+}
+
+// recordEstimateDep stores the txIndex of the predecessor whose Estimate
+// shadowed a Read. First-wins: subsequent estimates encountered during the
+// same execution attempt are ignored because the executor will discard this
+// attempt and re-drive once the recorded blocker publishes a non-estimate
+// incarnation. Non-estimate errors are ignored here.
+func (t *BaseTxnState) recordEstimateDep(err error) {
+	if t.pendingDep >= 0 {
+		return
+	}
+	var depErr *ErrEstimateDependency
+	if errors.As(err, &depErr) {
+		t.pendingDep = depErr.BlockingTx
+	}
+}
+
+// TakePendingDep clears and returns any estimate dependency recorded during
+// the current execution attempt. (txIndex, true) means a predecessor's
+// Estimate shadowed a Read; (0, false) means execution wasn't blocked on an
+// estimate. The executor calls this after ExecuteTx returns and drops the
+// speculative attempt when blocked is true.
+func (t *BaseTxnState) TakePendingDep() (int, bool) {
+	if t.pendingDep < 0 {
+		return 0, false
+	}
+	dep := t.pendingDep
+	t.pendingDep = -1
+	return dep, true
 }
 
 func (t *BaseTxnState) ReadSet() *TxReadSet {
@@ -433,6 +471,7 @@ func (t *BaseTxnState) Exist(addr common.Address) bool {
 	// query block state - this will also record the existence and version in read set for future checks
 	versionedExists, err := t.base.Exists(addr, t.workerID, t.snapshotVersion)
 	if err != nil {
+		t.recordEstimateDep(err)
 		return DEFAULT_EXISTS
 	}
 	// record existence and version in read set for future checks to avoid hitting block state again
@@ -625,6 +664,7 @@ func (t *BaseTxnState) readFromBase(addr common.Address, key AccountFieldKey) (*
 	}
 	vv, err := t.base.Read(addr, key, t.workerID, t.snapshotVersion)
 	if err != nil {
+		t.recordEstimateDep(err)
 		return nil, err
 	}
 	*cache = vv

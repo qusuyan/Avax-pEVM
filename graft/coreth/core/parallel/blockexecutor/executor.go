@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	ExecutorTypeSequential             = "sequential"
-	ExecutorTypeSequentialValidate     = "sequential-validate"
-	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
-	ExecutorTypeDeterministicMVCC      = "deterministic-mvcc"
-	ExecutorTypeBlockSTM               = "block-stm"
+	ExecutorTypeSequential              = "sequential"
+	ExecutorTypeSequentialValidate      = "sequential-validate"
+	ExecutorTypeSequentialValidateMVCC  = "sequential-validate-mvcc"
+	ExecutorTypeDeterministicMVCC       = "deterministic-mvcc"
+	ExecutorTypeDeterministicMVCCPrebuilt = "deterministic-mvcc-prebuilt"
+	ExecutorTypeBlockSTM                = "block-stm"
 )
 
 type Factory func(cfg Config, b Builder) (Executor, error)
@@ -95,6 +96,27 @@ func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error
 	return newDeterministicExecutor(cfg, r)
 }
 
+// NewDeterministicMVCCPrebuiltExecutorFactory builds the prebuilt-schedule
+// deterministic executor described in
+// doc/prebuilt_schedule_deterministic_executor_design.md. It consumes the
+// schedule previously installed via SetCurrentSchedule, partitioning into
+// per-worker queues. A nil or missing schedule is reported as a parse-time
+// ScheduleInvalidError.
+func NewDeterministicMVCCPrebuiltExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewMVCCRuntime()
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	schedule, err := takeCurrentSchedule()
+	if err != nil {
+		return nil, err
+	}
+	return newPrebuiltScheduleExecutor(cfg, r, schedule)
+}
+
 // NewBlockSTMExecutorFactory builds the research BlockSTM executor described
 // in doc/block_stm_design.md. It refuses to run with anything other than the
 // BaseTxnState contract: lazy-delta balance writes are an explicit non-goal
@@ -114,6 +136,8 @@ func FactoryByType(executorType string) Factory {
 	switch executorType {
 	case ExecutorTypeDeterministicMVCC:
 		return NewDeterministicMVCCExecutorFactory
+	case ExecutorTypeDeterministicMVCCPrebuilt:
+		return NewDeterministicMVCCPrebuiltExecutorFactory
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
 	case ExecutorTypeSequentialValidateMVCC:

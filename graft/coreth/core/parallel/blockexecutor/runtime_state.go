@@ -59,53 +59,68 @@ func (g *sharedGasAdmission) ConsumeGas(_ int, gasUsed uint64) (uint64, error) {
 	}
 }
 
+// perWorkerGasAdmission derives each worker's remaining gas budget directly
+// from its EVM's top-level gas counter, so there is a single source of truth
+// for per-worker gas consumption. The structure keeps no counter of its own:
+// RemainingGas is computed as initialGas - evm.TopLevelGasConsumed(workerID)
+// at every probe.
 type perWorkerGasAdmission struct {
-	remaining []atomic.Uint64
+	core        *executorCore
+	initialGas  uint64
+	workerCount int
 }
 
 func newPerWorkerGasAdmission(workerCount int, initialGas uint64) *perWorkerGasAdmission {
 	if workerCount <= 0 {
 		workerCount = 1
 	}
-	admission := &perWorkerGasAdmission{
-		remaining: make([]atomic.Uint64, workerCount),
+	return &perWorkerGasAdmission{
+		initialGas:  initialGas,
+		workerCount: workerCount,
 	}
-	for i := range admission.remaining {
-		admission.remaining[i].Store(initialGas)
-	}
-	return admission
+}
+
+// bindCore wires the admission controller to the executorCore that owns the
+// per-worker EVMs. The core/admission relationship is bidirectional (core
+// holds the admission, admission reads core.workerGasConsumed), so we bind
+// after the core is constructed instead of threading the dependency through
+// the constructor argument list.
+func (g *perWorkerGasAdmission) bindCore(core *executorCore) {
+	g.core = core
 }
 
 func (g *perWorkerGasAdmission) RemainingGas(workerID int) (uint64, error) {
-	slot, err := g.slot(workerID)
+	if err := g.checkWorkerID(workerID); err != nil {
+		return 0, err
+	}
+	if g.core == nil {
+		return 0, fmt.Errorf("per-worker gas admission not bound to executor core")
+	}
+	consumed, err := g.core.workerGasConsumed(workerID)
 	if err != nil {
 		return 0, err
 	}
-	return slot.Load(), nil
+	if consumed > g.initialGas {
+		return 0, fmt.Errorf("gas limit reached")
+	}
+	return g.initialGas - consumed, nil
 }
 
-func (g *perWorkerGasAdmission) ConsumeGas(workerID int, gasUsed uint64) (uint64, error) {
-	slot, err := g.slot(workerID)
-	if err != nil {
-		return 0, err
-	}
-	for {
-		remaining := slot.Load()
-		if gasUsed > remaining {
-			return 0, fmt.Errorf("gas limit reached")
-		}
-		remainingAfter := remaining - gasUsed
-		if slot.CompareAndSwap(remaining, remainingAfter) {
-			return remainingAfter, nil
-		}
-	}
+// ConsumeGas is a no-op for the per-worker admission controller. The worker
+// EVM's top-level gas counter is the single source of truth for consumed
+// gas and is already advanced during execution, so a separate charge at
+// commit time would double-count. The admission's caller (executorCore.commitTx)
+// gates new work via the txGasLimit > remainingGas check immediately before
+// invoking ConsumeGas, so the bound check is not duplicated here either.
+func (g *perWorkerGasAdmission) ConsumeGas(workerID int, _ uint64) (uint64, error) {
+	return g.RemainingGas(workerID)
 }
 
-func (g *perWorkerGasAdmission) slot(workerID int) (*atomic.Uint64, error) {
-	if workerID < 0 || workerID >= len(g.remaining) {
-		return nil, fmt.Errorf("worker ID %d out of range [0,%d)", workerID, len(g.remaining))
+func (g *perWorkerGasAdmission) checkWorkerID(workerID int) error {
+	if workerID < 0 || workerID >= g.workerCount {
+		return fmt.Errorf("worker ID %d out of range [0,%d)", workerID, g.workerCount)
 	}
-	return &g.remaining[workerID], nil
+	return nil
 }
 
 type executorCore struct {
@@ -169,6 +184,12 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int, gasAdmission gasAdmis
 	}
 	if err := core.initWorkerEVMs(); err != nil {
 		return nil, err
+	}
+	// perWorkerGasAdmission needs the core after construction so it can derive
+	// remaining gas from each worker EVM's top-level gas counter; the
+	// admission was constructed before the core exists.
+	if pw, ok := gasAdmission.(*perWorkerGasAdmission); ok {
+		pw.bindCore(core)
 	}
 	if bindable, ok := runtimeCfg.BlockState.(parallel.WorkerGasBindable); ok {
 		bindable.BindWorkerGasMeter(core)

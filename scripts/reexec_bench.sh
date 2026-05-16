@@ -4,7 +4,7 @@ WORK_DIR="/tmp/avalanche-reexecute"
 START_BLOCK="67000001"
 END_BLOCK="69000000"
 SERIAL_CONFIG="firewood+serial"
-TEST_CONFIGS=("firewood+parallel-sequential-validate-base" "firewood+parallel-sequential-validate-skip-coinbase" "firewood+parallel-sequential-validate-delta" "firewood+parallel-block-stm-base" "firewood+parallel-block-stm-delta")
+TEST_CONFIGS=("firewood+parallel-deterministic-mvcc-base" "firewood+parallel-deterministic-mvcc-delta" "firewood+parallel-sequential-validate-base" "firewood+parallel-sequential-validate-delta" "firewood+parallel-block-stm-base" "firewood+parallel-block-stm-delta")
 WORKERS=("1" "2" "4" "6" "8")
 OUTPUT_DIR="output/"
 

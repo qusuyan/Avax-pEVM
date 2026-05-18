@@ -37,8 +37,6 @@ const (
 	microbenchScenarioEnv = "PEVM_MICROBENCH_SCENARIO"
 	microbenchScenarioCSV = "PEVM_MICROBENCH_SCENARIO_CSV"
 
-	txnStateTypeSkipCoinbase = "skip-coinbase"
-
 	executorTypeDeterministicMVCCAligned = "deterministic-mvcc-aligned"
 )
 
@@ -108,9 +106,9 @@ func TestMain(m *testing.M) {
 //	BenchmarkParallelEVM/{executor}/numkeys_{k}/txperblock_{tpb}/zipf_{z}/op_{op}
 //
 // Sweep axes:
-//   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta,skip-coinbase},
-//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta,skip-coinbase},
-//     deterministic-mvcc-aligned_w{1,2,4,6,8}_{base,delta,skip-coinbase}
+//   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta},
+//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta},
+//     deterministic-mvcc-aligned_w{1,2,4,6,8}_{base,delta}
 //   - operation: read (ReadOnly), write (WriteOnly)
 //   - zipfS: 0.0, 0.5, 1.0, 1.5, 2.0
 //   - numKeys: 1, 1000
@@ -218,7 +216,7 @@ func buildExecutorCases() []executorCase {
 		deterministic := executorCase{name: fmt.Sprintf("deterministic-mvcc_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		deterministicTimeAligned := executorCase{name: fmt.Sprintf("deterministic-mvcc-aligned_base_w%d", workers), executorType: executorTypeDeterministicMVCCAligned, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		// BlockSTM accepts both Base and Delta txn states (see
-		// doc/block_stm_delta_design.md). skip-coinbase is not exposed.
+		// doc/block_stm_delta_design.md).
 		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		blockSTMDelta := executorCase{name: fmt.Sprintf("block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta)
@@ -711,7 +709,6 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 // buildVMConfig returns the vm.Config for the given executor selection.
 func buildVMConfig(cfg Config) vm.Config {
-	txnStateType := normalizeBenchmarkTxnStateType(cfg.TxnStateType)
 	if cfg.NumWorkers == 0 {
 		return vm.Config{} // default serial executor
 	}
@@ -731,15 +728,6 @@ func buildVMConfig(cfg Config) vm.Config {
 	return vm.Config{
 		ParallelExecutionType:    executorFactory,
 		ParallelExecutionWorkers: cfg.NumWorkers,
-		ParallelTxnStateType:     parallel.TxnStateFactoryByType(txnStateType),
+		ParallelTxnStateType:     parallel.TxnStateFactoryByType(cfg.TxnStateType),
 	}
-}
-
-func normalizeBenchmarkTxnStateType(txnStateType string) string {
-	if parallel.NormalizeTxnStateType(txnStateType) != txnStateTypeSkipCoinbase {
-		core.SkipCoinbase = false
-		return txnStateType
-	}
-	core.SkipCoinbase = true
-	return parallel.TxnStateTypeBase
 }

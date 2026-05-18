@@ -25,7 +25,6 @@ import (
 	"github.com/ava-labs/avalanchego/api/metrics"
 	"github.com/ava-labs/avalanchego/database/leveldb"
 	"github.com/ava-labs/avalanchego/database/meterdb"
-	"github.com/ava-labs/avalanchego/graft/coreth/core"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm"
 	"github.com/ava-labs/avalanchego/snow/engine/snowman/block"
 	"github.com/ava-labs/avalanchego/tests"
@@ -42,9 +41,8 @@ import (
 const (
 	cpuProfileFileEnv = "CORETH_CPU_PPROF_FILE"
 
-	parallelTxnStateTypeKey  = "parallel-txn-state-type"
-	baseTxnStateType         = "base"
-	skipCoinbaseTxnStateType = "skip-coinbase"
+	parallelTxnStateTypeKey = "parallel-txn-state-type"
+	baseTxnStateType        = "base"
 )
 
 var (
@@ -98,10 +96,6 @@ var (
 			"parallel-execution-type": "sequential",
 			"parallel-txn-state-type": "delta"
 		}`,
-		"parallel-sequential-skip-coinbase": `{
-			"parallel-execution-type": "sequential",
-			"parallel-txn-state-type": "skip-coinbase"
-		}`,
 		"parallel-sequential-validate-base": `{
 			"parallel-execution-type": "sequential-validate",
 			"parallel-txn-state-type": "base"
@@ -110,10 +104,6 @@ var (
 			"parallel-execution-type": "sequential-validate",
 			"parallel-txn-state-type": "delta"
 		}`,
-		"parallel-sequential-validate-skip-coinbase": `{
-			"parallel-execution-type": "sequential-validate",
-			"parallel-txn-state-type": "skip-coinbase"
-		}`,
 		"parallel-deterministic-mvcc-base": `{
 			"parallel-execution-type": "deterministic-mvcc",
 			"parallel-txn-state-type": "base"
@@ -121,10 +111,6 @@ var (
 		"parallel-deterministic-mvcc-delta": `{
 			"parallel-execution-type": "deterministic-mvcc",
 			"parallel-txn-state-type": "delta"
-		}`,
-		"parallel-deterministic-mvcc-skip-coinbase": `{
-			"parallel-execution-type": "deterministic-mvcc",
-			"parallel-txn-state-type": "skip-coinbase"
 		}`,
 		// BlockSTM accepts both Base and Delta txn states. The delta variant
 		// aggregates BalanceWriteDelta entries through the per-key history;
@@ -240,20 +226,11 @@ func resolvePredefinedConfig(configName string, baseConfig map[string]any) ([]by
 		}
 		maps.Copy(baseConfig, fragment)
 	}
-	normalizeReexecutionConfig(baseConfig)
 	configBytes, err := json.Marshal(baseConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode merged config: %w", err)
 	}
 	return configBytes, nil
-}
-
-func normalizeReexecutionConfig(config map[string]any) {
-	if config[parallelTxnStateTypeKey] != skipCoinbaseTxnStateType {
-		return
-	}
-	core.SkipCoinbase = true
-	config[parallelTxnStateTypeKey] = baseTxnStateType
 }
 
 func main() {

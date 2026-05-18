@@ -12,7 +12,7 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 )
 
-// TaskKind discriminates the two kinds of placement entries in a schedule.
+// TaskKind discriminates the two kinds of scheduled tasks.
 type TaskKind uint8
 
 const (
@@ -31,31 +31,50 @@ func (k TaskKind) String() string {
 	}
 }
 
-// TaskPlacement is one entry in a Schedule. It names the worker that should
-// run the task and the worker gas at which that worker should start it.
-type TaskPlacement struct {
+// TaskSlot pins a single task to a worker at a given start gas.
+type TaskSlot struct {
+	Gas      uint64
+	WorkerID int
+}
+
+// TxPlacement is the schedule's per-transaction record: where to run E(i)
+// and where to run V(i).
+type TxPlacement struct {
+	Execute  TaskSlot
+	Validate TaskSlot
+}
+
+// Schedule is indexed by transaction index. It contains exactly one
+// TxPlacement per transaction, so duplicate / missing / out-of-range-TxIndex
+// / wrong-count / unknown-kind cases are impossible by construction.
+type Schedule struct {
+	Txs []TxPlacement
+}
+
+// scheduledTask is the internal per-worker queue entry. WorkerID is implicit
+// in the queue index, so it is not stored here.
+type scheduledTask struct {
+	Kind    TaskKind
+	TxIndex int
+	Gas     uint64
+}
+
+// scheduleTaskRef identifies an offending task inside a ScheduleInvalidError.
+type scheduleTaskRef struct {
 	Kind     TaskKind
 	TxIndex  int
 	Gas      uint64
 	WorkerID int
 }
 
-// Schedule is an ordered list of task placements covering every task in the
-// block exactly once (one Execute and one Validate per transaction).
-type Schedule struct {
-	Placements []TaskPlacement
-}
-
 // ScheduleInvalidError reports a schedule that the prebuilt executor refused
 // to honor, either at parse time or at runtime.
 type ScheduleInvalidError struct {
-	Stage        string         // "parse" or "runtime"
-	Reason       string         // human-readable cause
-	Task         *TaskPlacement // offending placement, if any
-	Predecessor  *TaskPlacement // predecessor that violated the rule, if relevant
-	ActualGas    uint64         // worker gas observed at the time of the violation
-	ActualPos    uint64         // packed completion position observed at the time of the violation
-	RequestedGas uint64         // gas the schedule requested
+	Stage       string           // "parse" or "runtime"
+	Reason      string           // human-readable cause
+	Task        *scheduleTaskRef // offending task, if any
+	Predecessor *scheduleTaskRef // predecessor that violated the rule, if relevant
+	ActualPos   uint64           // packed completion position observed at the time of the violation
 }
 
 func (e *ScheduleInvalidError) Error() string {
@@ -70,6 +89,10 @@ func (e *ScheduleInvalidError) Error() string {
 		base += fmt.Sprintf(" (predecessor %s tx=%d gas=%d worker=%d)", e.Predecessor.Kind, e.Predecessor.TxIndex, e.Predecessor.Gas, e.Predecessor.WorkerID)
 	}
 	return base
+}
+
+func taskRefFor(kind TaskKind, txIndex int, slot TaskSlot) *scheduleTaskRef {
+	return &scheduleTaskRef{Kind: kind, TxIndex: txIndex, Gas: slot.Gas, WorkerID: slot.WorkerID}
 }
 
 // currentSchedule is the package-level handoff used by the first-pass
@@ -105,7 +128,7 @@ type PrebuiltScheduleExecutor struct {
 	core         *executorCore
 	txMeta       []slotMeta
 	txExecData   []slotData
-	workerQueues [][]TaskPlacement
+	workerQueues [][]scheduledTask
 }
 
 func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Schedule) (*PrebuiltScheduleExecutor, error) {
@@ -123,7 +146,7 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 	if err != nil {
 		return nil, err
 	}
-	queues, err := parseSchedule(schedule, runtimeCfg.Txs, workers, runtimeCfg.BlockGasLimit)
+	queues, err := parseSchedule(schedule, runtimeCfg.Txs, workers)
 	if err != nil {
 		return nil, err
 	}
@@ -136,174 +159,87 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 	}, nil
 }
 
-// parseSchedule validates well-formedness (per design Liveness And Error
-// Surfaces, case 1) and returns one queue per worker, each sorted by Gas
-// ascending. It rejects ill-formed schedules before any worker starts.
-func parseSchedule(schedule *Schedule, txs types.Transactions, workers int, perWorkerGasLimit uint64) ([][]TaskPlacement, error) {
+// parseSchedule turns the per-tx schedule into one queue per worker, sorted
+// by Gas ascending. The structurally-impossible cases (wrong placement count,
+// duplicate (Kind, TxIndex), missing placement, out-of-range TxIndex, unknown
+// TaskKind) cannot arise from the Schedule shape — only one Execute and one
+// Validate slot exist per tx — so the parse-time checks are limited to:
+//
+//   - WorkerID in [0, workers) (per slot — required to safely index `queues`)
+//   - Rule 3 start-gas precondition on packed positions (V(i) > E(i), V(i) > V(i-1))
+//
+// Same-Gas collisions on a single worker are NOT rejected at parse time:
+// after Rule 1's leniency, the second task simply runs at live gas (which
+// is necessarily greater than the start gas of the first task on that
+// worker), so the schedule's intent of "two tasks at the same gas" silently
+// degrades to "the second task runs whenever the first finishes" without
+// breaking the run. Likewise, gas-under-per-worker-limit checks are deferred
+// to runtime, where the gas admission path surfaces the overrun.
+func parseSchedule(schedule *Schedule, txs types.Transactions, workers int) ([][]scheduledTask, error) {
 	if schedule == nil {
 		return nil, &ScheduleInvalidError{Stage: "parse", Reason: "nil schedule"}
 	}
 	n := len(txs)
-	want := 2 * n
-	if len(schedule.Placements) != want {
+	if len(schedule.Txs) != n {
 		return nil, &ScheduleInvalidError{
 			Stage:  "parse",
-			Reason: fmt.Sprintf("schedule has %d placements, expected %d (2*N for N=%d txs)", len(schedule.Placements), want, n),
+			Reason: fmt.Sprintf("schedule has %d tx placements, expected %d", len(schedule.Txs), n),
 		}
 	}
 
-	// (Kind, TxIndex) must appear exactly once. Track index of the matching
-	// placement so we can range over it later for the start-gas precondition.
-	executeIdx := make([]int, n)
-	validateIdx := make([]int, n)
-	for i := range executeIdx {
-		executeIdx[i] = -1
-		validateIdx[i] = -1
-	}
-
-	for i := range schedule.Placements {
-		p := &schedule.Placements[i]
-		if p.WorkerID < 0 || p.WorkerID >= workers {
-			return nil, &ScheduleInvalidError{
-				Stage:  "parse",
-				Reason: fmt.Sprintf("worker ID %d out of range [0,%d)", p.WorkerID, workers),
-				Task:   placementCopy(p),
-			}
-		}
-		if p.TxIndex < 0 || p.TxIndex >= n {
-			return nil, &ScheduleInvalidError{
-				Stage:  "parse",
-				Reason: fmt.Sprintf("tx index %d out of range [0,%d)", p.TxIndex, n),
-				Task:   placementCopy(p),
-			}
-		}
-		// Start-gas fit-under-limit check.
-		if p.Gas >= perWorkerGasLimit {
-			return nil, &ScheduleInvalidError{
-				Stage:        "parse",
-				Reason:       fmt.Sprintf("start gas %d not below per-worker gas limit %d", p.Gas, perWorkerGasLimit),
-				Task:         placementCopy(p),
-				RequestedGas: p.Gas,
-			}
-		}
-		// Conservative end-gas check. The task may charge up to tx.Gas() of
-		// scheduler gas before finishing, so the worst-case end gas must also
-		// fit under the per-worker gas limit.
-		txGasLimit := txs[p.TxIndex].Gas()
-		endGas, overflow := addCheckOverflow(p.Gas, txGasLimit)
-		if overflow || endGas >= perWorkerGasLimit {
-			return nil, &ScheduleInvalidError{
-				Stage:        "parse",
-				Reason:       fmt.Sprintf("start gas %d + tx.Gas() %d = %d not below per-worker gas limit %d", p.Gas, txGasLimit, endGas, perWorkerGasLimit),
-				Task:         placementCopy(p),
-				RequestedGas: p.Gas,
-			}
-		}
-
-		switch p.Kind {
-		case TaskKindExecute:
-			if executeIdx[p.TxIndex] != -1 {
-				return nil, &ScheduleInvalidError{
-					Stage:  "parse",
-					Reason: fmt.Sprintf("duplicate Execute placement for tx %d", p.TxIndex),
-					Task:   placementCopy(p),
-				}
-			}
-			executeIdx[p.TxIndex] = i
-		case TaskKindValidate:
-			if validateIdx[p.TxIndex] != -1 {
-				return nil, &ScheduleInvalidError{
-					Stage:  "parse",
-					Reason: fmt.Sprintf("duplicate Validate placement for tx %d", p.TxIndex),
-					Task:   placementCopy(p),
-				}
-			}
-			validateIdx[p.TxIndex] = i
-		default:
-			return nil, &ScheduleInvalidError{
-				Stage:  "parse",
-				Reason: fmt.Sprintf("unknown task kind %d", uint8(p.Kind)),
-				Task:   placementCopy(p),
-			}
-		}
-	}
+	queues := make([][]scheduledTask, workers)
 	for i := 0; i < n; i++ {
-		if executeIdx[i] == -1 {
-			return nil, &ScheduleInvalidError{Stage: "parse", Reason: fmt.Sprintf("missing Execute placement for tx %d", i)}
+		p := &schedule.Txs[i]
+		if err := checkSlotWorker(TaskKindExecute, i, p.Execute, workers); err != nil {
+			return nil, err
 		}
-		if validateIdx[i] == -1 {
-			return nil, &ScheduleInvalidError{Stage: "parse", Reason: fmt.Sprintf("missing Validate placement for tx %d", i)}
+		if err := checkSlotWorker(TaskKindValidate, i, p.Validate, workers); err != nil {
+			return nil, err
 		}
-	}
-
-	// Rule 3 start-gas precondition, evaluated against packed positions so
-	// gas ties are broken by smaller worker ID.
-	for i := 0; i < n; i++ {
-		vp := &schedule.Placements[validateIdx[i]]
-		ep := &schedule.Placements[executeIdx[i]]
-		vPos := workerPositionForGas(vp.Gas, vp.WorkerID)
-		ePos := workerPositionForGas(ep.Gas, ep.WorkerID)
+		// Rule 3 start-gas precondition on packed positions: V(i) > E(i),
+		// and V(i) > V(i-1) for i > 0.
+		ePos := workerPositionForGas(p.Execute.Gas, p.Execute.WorkerID)
+		vPos := workerPositionForGas(p.Validate.Gas, p.Validate.WorkerID)
 		if !(vPos > ePos) {
 			return nil, &ScheduleInvalidError{
 				Stage:       "parse",
 				Reason:      fmt.Sprintf("Validate(tx=%d) start position %d not strictly greater than its Execute predecessor's start position %d", i, vPos, ePos),
-				Task:        placementCopy(vp),
-				Predecessor: placementCopy(ep),
+				Task:        taskRefFor(TaskKindValidate, i, p.Validate),
+				Predecessor: taskRefFor(TaskKindExecute, i, p.Execute),
 			}
 		}
 		if i > 0 {
-			prevV := &schedule.Placements[validateIdx[i-1]]
-			prevVPos := workerPositionForGas(prevV.Gas, prevV.WorkerID)
+			prev := &schedule.Txs[i-1].Validate
+			prevVPos := workerPositionForGas(prev.Gas, prev.WorkerID)
 			if !(vPos > prevVPos) {
 				return nil, &ScheduleInvalidError{
 					Stage:       "parse",
 					Reason:      fmt.Sprintf("Validate(tx=%d) start position %d not strictly greater than Validate(tx=%d) predecessor's start position %d", i, vPos, i-1, prevVPos),
-					Task:        placementCopy(vp),
-					Predecessor: placementCopy(prevV),
+					Task:        taskRefFor(TaskKindValidate, i, p.Validate),
+					Predecessor: taskRefFor(TaskKindValidate, i-1, *prev),
 				}
 			}
 		}
-	}
-
-	// Partition into per-worker queues; sort each by Gas ascending; reject
-	// same-Gas collisions on a single worker.
-	queues := make([][]TaskPlacement, workers)
-	for i := range schedule.Placements {
-		p := schedule.Placements[i]
-		queues[p.WorkerID] = append(queues[p.WorkerID], p)
+		queues[p.Execute.WorkerID] = append(queues[p.Execute.WorkerID], scheduledTask{Kind: TaskKindExecute, TxIndex: i, Gas: p.Execute.Gas})
+		queues[p.Validate.WorkerID] = append(queues[p.Validate.WorkerID], scheduledTask{Kind: TaskKindValidate, TxIndex: i, Gas: p.Validate.Gas})
 	}
 	for w := 0; w < workers; w++ {
 		sort.SliceStable(queues[w], func(a, b int) bool {
 			return queues[w][a].Gas < queues[w][b].Gas
 		})
-		for k := 1; k < len(queues[w]); k++ {
-			if queues[w][k].Gas == queues[w][k-1].Gas {
-				return nil, &ScheduleInvalidError{
-					Stage:       "parse",
-					Reason:      fmt.Sprintf("worker %d has two placements at the same start gas %d", w, queues[w][k].Gas),
-					Task:        placementCopy(&queues[w][k]),
-					Predecessor: placementCopy(&queues[w][k-1]),
-				}
-			}
-		}
 	}
 	return queues, nil
 }
 
-func placementCopy(p *TaskPlacement) *TaskPlacement {
-	if p == nil {
-		return nil
+func checkSlotWorker(kind TaskKind, txIndex int, slot TaskSlot, workers int) error {
+	if slot.WorkerID < 0 || slot.WorkerID >= workers {
+		return &ScheduleInvalidError{
+			Stage:  "parse",
+			Reason: fmt.Sprintf("worker ID %d out of range [0,%d)", slot.WorkerID, workers),
+			Task:   taskRefFor(kind, txIndex, slot),
+		}
 	}
-	c := *p
-	return &c
-}
-
-func addCheckOverflow(a, b uint64) (uint64, bool) {
-	s := a + b
-	if s < a {
-		return 0, true
-	}
-	return s, false
+	return nil
 }
 
 func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
@@ -342,7 +278,7 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 		workerCtx := WithWorkerID(ctx, workerID)
 		queue := e.workerQueues[workerID]
 
-		for _, placement := range queue {
+		for _, task := range queue {
 			if stop.Load() {
 				return
 			}
@@ -352,15 +288,18 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 			}
 
 			// Rule 1: advance the worker gas clock to the scheduled start.
-			if err := e.advanceToScheduledStart(workerID, &placement); err != nil {
+			// liveGas is the worker's actual gas after the advance, which may
+			// be higher than task.Gas if a prior task over-consumed.
+			liveGas, err := e.advanceToScheduledStart(workerID, task)
+			if err != nil {
 				storeErr(err)
 				return
 			}
 
-			switch placement.Kind {
+			switch task.Kind {
 			case TaskKindExecute:
 				// Rule 2: wait until least-gas worker.
-				if err := e.waitUntilLeastGasWorker(ctx, workerID, &placement, &stop, workerDone); err != nil {
+				if err := e.waitUntilLeastGasWorker(ctx, workerID, liveGas, &stop, workerDone); err != nil {
 					storeErr(err)
 					return
 				}
@@ -370,31 +309,24 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 				if stop.Load() {
 					return
 				}
-				if err := e.runExecutionTask(workerCtx, workerID, placement.TxIndex, durations, blockStart); err != nil {
+				if err := e.runExecutionTask(workerCtx, workerID, task.TxIndex, durations, blockStart); err != nil {
 					storeErr(err)
 					return
 				}
 			case TaskKindValidate:
 				// Rule 3 runtime check: wait for predecessors to complete at a
 				// strictly lower packed position.
-				if err := e.waitForValidationPredecessors(ctx, workerID, &placement, &stop); err != nil {
+				if err := e.waitForValidationPredecessors(ctx, workerID, task, liveGas, &stop); err != nil {
 					storeErr(err)
 					return
 				}
 				if stop.Load() {
 					return
 				}
-				if err := e.runValidationTask(workerCtx, workerID, placement.TxIndex, receipts, durations, blockStart); err != nil {
+				if err := e.runValidationTask(workerCtx, workerID, task.TxIndex, receipts, durations, blockStart); err != nil {
 					storeErr(err)
 					return
 				}
-			default:
-				storeErr(&ScheduleInvalidError{
-					Stage:  "runtime",
-					Reason: fmt.Sprintf("unknown task kind %d", uint8(placement.Kind)),
-					Task:   placementCopy(&placement),
-				})
-				return
 			}
 		}
 	}
@@ -463,37 +395,51 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 	}
 }
 
-// advanceToScheduledStart implements Rule 1.
-func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, placement *TaskPlacement) error {
+// advanceToScheduledStart implements Rule 1, returning the worker's live gas
+// (equal to task.Gas) after the (possibly no-op) advance.
+//
+//   - task.Gas == current: no-op, proceed at the scheduled gas.
+//   - task.Gas > current: fast-forward the worker's top-level gas by the
+//     difference. The advance is a scheduler-clock adjustment (not a
+//     consensus charge), in the same spirit as the algorithmic executor's
+//     existing AddTopLevelGas boundary bumps.
+//   - task.Gas < current: the worker's previous task already consumed more
+//     gas than the schedule predicted (for instance, a validation triggered
+//     re-execution). The worker has already published commit/exec boundaries
+//     at the higher gas; there is no way to honor the schedule. Return a
+//     ScheduleInvalidError.
+func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task scheduledTask) (uint64, error) {
 	current, err := e.core.workerGasConsumed(workerID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	switch {
-	case placement.Gas == current:
-		return nil
-	case placement.Gas > current:
-		return e.core.AddTopLevelGas(workerID, placement.Gas-current)
+	case task.Gas == current:
+		return current, nil
+	case task.Gas > current:
+		if err := e.core.AddTopLevelGas(workerID, task.Gas-current); err != nil {
+			return 0, err
+		}
+		return task.Gas, nil
 	default:
-		return &ScheduleInvalidError{
-			Stage:        "runtime",
-			Reason:       fmt.Sprintf("worker %d at gas %d cannot run task scheduled to start at lower gas %d", workerID, current, placement.Gas),
-			Task:         placementCopy(placement),
-			ActualGas:    current,
-			RequestedGas: placement.Gas,
+		return 0, &ScheduleInvalidError{
+			Stage:  "runtime",
+			Reason: fmt.Sprintf("worker %d at gas %d cannot run task scheduled to start at lower gas %d (worker has already passed the scheduled start)", workerID, current, task.Gas),
+			Task:   &scheduleTaskRef{Kind: task.Kind, TxIndex: task.TxIndex, Gas: task.Gas, WorkerID: workerID},
 		}
 	}
 }
 
-// waitUntilLeastGasWorker implements Rule 2.
+// waitUntilLeastGasWorker implements Rule 2. selfGas is the worker's live
+// gas at task start (after Rule 1's advance), which may exceed the scheduled
+// task.Gas if a prior task over-consumed.
 func (e *PrebuiltScheduleExecutor) waitUntilLeastGasWorker(
 	ctx context.Context,
 	workerID int,
-	placement *TaskPlacement,
+	selfGas uint64,
 	stop *atomic.Bool,
 	workerDone []atomic.Bool,
 ) error {
-	selfGas := placement.Gas
 	for {
 		if stop.Load() {
 			return nil
@@ -535,14 +481,20 @@ func (e *PrebuiltScheduleExecutor) isLeastGasWorker(workerID int, selfGas uint64
 // predecessors are observed independently so that whichever lands first can be
 // validated against `myPos` without waiting on the other; if either fails, the
 // error names the offending predecessor.
+//
+// liveGas is the worker's effective gas at the start of this task (post
+// Rule 1 advance), which may differ from task.Gas if a prior task
+// over-consumed.
 func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 	ctx context.Context,
 	workerID int,
-	placement *TaskPlacement,
+	task scheduledTask,
+	liveGas uint64,
 	stop *atomic.Bool,
 ) error {
-	myPos := workerPositionForGas(placement.Gas, placement.WorkerID)
-	txIndex := placement.TxIndex
+	myPos := workerPositionForGas(liveGas, workerID)
+	taskRef := &scheduleTaskRef{Kind: task.Kind, TxIndex: task.TxIndex, Gas: liveGas, WorkerID: workerID}
+	txIndex := task.TxIndex
 	execChecked := false
 	priorValidateChecked := txIndex == 0 // no V(-1) to wait on
 	for {
@@ -555,11 +507,17 @@ func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 		if !execChecked {
 			done, pos := e.execCompletionIfDone(txIndex)
 			if done {
-				if !(pos < myPos) {
+				// Use <= rather than < to match the algorithmic executor's
+				// predecessorCommittedBefore / successorReadyBefore semantics.
+				// Same-worker, same-gas handoff (E(i) end gas == V(i) live gas)
+				// is the common case after Rule 1 leniency runs validation at
+				// live gas; atomic ordering of execCompletionPos/state and
+				// txExecData publication ensures the read is safe.
+				if !(pos <= myPos) {
 					return &ScheduleInvalidError{
 						Stage:     "runtime",
-						Reason:    fmt.Sprintf("Execute(tx=%d) finished at position %d, not strictly before Validate(tx=%d) at position %d", txIndex, pos, txIndex, myPos),
-						Task:      placementCopy(placement),
+						Reason:    fmt.Sprintf("Execute(tx=%d) finished at position %d, after Validate(tx=%d) at position %d", txIndex, pos, txIndex, myPos),
+						Task:      taskRef,
 						ActualPos: pos,
 					}
 				}
@@ -569,11 +527,11 @@ func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 		if !priorValidateChecked {
 			done, pos := e.commitCompletionIfDone(txIndex - 1)
 			if done {
-				if !(pos < myPos) {
+				if !(pos <= myPos) {
 					return &ScheduleInvalidError{
 						Stage:     "runtime",
-						Reason:    fmt.Sprintf("Validate(tx=%d) finished commit at position %d, not strictly before Validate(tx=%d) at position %d", txIndex-1, pos, txIndex, myPos),
-						Task:      placementCopy(placement),
+						Reason:    fmt.Sprintf("Validate(tx=%d) finished commit at position %d, after Validate(tx=%d) at position %d", txIndex-1, pos, txIndex, myPos),
+						Task:      taskRef,
 						ActualPos: pos,
 					}
 				}

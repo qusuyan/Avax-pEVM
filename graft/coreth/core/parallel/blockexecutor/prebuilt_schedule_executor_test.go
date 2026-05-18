@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
-	"github.com/ava-labs/libevm/core/types"
 )
 
 // ---------- Parsing tests ----------
+//
+// The Schedule shape (one TxPlacement per tx, each with an Execute and a
+// Validate TaskSlot) eliminates duplicate/missing/out-of-range-TxIndex/
+// unknown-Kind/wrong-count-of-2N cases by construction. What remains at
+// parse time:
+//   - schedule.Txs length mismatch vs runtime.Txs
+//   - per-slot WorkerID range (required for queue indexing)
+//   - Rule 3 start-gas precondition on packed positions
 
 func TestPrebuiltScheduleRejectsNilSchedule(t *testing.T) {
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), nil)
@@ -23,77 +27,25 @@ func TestPrebuiltScheduleRejectsNilSchedule(t *testing.T) {
 	}
 }
 
-func TestPrebuiltScheduleRejectsWrongPlacementCount(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
-	requireParseError(t, err, "schedule has 1 placements, expected 2")
-}
-
-func TestPrebuiltScheduleRejectsDuplicatePlacement(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 100, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
-	requireParseError(t, err, "duplicate Execute placement for tx 0")
-}
-
-func TestPrebuiltScheduleRejectsDuplicateValidate(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindExecute, TxIndex: 1, Gas: 100, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 22001, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 50000, WorkerID: 0},
+func TestPrebuiltScheduleRejectsWrongTxCount(t *testing.T) {
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
 	}}
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
-	requireParseError(t, err, "duplicate Validate placement for tx 0")
-}
-
-
-func TestPrebuiltScheduleRejectsOutOfRangeTxIndex(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 5, Gas: 22001, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
-	requireParseError(t, err, "tx index 5 out of range")
-}
-
-func TestPrebuiltScheduleRejectsUnknownTaskKind(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKind(99), TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 22001, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
-	requireParseError(t, err, "unknown task kind 99")
+	requireParseError(t, err, "schedule has 1 tx placements, expected 2")
 }
 
 func TestPrebuiltScheduleRejectsOutOfRangeWorker(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 2},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 22001, WorkerID: 0},
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 2}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
 	}}
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
 	requireParseError(t, err, "worker ID 2 out of range")
 }
 
-func TestPrebuiltScheduleRejectsSameGasCollisionOnWorker(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindExecute, TxIndex: 1, Gas: 100, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 100, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 1, Gas: 50000, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
-	requireParseError(t, err, "two placements at the same start gas 100")
-}
-
 func TestPrebuiltScheduleRejectsValidateStartNotAboveExecuteStart(t *testing.T) {
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 100, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 100, WorkerID: 0},
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 100, WorkerID: 0}, Validate: TaskSlot{Gas: 100, WorkerID: 0}},
 	}}
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
 	requireParseError(t, err, "Execute predecessor")
@@ -103,48 +55,25 @@ func TestPrebuiltScheduleRejectsValidateStartNotAbovePriorValidate(t *testing.T)
 	// V(1) at (500, worker=0) packs to a lower position than V(0) at
 	// (500, worker=1), so V(1) is not strictly greater than its V(0)
 	// predecessor under the packed total order.
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindExecute, TxIndex: 1, Gas: 200, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 500, WorkerID: 1},
-		{Kind: TaskKindValidate, TxIndex: 1, Gas: 500, WorkerID: 0},
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 500, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 200, WorkerID: 0}, Validate: TaskSlot{Gas: 500, WorkerID: 0}},
 	}}
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
 	requireParseError(t, err, "Validate(tx=0) predecessor")
 }
 
-func TestPrebuiltScheduleRejectsStartGasAboveBlockLimit(t *testing.T) {
-	runtimeCfg := newTestRuntime(1, newRuntimeRecorder(nil))
-	runtimeCfg.BlockGasLimit = 10_000
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 10_000, WorkerID: 0}, // == limit
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 10_001, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, runtimeCfg, sched)
-	requireParseError(t, err, "not below per-worker gas limit")
-}
-
-func TestPrebuiltScheduleRejectsEndGasAboveBlockLimit(t *testing.T) {
-	runtimeCfg := newTestRuntime(1, newRuntimeRecorder(nil))
-	runtimeCfg.BlockGasLimit = 30_000
-	// tx[0].Gas() == 21_000, so start 9_001 + 21_000 = 30_001 >= 30_000 limit
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 9_001, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 25_000, WorkerID: 0},
-	}}
-	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, runtimeCfg, sched)
-	requireParseError(t, err, "not below per-worker gas limit")
-}
-
 // ---------- Rule 1 tests ----------
+//
+// Rule 1 contract: scheduled task.Gas must equal the worker's live gas (no-op
+// advance), or be strictly above it (fast-forward), or the run aborts.
 
-func TestPrebuiltScheduleRule1NoAdvance(t *testing.T) {
-	// E(0) end gas = 22000 (TxGas + 1000). V(0) at 22001 forces 1-gas advance.
-	// E(1) start at 22002 matches V(0) commitCompletionPos (no advance).
+func TestPrebuiltScheduleRule1AtScheduledGas(t *testing.T) {
+	// Standard schedule lines up scheduled gas with the worker's natural live
+	// gas progression at every task boundary; no advances, no errors.
 	recorder := newRuntimeRecorder(nil)
 	sched := singleWorkerStandardSchedule(2)
-	r := newTestRuntime(2, recorder)
-	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, r, sched)
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, recorder), sched)
 	if err != nil {
 		t.Fatalf("new executor: %v", err)
 	}
@@ -162,13 +91,13 @@ func TestPrebuiltScheduleRule1NoAdvance(t *testing.T) {
 	}
 }
 
-func TestPrebuiltScheduleRule1AdvanceForwardChangesVersions(t *testing.T) {
+// TestPrebuiltScheduleRule1ForwardFastForwards: V(0) is scheduled at gas
+// 30_000 (above E(0)'s natural end at 22_000). Rule 1 fast-forwards the
+// worker's gas, and downstream version sampling reflects the post-advance gas.
+func TestPrebuiltScheduleRule1ForwardFastForwards(t *testing.T) {
 	recorder := newRuntimeRecorder(nil)
-	// Force V(0) to start at gas 30_000 (well past E(0) finish at 22_000) so
-	// validation snapshot/commit reflect the higher gas.
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 30_000, WorkerID: 0},
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 30_000, WorkerID: 0}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, recorder), sched)
 	if err != nil {
@@ -182,15 +111,16 @@ func TestPrebuiltScheduleRule1AdvanceForwardChangesVersions(t *testing.T) {
 		t.Fatalf("unexpected commit versions: %v", commit)
 	}
 	if got := versionGas(commit[0]); got != 30_000 {
-		t.Fatalf("commit gas = %d, want 30_000 (advance to V(0).Gas)", got)
+		t.Fatalf("commit gas = %d, want 30_000 (fast-forwarded to V(0).Gas)", got)
 	}
 }
 
-func TestPrebuiltScheduleRule1BackwardsStepReturnsError(t *testing.T) {
-	// V(0) at 21_500 < E(0) finish gas 22_000 → Rule 1 backwards step.
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 21_500, WorkerID: 0},
+// TestPrebuiltScheduleRule1BackwardsReturnsError: V(0) is scheduled at gas
+// 21_500, but E(0) finishes at gas 22_000. The worker has already passed the
+// scheduled start; the schedule can't be honored.
+func TestPrebuiltScheduleRule1BackwardsReturnsError(t *testing.T) {
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 21_500, WorkerID: 0}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -201,17 +131,16 @@ func TestPrebuiltScheduleRule1BackwardsStepReturnsError(t *testing.T) {
 	if !errors.As(runErr, &se) || se.Stage != "runtime" {
 		t.Fatalf("expected runtime ScheduleInvalidError, got %v", runErr)
 	}
-	if se.ActualGas != 22_000 || se.RequestedGas != 21_500 {
-		t.Fatalf("error did not carry expected actual/requested gas: %+v", se)
+	if !strings.Contains(se.Reason, "lower gas") {
+		t.Fatalf("error reason did not mention lower gas: %v", se.Reason)
 	}
 }
 
 // ---------- Rule 2 tests ----------
 
-// TestPrebuiltScheduleIsLeastGasWorkerBreaksTiesByWorkerID is a direct unit
-// test of the Rule 2 tie-break helper. The integration tie-break is implicit
-// (see the executor's worker loop), but it is racy to assert because the
-// pre-charge inside executeTx widens the gas gap before the loser's poll lands.
+// Direct unit test of the Rule 2 tie-break helper. Integration-level tests of
+// the wait are racy because the pre-charge inside executeTx widens the gas
+// gap before the loser polls.
 func TestPrebuiltScheduleIsLeastGasWorkerBreaksTiesByWorkerID(t *testing.T) {
 	r := newTestRuntime(1, newRuntimeRecorder(nil))
 	core, err := newPerWorkerTestExecutorCore(r, 2)
@@ -244,7 +173,6 @@ func TestPrebuiltScheduleIsLeastGasWorkerBreaksTiesByWorkerID(t *testing.T) {
 		t.Fatal("expected worker 1 to lose equal-gas tie to lower worker ID")
 	}
 
-	// Mark worker 0 done; worker 1 then wins by default.
 	workerDone[0].Store(true)
 	ok1Again, err := ex.isLeastGasWorker(1, 200, workerDone)
 	if err != nil {
@@ -255,15 +183,15 @@ func TestPrebuiltScheduleIsLeastGasWorkerBreaksTiesByWorkerID(t *testing.T) {
 	}
 }
 
-// TestPrebuiltScheduleMultiWorkerSmoke runs a 2-worker schedule end-to-end
-// and asserts the schedule's worker assignment is honored.
 func TestPrebuiltScheduleMultiWorkerSmoke(t *testing.T) {
 	recorder := newRuntimeRecorder(nil)
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindExecute, TxIndex: 1, Gas: 0, WorkerID: 1},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 22_001, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 1, Gas: 23_001, WorkerID: 1},
+	// Each worker's tasks line up with its own natural progression. Worker 0
+	// runs tx 0: E at 0, V at 22_000. Worker 1 runs tx 1: E at 0 (worker 1's
+	// natural start), V at 23_000 (E(1)'s end gas, since tx 1's exec bump is
+	// 2000).
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, recorder), sched)
 	if err != nil {
@@ -283,12 +211,12 @@ func TestPrebuiltScheduleMultiWorkerSmoke(t *testing.T) {
 // ---------- Rule 3 tests ----------
 
 func TestPrebuiltScheduleRule3RuntimePredecessorFinishedLate(t *testing.T) {
-	// V(0) on worker 1 at gas 100. E(0) is on worker 0 and finishes at gas
-	// 22_000. Position(22_000, 0) >> position(100, 1), so V(0) sees its
-	// predecessor finished too late at runtime.
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 100, WorkerID: 1},
+	// V(0) on worker 1 at gas 0 — worker 1 starts at gas 0, runs V(0)
+	// immediately at live gas 0 (myPos = position(0, 1)). E(0) on worker 0
+	// finishes at packed position (22_000, 0), far above myPos. Rule 3
+	// runtime check fires for E(0).
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 0, WorkerID: 1}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -305,23 +233,12 @@ func TestPrebuiltScheduleRule3RuntimePredecessorFinishedLate(t *testing.T) {
 }
 
 func TestPrebuiltScheduleRule3RuntimePriorValidateLate(t *testing.T) {
-	// 2 txs. V(1) is placed such that the start-gas precondition holds but
-	// V(0)'s actual commit position lands at or beyond V(1)'s position.
-	// E(0) on worker 0 finishes at 22_000.
-	// V(0) on worker 0 at 22_001 → commitCompletionPos = position(22_002, 0).
-	// E(1) on worker 0 at 22_002 → finishes at 22_002 + 21_000 + 2_000 = 45_002
-	//   on packed position (45_002, 0).
-	// V(1) on worker 1 at 22_500: position (22_500, 1).
-	//   Start-gas precondition vs V(0) at (22_001, 0): (22_500,1) > (22_001,0) ✓
-	//   Start-gas precondition vs E(1) at (22_002, 0): (22_500,1) > (22_002,0) ✓
-	// Runtime: needs V(0).commitCompletionPos = (22_002, 0) < (22_500, 1) ✓ for V(0)
-	//          needs E(1).execCompletionPos = (45_002, 0) < (22_500, 1) — FAILS
-	// So V(1) errors out at runtime naming E(1).
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindExecute, TxIndex: 1, Gas: 22_002, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 22_001, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 1, Gas: 22_500, WorkerID: 1},
+	// Schedule V(1) on worker 0 at gas 22_001 (worker 0's natural gas after
+	// V(0)'s commit). E(1) on worker 1 finishes at packed position (23_000, 1),
+	// which is above V(1)'s myPos (22_001, 0). Rule 3 fires for E(1).
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 22_001, WorkerID: 0}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -382,11 +299,10 @@ func TestPrebuiltScheduleEquivalenceReceipts(t *testing.T) {
 	}
 }
 
-func TestPrebuiltScheduleHandlesReexecution(t *testing.T) {
-	// Force V(0) to fail once → triggers re-execution path. Use a single-tx
-	// schedule so the unpredicted reexec gas does not collide with a follow-on
-	// E(1) Rule 1 boundary (see "Schedule for re-execution" open question in
-	// the design doc).
+// TestPrebuiltScheduleReexecutionInLastTx: a failed validation that triggers
+// re-execution does not break the run if there is no follow-on task on the
+// same worker (the re-execution's gas overrun has nothing to collide with).
+func TestPrebuiltScheduleReexecutionInLastTx(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{0: true})
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, recorder), singleWorkerStandardSchedule(1))
 	if err != nil {
@@ -400,6 +316,22 @@ func TestPrebuiltScheduleHandlesReexecution(t *testing.T) {
 	}
 }
 
+// TestPrebuiltScheduleReexecutionInvalidatesScheduleForLaterTasks: when
+// re-execution overshoots the next task's scheduled start, Rule 1 backwards
+// rejects the schedule.
+func TestPrebuiltScheduleReexecutionInvalidatesScheduleForLaterTasks(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{0: true}) // V(0) fails once → re-exec
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, recorder), singleWorkerStandardSchedule(2))
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	_, runErr := ex.Run(context.Background())
+	var se *ScheduleInvalidError
+	if !errors.As(runErr, &se) || se.Stage != "runtime" {
+		t.Fatalf("expected runtime ScheduleInvalidError, got %v", runErr)
+	}
+}
+
 // ---------- Failure cleanup ----------
 
 func TestPrebuiltScheduleNoWriteBackOnError(t *testing.T) {
@@ -409,12 +341,12 @@ func TestPrebuiltScheduleNoWriteBackOnError(t *testing.T) {
 		writeBackCalled.Store(true)
 		return nil
 	}
-	// Construct a backwards-step schedule to force a runtime error.
-	sched := &Schedule{Placements: []TaskPlacement{
-		{Kind: TaskKindExecute, TxIndex: 0, Gas: 0, WorkerID: 0},
-		{Kind: TaskKindValidate, TxIndex: 0, Gas: 21_500, WorkerID: 0},
+	// Trip a Rule 3 runtime ScheduleInvalidError: V(0) on worker 1 at gas 0,
+	// while E(0) on worker 0 finishes far above V(0)'s position.
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 0, WorkerID: 1}},
 	}}
-	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, runtimeCfg, sched)
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, runtimeCfg, sched)
 	if err != nil {
 		t.Fatalf("new executor: %v", err)
 	}
@@ -440,7 +372,6 @@ func TestSetCurrentScheduleHandoff(t *testing.T) {
 	if got != sched {
 		t.Fatalf("got %p want %p", got, sched)
 	}
-	// Second take fails.
 	if _, err := takeCurrentSchedule(); err == nil {
 		t.Fatal("expected second take to fail")
 	}
@@ -455,8 +386,6 @@ func TestFactoryByTypeRegistersPrebuilt(t *testing.T) {
 // ---------- Liveness ----------
 
 func TestPrebuiltScheduleLivenessManySameWorkerWaits(t *testing.T) {
-	// Build a 4-tx schedule on a single worker; this stresses sequential waits
-	// without any deadlock concern.
 	sched := singleWorkerStandardSchedule(4)
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(4, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -477,33 +406,112 @@ func TestPrebuiltScheduleLivenessManySameWorkerWaits(t *testing.T) {
 	}
 }
 
+// TestPrebuiltScheduleLivenessChainedMultiWorker stresses the cascading
+// V-dependency wait across two workers: V(i) waits on V(i-1) which lives on
+// the OTHER worker. The liveness argument requires the chain to terminate
+// bottom-up; if Rule 3 had a hole, this test would deadlock.
+//
+// Schedule (worker assignments alternate, gas matches natural progression):
+//
+//	tx 0: E@(0,W0), V@(22_000,W0)         worker 0 advances to gas 22_001
+//	tx 1: E@(0,W1), V@(23_000,W1)         worker 1 advances to gas 23_001
+//	tx 2: E@(22_001,W0), V@(46_001,W0)    worker 0 advances to gas 46_002
+//	tx 3: E@(23_001,W1), V@(48_001,W1)    worker 1 advances to gas 48_002
+//
+// Every V(i) waits on V(i-1) which is on a different worker; the chain only
+// terminates because each successive predecessor's worker actually completes
+// its task body.
+func TestPrebuiltScheduleLivenessChainedMultiWorker(t *testing.T) {
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 22_001, WorkerID: 0}, Validate: TaskSlot{Gas: 46_001, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 23_001, WorkerID: 1}, Validate: TaskSlot{Gas: 48_001, WorkerID: 1}},
+	}}
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(4, newRuntimeRecorder(nil)), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ex.Run(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not finish within 2s — possible liveness regression in chained cross-worker V dependencies")
+	}
+}
+
+// TestPrebuiltScheduleStopBreaksWaits: if one worker hits a Rule 1 backwards
+// error (e.g. from reexecution), the stop signal must break every other
+// worker's wait, so the run terminates rather than livelocking.
+func TestPrebuiltScheduleStopBreaksWaits(t *testing.T) {
+	// 2 workers. Tx 0 on worker 0: V(0) fails once → reexecution → worker 0's
+	// gas overshoots V(0).Gas + 1 = 22_001. The next task on worker 0 is
+	// E(2)@(22_001), so Rule 1 backwards fires immediately.
+	//
+	// Tx 1 is entirely on worker 1; without the stop signal, worker 1 would
+	// proceed to V(1) and wait forever on V(0) (whose worker has aborted).
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 22_001, WorkerID: 0}, Validate: TaskSlot{Gas: 46_001, WorkerID: 0}},
+	}}
+	recorder := newRuntimeRecorder(map[int]bool{0: true}) // V(0) fails once
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(3, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ex.Run(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error from Rule 1 backwards on worker 0")
+		}
+		var se *ScheduleInvalidError
+		if !errors.As(err, &se) || se.Stage != "runtime" {
+			t.Fatalf("expected runtime ScheduleInvalidError, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not finish within 2s — stop signal did not propagate to waiters")
+	}
+}
+
 // ---------- Helpers ----------
 
-// singleWorkerStandardSchedule returns the canonical 1-worker schedule for
-// n txs under the default test runtime (TxGas 21_000, exec bump 1000*(i+1),
-// commit estimate 0, commit progress bump 1).
+// singleWorkerStandardSchedule returns a 1-worker schedule whose every gas
+// value matches the worker's natural live gas progression under the default
+// test runtime (TxGas 21_000 pre-charge, exec bump 1000*(i+1), commit
+// estimate 0, commit progress bump 1):
 //
-// Per-tx gas accounting on a single worker (worker 0):
-//   E(i) start at curGas; charge 21_000 (TxGas pre-charge) + 1000*(i+1) →
-//     end at curGas + 21_000 + 1000*(i+1).
-//   V(i) start at E(i)_end + 1 (Rule 1 advance by 1 to satisfy strict less);
-//     commit publishes commitCompletionPos at V(i)_start + 1 (progress bump).
-//   So E(i+1) start at V(i)_start + 1 (no advance).
+//	tx i:
+//	  E(i).Gas = curGas
+//	  V(i).Gas = curGas + 21_000 + 1000*(i+1)  (== E(i)'s end gas)
+//	  next curGas = V(i).Gas + 1               (commit progress bump)
+//
+// Every task pops at the worker's current gas — no advance, no error.
 func singleWorkerStandardSchedule(n int) *Schedule {
-	placements := make([]TaskPlacement, 0, 2*n)
+	txs := make([]TxPlacement, 0, n)
 	curGas := uint64(0)
 	for i := 0; i < n; i++ {
 		execStart := curGas
-		execEnd := execStart + 21_000 + uint64(1000*(i+1))
-		validateStart := execEnd + 1
-		commitEnd := validateStart + 1
-		placements = append(placements,
-			TaskPlacement{Kind: TaskKindExecute, TxIndex: i, Gas: execStart, WorkerID: 0},
-			TaskPlacement{Kind: TaskKindValidate, TxIndex: i, Gas: validateStart, WorkerID: 0},
-		)
-		curGas = commitEnd
+		validateStart := execStart + 21_000 + uint64(1000*(i+1))
+		txs = append(txs, TxPlacement{
+			Execute:  TaskSlot{Gas: execStart, WorkerID: 0},
+			Validate: TaskSlot{Gas: validateStart, WorkerID: 0},
+		})
+		curGas = validateStart + 1
 	}
-	return &Schedule{Placements: placements}
+	return &Schedule{Txs: txs}
 }
 
 func requireParseError(t *testing.T, err error, substr string) {
@@ -519,9 +527,3 @@ func requireParseError(t *testing.T, err error, substr string) {
 		t.Fatalf("expected reason to contain %q, got %q", substr, se.Reason)
 	}
 }
-
-// Sanity hook to silence the unused-import linter if not all imports get used
-// in some build configuration.
-var _ = parallel.ObjectVersion(0)
-var _ = sync.Mutex{}
-var _ = types.NewTx

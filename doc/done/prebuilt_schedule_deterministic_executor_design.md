@@ -2,7 +2,7 @@
 
 ## Status
 
-Draft. This document specifies a variant of the deterministic executor described in `doc/done/deterministic_parallel_evm_design.md` that consumes an externally supplied execution schedule instead of computing the schedule online from the transaction list and the live worker gas clocks.
+Implemented. This document specifies a variant of the deterministic executor described in `doc/done/deterministic_parallel_evm_design.md` that consumes an externally supplied execution schedule instead of computing the schedule online from the transaction list and the live worker gas clocks. The implementation lives in `graft/coreth/core/parallel/blockexecutor/prebuilt_schedule_executor.go` (with tests in the sibling `_test.go`) and is wired into the factory registry in `executor.go` as `ExecutorTypeDeterministicMVCCPrebuilt`.
 
 ## Goal
 
@@ -56,18 +56,25 @@ The prebuilt-schedule executor accepts this map as an input instead of producing
 
 ## Schedule Format
 
-A schedule is an ordered list of task placements, one entry per task in the block. For a block with `N` transactions the schedule has exactly `2*N` entries: one execution task and one validation task per transaction.
-
-Each entry is:
+A schedule is indexed by transaction index, with exactly one entry per transaction in the block. Each entry pins the Execute task and the Validate task for that transaction to a worker at a given start gas:
 
 ```text
-TaskPlacement {
-    Kind     TaskKind   // Execute or Validate
-    TxIndex  int        // 0..N-1
+TaskSlot {
     Gas      uint64     // worker gas at which the task should start
     WorkerID int        // worker that owns the task
 }
+
+TxPlacement {
+    Execute  TaskSlot
+    Validate TaskSlot
+}
+
+Schedule {
+    Txs []TxPlacement   // length == N, indexed by tx
+}
 ```
+
+The per-tx shape makes several classes of malformed schedule structurally impossible: there is exactly one Execute and one Validate per transaction, so duplicate / missing / out-of-range-TxIndex / wrong-2*N-count / unknown-Kind cases cannot arise.
 
 The schedule is provided to the executor as a whole; the executor does not stream it incrementally.
 
@@ -75,20 +82,16 @@ For the first implementation, the schedule is supplied through a process-global 
 
 ### Schedule Well-Formedness
 
-Independent of any runtime check, a schedule is well-formed only if:
+The parse-time checks are limited to what is *not* already structurally guaranteed and what the worker loop cannot recover from on its own:
 
-- it contains exactly `2*N` placements for an `N`-transaction block
-- each `(Kind, TxIndex)` pair appears exactly once
-- each `WorkerID` is in `[0, Workers)`
-- `Gas` values are non-negative `uint64`s
-- every placement's start gas is strictly less than the per-worker block gas limit (`runtimeCfg.BlockGasLimit`, as installed in `perWorkerGasAdmission`)
-- for every placement, the largest end gas the task could plausibly reach (start gas plus the transaction's declared `tx.Gas()` limit, plus any boundary bumps the executor charges) is also strictly less than the per-worker gas limit
+- `Schedule.Txs` has the same length as the block's transaction list
+- each `WorkerID` is in `[0, Workers)` — required to safely index the per-worker queue array
+- the Rule 3 start-gas precondition holds on packed positions: `V(i).Pos > E(i).Pos`, and for `i > 0` also `V(i).Pos > V(i-1).Pos`
 
-The first start-gas check is statically decidable from the schedule alone. The second end-gas check is an upper bound and is conservative: if a transaction declares `tx.Gas()` of `G`, then any task that runs that transaction can charge up to `G` of execution-phase scheduler gas before it finishes (the actual scheduler gas charged for write opcodes may be smaller, but never larger than `G`). Adding `G` to the start gas gives an upper bound on the task's end gas, and that upper bound must fit under the per-worker gas limit.
+Everything else is deferred to runtime:
 
-If either check fails, the schedule is rejected at parse time. This makes "the worker ran out of gas mid-task" unreachable for a schedule that passed parsing.
-
-Schedules that satisfy these checks but violate ordering constraints discovered during execution are rejected at runtime, as described below.
+- Gas-budget overruns (a task whose start gas plus its actual gas consumption exceeds the per-worker block gas limit) surface through the existing gas admission path during execution.
+- Same-`Gas` collisions on a single worker are not pre-rejected: after sorting the worker's queue by `Gas`, the second task at the same start gas simply runs at the worker's live gas after the first task finishes (or fails Rule 1's backwards-step check, at which point the run aborts).
 
 ## Algorithm
 
@@ -96,12 +99,12 @@ Schedules that satisfy these checks but violate ordering constraints discovered 
 
 Before starting workers, the executor partitions the schedule into per-worker queues:
 
-1. for each `WorkerID`, collect the placements whose `WorkerID` matches
-2. sort each worker's placements by `Gas` ascending; ties between placements on the same worker are an ill-formed schedule and are rejected immediately
+1. for each `TxPlacement`, append a `(Kind=Execute, TxIndex, Gas)` task to its `Execute.WorkerID`'s queue and a `(Kind=Validate, TxIndex, Gas)` task to its `Validate.WorkerID`'s queue (the worker ID is implicit in the queue index, so the per-worker entry doesn't carry it)
+2. sort each worker's queue by `Gas` ascending (stable sort, to preserve insertion order for ties)
 
 The output is `workers` FIFO queues, one per worker. Each queue is read once, in order, by its owning worker. The queue is logically immutable for the duration of the run.
 
-Within a single worker's queue, `Gas` is strictly increasing — two tasks on the same worker cannot share a start gas, because a worker can only be doing one thing at a time.
+`Gas` is not required to be strictly increasing within a worker's queue. Two tasks with the same `Gas` are kept in their original insertion order; when the second one is popped, the worker's live gas will already be above the schedule's gas (the first task ran in between), and Rule 1's strict backwards check will fire on the second task. The parser does not pre-reject same-`Gas` collisions because the runtime handles them uniformly with any other "schedule's gas value is below the worker's actual progress" case.
 
 ### Worker Loop
 
@@ -164,15 +167,17 @@ This precondition is purely a function of the schedule, so an equivalent check c
 
 **Runtime check on actual completion positions.** Once the precondition holds, the worker still has to ensure each predecessor has actually finished before it touches the per-tx state:
 
-- `E(i).execCompletionPos < workerPositionForGas(gas, workerID)`
-- `V(i-1).commitCompletionPos < workerPositionForGas(gas, workerID)` (only checked for `i > 0`)
+- `E(i).execCompletionPos <= workerPositionForGas(gas, workerID)`
+- `V(i-1).commitCompletionPos <= workerPositionForGas(gas, workerID)` (only checked for `i > 0`)
 
-These are exactly the conditions the algorithmic executor enforces through `predecessorCommittedBefore` and `successorReadyBefore`. The check has two outcomes:
+These match the conditions the algorithmic executor enforces through `predecessorCommittedBefore` and `successorReadyBefore`, both of which use `<=`. The non-strict comparison is what makes same-worker handoff work in practice: when `E(i)` and `V(i)` are on the same worker and `V(i)` is scheduled at `E(i)`'s end gas, the worker's live position at `V(i)`'s start equals `E(i).execCompletionPos` exactly. (Note that the parse-time *precondition* above is still strict — `V(i).Pos > E(i).Pos` on packed positions — because it compares *scheduled start* positions, where a same-worker tie is genuinely degenerate.)
 
-- both predecessors are already done at lower position: the worker proceeds into validate / reexecute-if-needed / commit, identically to today
-- one of the predecessors is *not yet* done: the worker waits, retrying the check, until both are done
+The check has two outcomes:
 
-If either predecessor eventually completes at a position `>=` the worker's, the schedule has placed `V(i)` too early in practice (the predecessor used more gas than the schedule had room for). The worker returns a `ScheduleInvalidError` naming `V(i)`, the predecessor that finished at the wrong position, and the position it actually finished at.
+- both predecessors are already done at lower-or-equal position: the worker proceeds into validate / reexecute-if-needed / commit, identically to today
+- one of the predecessors is *not yet* done: the worker waits, retrying the check, until both are done. The two predecessors are polled independently — whichever one lands first can be validated against `myPos` without waiting on the other
+
+If either predecessor eventually completes at a position `>` the worker's, the schedule has placed `V(i)` too early in practice (the predecessor used more gas than the schedule had room for). The worker returns a `ScheduleInvalidError` naming `V(i)`, the predecessor that finished at the wrong position, and the position it actually finished at.
 
 The runtime body of validate / reexecute / commit is unchanged from the algorithmic executor: validate the read set, re-execute on failure with a fresh tagged snapshot, then commit at `(workerGasAtCommit, txIndex)`.
 
@@ -202,9 +207,13 @@ The schedule's contract is therefore: *if the schedule places `V(i)` at gas `g`,
 
 Three failure modes are possible.
 
-1. **Ill-formed schedule** (missing tasks, duplicate tasks, out-of-range workers, same-`Gas` collisions on one worker, wrong number of placements, a validation placement whose scheduled start gas is not strictly greater than the start gas of its `E(i)` / `V(i-1)` predecessor, or any placement whose start gas — or worst-case end gas — does not fit under the per-worker block gas limit). All of these are pure functions of the schedule and are detected during parsing, before any worker starts. Returned as a `ScheduleInvalidError` from `Run` without executing any tx.
-2. **Local rule violation at runtime** (Rule 1 backwards step, Rule 3 runtime check sees a predecessor that finished too late). Detected by the offending worker at the moment it tries to honor the placement. The worker stores the error via the existing `runErr.CompareAndSwap`/`stop.Store(true)` path, all peers unwind, `Run` returns the error.
-3. **Liveness failure** is ruled out by construction once the schedule passes parsing: Rule 3's start-gas precondition removes the only configuration in which the runtime predecessor wait could halt forever (see *Why The Start-Gas Precondition Is Sufficient For Liveness*), and Rule 2's least-gas wait inherits the same termination argument the algorithmic executor relies on. A schedule that nonetheless wedges the workers (for example, because of a bug elsewhere in the executor) still falls back to the caller's `ctx.Err()` path so `Run` returns the context error rather than hanging indefinitely.
+1. **Ill-formed schedule** caught at parse time: `Schedule.Txs` length mismatch, out-of-range `WorkerID`, or a violation of the Rule 3 start-gas precondition. Returned as a `ScheduleInvalidError` from `Run` without executing any tx.
+2. **Local rule violation at runtime**:
+   - Rule 1 backwards step (worker's live gas exceeds the next task's scheduled start). This includes the cases the parser intentionally defers: same-`Gas` collisions on a worker, gas-budget overruns from a previous task that consumed more than the schedule predicted (notably re-execution), and any other situation where the schedule's gas value is below the worker's actual progress.
+   - Rule 3 runtime check sees a predecessor that finished at a position `>` the worker's.
+   
+   Detected by the offending worker at the moment it tries to honor the placement. The worker stores the error via the existing `runErr.CompareAndSwap`/`stop.Store(true)` path, all peers unwind, `Run` returns the error.
+3. **Liveness failure** is ruled out by construction once the schedule passes parsing: Rule 3's start-gas precondition removes the only configuration in which the runtime predecessor wait could halt forever (see *Why The Start-Gas Precondition Is Sufficient For Liveness*), and Rule 2's least-gas wait inherits the same termination argument the algorithmic executor relies on. The argument also depends on Rule 1's strict backwards-step error: if a worker overshoots its next scheduled task, the resulting `ScheduleInvalidError` sets the global stop flag, which every wait loop polls at the top of each iteration, so no peer waiter is left hanging. A schedule that nonetheless wedges the workers (for example, because of a bug elsewhere in the executor) still falls back to the caller's `ctx.Err()` path so `Run` returns the context error rather than hanging indefinitely.
 
 In all three cases, the executor must not write back any state. The existing path that only calls `writeBack` after every transaction is committed already enforces this.
 
@@ -215,11 +224,11 @@ A new executor type `ExecutorTypeDeterministicMVCCPrebuilt` is registered alongs
 - new factory `NewDeterministicMVCCPrebuiltExecutorFactory` that builds an MVCC runtime and constructs a `PrebuiltScheduleExecutor`
 - new file `prebuilt_schedule_executor.go` containing the per-worker queue partitioning, the worker loop above, and the rule checks
 - shared use of `executorCore`, `slotMeta`, `slotData`, `workerPositionForGas`, `startVersionForWorkerGas`, and `commitVersionForWorkerGas` — these are unchanged
-- a new package-level handoff (e.g. `var currentSchedule atomic.Pointer[Schedule]`) that the factory reads and clears at construction time, until the schedule plumbing is upgraded to flow through `Config`
+- a package-level handoff (`var currentSchedule atomic.Pointer[Schedule]` with `SetCurrentSchedule` setter) that the factory `Swap`-loads back to `nil` at construction time, until the schedule plumbing is upgraded to flow through `Config`
 
 The per-worker queue is a plain slice owned by the worker goroutine; no contention is needed because each entry is only ever read by its owning worker. The cross-worker checks in Rules 2 and 3 read the same `slotMeta` atomics and `executorCore.workerGasConsumed` that the algorithmic executor already reads.
 
-`runExecutionTask` and `runValidationTask` from the algorithmic executor are reused directly. They publish `execCompletionPos` and `commitCompletionPos` exactly as today, which is what Rule 3 reads.
+`runExecutionTask` and `runValidationTask` mirror the algorithmic executor's bodies (same MVCC version sampling, same `execCompletionPos`/`commitCompletionPos` publication, same re-execution path on validation failure). They are copied into `prebuilt_schedule_executor.go` rather than shared, with one intentional difference: the prebuilt versions do *not* restore `state.Store(slotReady)` on intermediate error paths inside `runValidationTask`. In the prebuilt model each task is consumed once from a per-worker FIFO and any error aborts the run via `storeErr`/`stop`, so there is no peer or retry that could observe a half-rolled-back state.
 
 The advance step in Rule 1 calls the existing `executorCore.AddTopLevelGas(workerID, delta)` with `delta = next.Gas - currentGas`. This is the same primitive the algorithmic executor uses for boundary bumps, so it is already understood by the worker gas clock and by all schedulers that consume it.
 
@@ -236,27 +245,31 @@ The two executors are therefore intended to differ only on schedules the algorit
 
 ## Testing
 
-The following are intended to be added in the first implementation:
+The following tests are implemented in `prebuilt_schedule_executor_test.go`:
 
 - parsing
-  - reject schedules with wrong task counts, duplicate entries, out-of-range worker IDs, or same-`Gas` collisions on a single worker
-  - reject schedules where some `V(i)`'s scheduled start gas is not strictly greater than its `E(i)` or `V(i-1)` predecessor's scheduled start gas (the start-gas precondition from Rule 3)
-  - reject schedules where some placement's start gas is `>=` the per-worker gas limit
-  - reject schedules where some placement's start gas plus the corresponding transaction's `tx.Gas()` is `>=` the per-worker gas limit (the conservative end-gas check)
+  - reject schedules with `Schedule.Txs` length not matching the block's transaction count
+  - reject schedules with an out-of-range `WorkerID`
+  - reject schedules where some `V(i)`'s scheduled start position is not strictly greater than its `E(i)` or `V(i-1)` predecessor's scheduled start position under the packed total order (the start-gas precondition from Rule 3)
 - Rule 1
   - schedule with `next.Gas == currentGas`: no advance; outcomes match the algorithmic executor
-  - schedule with `next.Gas > currentGas`: worker gas advances; downstream snapshot/commit versions reflect the higher start
-  - schedule with `next.Gas < currentGas`: `ScheduleInvalidError` naming the task, the actual gas, and the requested gas
+  - schedule with `next.Gas > currentGas`: worker gas fast-forwards; downstream snapshot/commit versions reflect the higher start
+  - schedule with `next.Gas < currentGas`: `ScheduleInvalidError` at runtime, naming the task and the requested gas
 - Rule 2
-  - schedule that requires waiting on a peer: worker correctly idles until least-gas, then runs `E(i)`
-  - schedule that places two `E(i)` tasks "simultaneously" on different workers: each respects the least-gas tie-break
+  - direct unit test of `isLeastGasWorker` for the tie-break-by-`WorkerID` semantics, plus a multi-worker smoke test
 - Rule 3
-  - schedule with `V(i)` whose start gas is strictly greater than both `E(i)` and `V(i-1)` *scheduled start* gas, and where both predecessors also *complete* at strictly lower position: validation runs and commits as today
-  - schedule with `V(i)` whose start gas is `<=` an `E(i)` or `V(i-1)` *scheduled start* gas: `ScheduleInvalidError` at parse time
-  - schedule with `V(i)` whose start gas is strictly greater than both predecessors' *scheduled start* gas but where a predecessor's *actual completion* lands at `>=` `V(i)`'s position: `ScheduleInvalidError` at runtime
-  - liveness: a schedule that satisfies the start-gas precondition but stages many same-worker waits still finishes without context cancellation
+  - schedule with `V(i)` whose start position is strictly greater than both `E(i)` and `V(i-1)` *scheduled start* position, and where both predecessors also *complete* at a position `<= V(i)`'s: validation runs and commits as today
+  - schedule with `V(i)` whose start position is `<=` an `E(i)` or `V(i-1)` *scheduled start* position: `ScheduleInvalidError` at parse time
+  - schedule with `V(i)` whose start position is strictly greater than both predecessors' *scheduled start* position but where a predecessor's *actual completion* lands at `>` `V(i)`'s position: `ScheduleInvalidError` at runtime
+- liveness
+  - many-same-worker waits in a single-worker schedule finishes without context cancellation
+  - chained multi-worker V dependencies (V(i) on worker W and V(i-1) on worker W'≠W) finish — exercises the recursive part of the liveness argument
+  - a Rule 1 backwards error on one worker correctly propagates `stop` to break any peer's Rule 2 / Rule 3 wait
 - equivalence
-  - capture the schedule the algorithmic executor produces (by instrumenting `acquireNextTask`), feed it into the prebuilt executor, and assert identical receipts, gas usage, and final state
+  - run the algorithmic executor and the prebuilt executor on the same block (with a hand-constructed natural-progression schedule) and assert identical per-tx gas-used in the receipts
+- re-execution
+  - validation that fails once and triggers re-execution succeeds when no follow-on task on the same worker would have its scheduled gas overshot
+  - re-execution that overshoots the next task's scheduled gas produces a Rule 1 backwards `ScheduleInvalidError`
 - failure cleanup
   - on any of the above errors, no writeback to the underlying `StateDB` occurs
 
@@ -267,5 +280,5 @@ These are not blocking for the first implementation but should be resolved befor
 - **Schedule plumbing.** The first implementation uses a package-level handoff for the schedule. The cleaner path is a typed field on `Config` (or a new `RunOption`) so multiple concurrent runs cannot collide. Deferred to keep this design self-contained.
 - **Source of the schedule.** This document does not specify the block builder side. The builder may construct schedules by running an offline simulation, by using a learned policy, or by hand. The on-disk representation, signing, and transport of the schedule are out of scope here.
 - **Deadlock detection.** The start-gas precondition rules out the practically interesting halting case, and context cancellation is the catch-all. A targeted deadlock check (every live worker is blocked on a predecessor that is itself blocked behind it) could still be useful to surface executor bugs faster, but is no longer the front-line liveness guarantee.
-- **Schedule for re-execution.** When validation fails and a transaction re-executes, the re-execution consumes additional worker gas not predicted by the schedule. Today the schedule only names start positions, so re-execution simply pushes the worker's actual gas forward and the next task's Rule 1 advance becomes a zero (or a backwards step, which is the schedule-invalid path). Whether a schedule should be allowed to *forbid* re-execution by tightening the gas budget between adjacent tasks is left open.
-- **Interaction with per-worker gas admission.** The schedule is parsed with the per-worker block gas limit in hand and is rejected if any start gas (or worst-case end gas, given `tx.Gas()`) does not fit under that limit. `perWorkerGasAdmission` and the EVM worker top-level gas counter have been collapsed into a single per-worker quantity — `RemainingGas(workerID) = blockGasLimit - evm.TopLevelGasConsumed(workerID)` — so "remaining gas" and "block-gas-limit minus scheduler gas" are by construction the same number. Rule 1's `AddTopLevelGas` advance therefore eats into the same budget the parse-time end-gas check guarantees fits.
+- **Schedule for re-execution.** When validation fails and a transaction re-executes, the re-execution consumes additional worker gas not predicted by the schedule. Today the schedule only names start positions, so re-execution either fits silently (when the re-execution finishes before the next task's scheduled gas) or pushes the worker's actual gas past the next task's start gas, in which case the next pop hits Rule 1's backwards-step path and the run aborts with a `ScheduleInvalidError`. Whether a schedule should be allowed to *forbid* re-execution by tightening the gas budget between adjacent tasks, or to *expect* re-execution by leaving slack, is left open.
+- **Interaction with per-worker gas admission.** Gas-budget overruns are not pre-rejected at parse time; the schedule's `Gas` values are treated as scheduling intent, not as gas-limit assertions. `perWorkerGasAdmission` and the EVM worker top-level gas counter have been collapsed into a single per-worker quantity — `RemainingGas(workerID) = blockGasLimit - evm.TopLevelGasConsumed(workerID)` — so a task whose actual gas consumption exceeds the per-worker block gas limit surfaces through the existing gas-admission path during execution (the algorithmic executor relies on the same mechanism). Rule 1's `AddTopLevelGas` advance also eats into the same budget, so a schedule whose forward-advance fast-forwards past the per-worker gas limit will fail through that same path.

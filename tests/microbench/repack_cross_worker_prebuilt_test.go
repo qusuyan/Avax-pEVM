@@ -315,6 +315,11 @@ func TestCrossWorkerPolicySchedulesRunOnPrebuiltExecutor(t *testing.T) {
 		ParallelExecutionWorkers: 2,
 		ParallelTxnStateType:     parallel.TxnStateFactoryByType(parallel.TxnStateTypeDelta),
 	}
+	// Reset the global tx-reexecution counter; the policy's correctness
+	// contract requires zero re-executions under its emitted schedules
+	// (the per-tx 1-gas validation budget assumes no re-exec). Read it back
+	// after the run and assert no re-execution occurred.
+	core.ClearStats()
 	prebuiltReceipts := runChainWithVMConfig(t, c, prebuiltVMCfg,
 		func(blockIdx int) {
 			blockexecutor.SetCurrentSchedule(c.schedule[blockIdx])
@@ -323,6 +328,9 @@ func TestCrossWorkerPolicySchedulesRunOnPrebuiltExecutor(t *testing.T) {
 			blockexecutor.SetCurrentSchedule(sequentialScheduleForBlock(c.deploy[blockIdx]))
 		},
 	)
+	if reexec := reexecutionCount(); reexec != 0 {
+		t.Fatalf("expected 0 re-executions under prebuilt schedule, got %d", reexec)
+	}
 
 	if len(refReceipts) != len(prebuiltReceipts) {
 		t.Fatalf("receipt count mismatch: ref=%d prebuilt=%d", len(refReceipts), len(prebuiltReceipts))
@@ -368,6 +376,10 @@ func TestCrossWorkerPolicyAllIndependentBlocksRunOnPrebuiltExecutor(t *testing.T
 		ParallelExecutionWorkers: 4,
 		ParallelTxnStateType:     parallel.TxnStateFactoryByType(parallel.TxnStateTypeDelta),
 	}
+	// Reset the global reexecution counter — see the conflict test above for
+	// rationale. With no conflicts and the prebuilt schedule, the executor
+	// must not trigger any validation re-runs.
+	core.ClearStats()
 	prebuiltReceipts := runChainWithVMConfig(t, c, prebuiltVMCfg,
 		func(blockIdx int) {
 			blockexecutor.SetCurrentSchedule(c.schedule[blockIdx])
@@ -376,6 +388,9 @@ func TestCrossWorkerPolicyAllIndependentBlocksRunOnPrebuiltExecutor(t *testing.T
 			blockexecutor.SetCurrentSchedule(sequentialScheduleForBlock(c.deploy[blockIdx]))
 		},
 	)
+	if reexec := reexecutionCount(); reexec != 0 {
+		t.Fatalf("expected 0 re-executions under prebuilt schedule, got %d", reexec)
+	}
 
 	for i, rcpt := range prebuiltReceipts {
 		if rcpt.Status != types.ReceiptStatusSuccessful {
@@ -388,4 +403,12 @@ func TestCrossWorkerPolicyAllIndependentBlocksRunOnPrebuiltExecutor(t *testing.T
 	// runtime check handles the cross-worker handoff). The schedules just
 	// need to parse and run successfully — already verified by the
 	// InsertChain path above. No further per-tx invariant assertions.
+}
+
+// reexecutionCount returns the global tx re-execution counter recorded by
+// the parallel state processor since the last core.ClearStats() call.
+// core.ReportStats returns 15 values; the 4th is the reexec count.
+func reexecutionCount() int64 {
+	_, _, _, reexec, _, _, _, _, _, _, _, _, _, _, _ := core.ReportStats()
+	return reexec
 }

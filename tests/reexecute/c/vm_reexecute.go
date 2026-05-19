@@ -25,6 +25,7 @@ import (
 	"github.com/ava-labs/avalanchego/api/metrics"
 	"github.com/ava-labs/avalanchego/database/leveldb"
 	"github.com/ava-labs/avalanchego/database/meterdb"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm"
 	"github.com/ava-labs/avalanchego/snow/engine/snowman/block"
 	"github.com/ava-labs/avalanchego/tests"
@@ -110,6 +111,15 @@ var (
 		}`,
 		"parallel-deterministic-mvcc-delta": `{
 			"parallel-execution-type": "deterministic-mvcc",
+			"parallel-txn-state-type": "delta"
+		}`,
+		// Prebuilt-schedule deterministic MVCC. Requires that each block in
+		// the replay range have its schedule stored at
+		// reexecute.ScheduleKey(height) in the source LevelDB (produced by a
+		// schedule-emitting policy such as CrossWorkerConflictPolicy). See
+		// doc/reexecute_with_prebuilt_schedule_design.md.
+		"parallel-deterministic-mvcc-prebuilt-delta": `{
+			"parallel-execution-type": "deterministic-mvcc-prebuilt",
 			"parallel-txn-state-type": "delta"
 		}`,
 		// BlockSTM accepts both Base and Delta txn states. The delta variant
@@ -510,6 +520,21 @@ func (e *vmExecutor) executeSequence(ctx context.Context, blkChan <-chan reexecu
 					zap.Float64("progress_pct", progressPercentage),
 				)
 			}
+		}
+		// Install the per-block schedule (if one was stored by a
+		// schedule-emitting policy) so the prebuilt-schedule executor
+		// factory can pick it up via takeCurrentSchedule. When the VM is
+		// configured with a non-prebuilt executor the factory never calls
+		// takeCurrentSchedule, so installing here is a no-op. When the VM
+		// is configured as prebuilt and ScheduleBytes is nil, the factory
+		// errors out — see Missing Schedule Handling in
+		// doc/reexecute_with_prebuilt_schedule_design.md.
+		if blkResult.ScheduleBytes != nil {
+			schedule, err := reexecute.DecodeSchedule(blkResult.ScheduleBytes)
+			if err != nil {
+				return fmt.Errorf("decode schedule at height %d: %w", blkResult.Height, err)
+			}
+			blockexecutor.SetCurrentSchedule(schedule)
 		}
 		if err := e.execute(ctx, blkResult.BlockBytes); err != nil {
 			return err

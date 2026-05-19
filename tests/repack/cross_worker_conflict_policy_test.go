@@ -2,6 +2,8 @@ package repack
 
 import (
 	"testing"
+
+	"github.com/ava-labs/avalanchego/tests/reexecute"
 )
 
 func newCrossWorkerPolicy(t *testing.T, workers uint64, gasLimit uint64) *CrossWorkerConflictPolicy {
@@ -572,11 +574,11 @@ func TestScheduleEncodeDecodeRoundTrip(t *testing.T) {
 	if schedule == nil {
 		t.Fatalf("expected schedule")
 	}
-	encoded, err := encodeSchedule(schedule)
+	encoded, err := reexecute.EncodeSchedule(schedule)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	decoded, err := decodeSchedule(encoded)
+	decoded, err := reexecute.DecodeSchedule(encoded)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}

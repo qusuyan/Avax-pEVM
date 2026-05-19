@@ -51,8 +51,17 @@ SORT_COLUMNS = {
     "reexec": ["reexec_total", "file"],
 }
 
+# Recognized executors. The order is also the canonical plotting order, so
+# adding a new executor here automatically slots it into all plots.
+EXECUTORS = (
+    "sequential-validate",
+    "deterministic-mvcc",
+    "block-stm",
+)
 PARALLEL_FILE_RE = re.compile(
-    r".*\+parallel-sequential-validate-(?P<txn_state>base|delta)-(?P<workers>\d+)$"
+    r".*\+parallel-(?P<executor>"
+    + "|".join(re.escape(name) for name in EXECUTORS)
+    + r")-(?P<txn_state>base|delta)-(?P<workers>\d+)$"
 )
 LINE_STYLES = {
     "base": "-",
@@ -66,7 +75,17 @@ COLOR_CYCLE = [
     "#9467bd",
     "#8c564b",
 ]
-WARMUP_ROWS = 1000
+EXECUTOR_COLORS = {
+    "sequential-validate": "#4c78a8",
+    "deterministic-mvcc": "#e45756",
+    "block-stm": "#54a24b",
+}
+EXECUTOR_LABELS = {
+    "sequential-validate": "SeqVal",
+    "deterministic-mvcc": "DetMVCC",
+    "block-stm": "BlockSTM",
+}
+DEFAULT_WARMUP_ROWS = 1000
 
 
 def parse_args() -> argparse.Namespace:
@@ -83,6 +102,15 @@ def parse_args() -> argparse.Namespace:
         "--recursive",
         action="store_true",
         help="Search recursively under the given directory.",
+    )
+    parser.add_argument(
+        "--warmup-rows",
+        type=int,
+        default=DEFAULT_WARMUP_ROWS,
+        help=(
+            "Number of initial rows to skip from each file as warmup "
+            "(default: %(default)s). Lower this for small replay windows."
+        ),
     )
     parser.add_argument(
         "--sort-by",
@@ -117,17 +145,19 @@ def discover_files(directory: Path, pattern: str, recursive: bool) -> list[Path]
     return sorted(path for path in iterator if path.is_file())
 
 
-def read_benchmark(path: Path) -> pd.DataFrame:
+def read_benchmark(path: Path, warmup_rows: int = DEFAULT_WARMUP_ROWS) -> pd.DataFrame:
     frame = pd.read_csv(path)
     frame = frame.rename(columns=COLUMN_ALIASES)
     missing = sorted(set(EXPECTED_COLUMNS) - set(frame.columns))
     if missing:
         missing_str = ", ".join(missing)
         raise ValueError(f"{path} is missing expected columns: {missing_str}")
-    if len(frame) <= WARMUP_ROWS:
-        raise ValueError(f"{path} has {len(frame)} rows, not enough after skipping warmup rows")
+    if len(frame) <= warmup_rows:
+        raise ValueError(
+            f"{path} has {len(frame)} rows, not enough after skipping {warmup_rows} warmup rows"
+        )
 
-    frame = frame.iloc[WARMUP_ROWS:].reset_index(drop=True)
+    frame = frame.iloc[warmup_rows:].reset_index(drop=True)
     for column in OPTIONAL_COLUMNS:
         if column not in frame.columns:
             frame[column] = pd.NA
@@ -141,8 +171,8 @@ def read_benchmark(path: Path) -> pd.DataFrame:
     return frame
 
 
-def load_benchmarks(files: list[Path]) -> pd.DataFrame:
-    frames = [read_benchmark(path) for path in files]
+def load_benchmarks(files: list[Path], warmup_rows: int = DEFAULT_WARMUP_ROWS) -> pd.DataFrame:
+    frames = [read_benchmark(path, warmup_rows=warmup_rows) for path in files]
     return pd.concat(frames, ignore_index=True)
 
 
@@ -303,6 +333,7 @@ def parse_parallel_metadata(file_name: str) -> dict[str, object] | None:
         return None
 
     return {
+        "executor": match.group("executor"),
         "txn_state": match.group("txn_state"),
         "workers": int(match.group("workers")),
     }
@@ -327,12 +358,13 @@ def build_latency_plot_summary(summary: pd.DataFrame) -> pd.DataFrame:
     frames = [parallel_summary]
     if not baseline_rows.empty:
         baseline_rows = baseline_rows.copy()
+        baseline_rows["executor"] = "serial"
         baseline_rows["txn_state"] = "serial"
         baseline_rows["workers"] = 1
         frames.append(baseline_rows)
 
     return pd.concat(frames, ignore_index=True).sort_values(
-        ["workers", "txn_state"]
+        ["executor", "workers", "txn_state"]
     ).reset_index(drop=True)
 
 
@@ -372,34 +404,95 @@ def build_speedup_frame(all_runs: pd.DataFrame) -> pd.DataFrame:
     return merged
 
 
-def plot_speedup_cdf(
+def plot_speedup_cdf_per_executor(
     speedup_frame: pd.DataFrame,
     output_path: Path,
     speedup_column: str,
     title: str,
     x_label: str,
 ) -> None:
+    """One CDF panel per executor; curves within a panel separated by
+    (workers, txn_state). Color encodes worker count, line style encodes
+    txn_state. Saves a single multi-panel figure."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    executors = [e for e in EXECUTORS if e in set(speedup_frame["executor"].unique())]
+    if not executors:
+        return
     workers = sorted(speedup_frame["workers"].unique())
-    colors = {worker: COLOR_CYCLE[idx % len(COLOR_CYCLE)] for idx, worker in enumerate(workers)}
+    worker_colors = {w: COLOR_CYCLE[idx % len(COLOR_CYCLE)] for idx, w in enumerate(workers)}
+
+    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 6), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+    for ax, executor in zip(axes, executors):
+        subset = speedup_frame.loc[speedup_frame["executor"] == executor]
+        grouped = subset.groupby(["workers", "txn_state"], sort=True)
+        for (workers_value, txn_state), group in grouped:
+            speedups = group[speedup_column].sort_values().to_numpy()
+            cdf = pd.Series(range(1, len(speedups) + 1), dtype="float64") / len(speedups)
+            ax.plot(
+                speedups,
+                cdf,
+                color=worker_colors[workers_value],
+                linestyle=LINE_STYLES.get(txn_state, "-."),
+                linewidth=2,
+                label=f"{txn_state} / {workers_value}w",
+            )
+        ax.axvline(1.0, color="#444444", linestyle=":", linewidth=1.5)
+        ax.set_title(f"{EXECUTOR_LABELS.get(executor, executor)}")
+        ax.set_xlabel(x_label)
+        ax.set_xlim(left=0, right=10)
+        ax.set_ylim(bottom=0, top=1)
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
+    axes[0].set_ylabel("CDF")
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
+def plot_speedup_cdf_cross_executor(
+    speedup_frame: pd.DataFrame,
+    output_path: Path,
+    speedup_column: str,
+    title: str,
+    x_label: str,
+) -> None:
+    """Single CDF panel that cross-compares executors at the maximum worker
+    count present in the data; one curve per (executor, txn_state)."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if speedup_frame.empty:
+        return
+    max_workers = int(speedup_frame["workers"].max())
+    subset = speedup_frame.loc[speedup_frame["workers"] == max_workers]
+    executors = [e for e in EXECUTORS if e in set(subset["executor"].unique())]
+    if not executors:
+        return
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    grouped = speedup_frame.groupby(["workers", "txn_state"], sort=True)
-    for (workers_value, txn_state), group in grouped:
-        speedups = group[speedup_column].sort_values().to_numpy()
-        cdf = pd.Series(range(1, len(speedups) + 1), dtype="float64") / len(speedups)
-        ax.plot(
-            speedups,
-            cdf,
-            color=colors[workers_value],
-            linestyle=LINE_STYLES.get(txn_state, "-."),
-            linewidth=2,
-            label=f"{txn_state} / {workers_value} workers",
-        )
+    for executor in executors:
+        for txn_state in ("base", "delta"):
+            group = subset.loc[
+                (subset["executor"] == executor) & (subset["txn_state"] == txn_state)
+            ]
+            if group.empty:
+                continue
+            speedups = group[speedup_column].sort_values().to_numpy()
+            cdf = pd.Series(range(1, len(speedups) + 1), dtype="float64") / len(speedups)
+            ax.plot(
+                speedups,
+                cdf,
+                color=EXECUTOR_COLORS.get(executor, "#888888"),
+                linestyle=LINE_STYLES.get(txn_state, "-."),
+                linewidth=2,
+                label=f"{EXECUTOR_LABELS.get(executor, executor)} / {txn_state}",
+            )
 
     ax.axvline(1.0, color="#444444", linestyle=":", linewidth=1.5)
-    ax.set_title(title)
+    ax.set_title(f"{title} ({max_workers} workers)")
     ax.set_xlabel(x_label)
     ax.set_ylabel("CDF")
     ax.set_xlim(left=0, right=10)
@@ -411,17 +504,28 @@ def plot_speedup_cdf(
     plt.close(fig)
 
 
+def _executors_in_summary(parallel_summary: pd.DataFrame) -> list[str]:
+    """Parallel-execution flavors plus the synthetic 'serial' baseline (which
+    we co-render on every per-executor panel as the worker=1 reference)."""
+    present = set(parallel_summary["executor"].unique())
+    return [executor for executor in EXECUTORS if executor in present]
+
+
+def _serial_rows(parallel_summary: pd.DataFrame) -> pd.DataFrame:
+    return parallel_summary.loc[parallel_summary["executor"] == "serial"]
+
+
 def plot_latency_breakdown(parallel_summary: pd.DataFrame, output_path: Path) -> None:
+    """One stacked-bar panel per executor. Each panel: x=workers, stacked
+    components, hatch by txn_state. The serial baseline is overlaid at
+    workers=1 in every panel so the reader can read off the speedup."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    workers = sorted(parallel_summary["workers"].unique())
-    txn_states = [
-        state for state in ("serial", "base", "delta") if state in set(parallel_summary["txn_state"])
-    ]
-    bar_width = 0.35
-    x_positions = list(range(len(workers)))
+    executors = _executors_in_summary(parallel_summary)
+    if not executors:
+        return
+    serial = _serial_rows(parallel_summary)
 
-    fig, ax = plt.subplots(figsize=(11, 6))
     component_colors = {
         "first_execution_finish_avg_ms": "#4c78a8",
         "reexecution_phase_avg_ms": "#e45756",
@@ -434,62 +538,61 @@ def plot_latency_breakdown(parallel_summary: pd.DataFrame, output_path: Path) ->
         "validation_avg_ms": "Validate",
         "commit_avg_ms": "Commit",
     }
-    state_hatches = {
-        "serial": "",
-        "base": "//",
-        "delta": "..",
-    }
+    state_hatches = {"serial": "", "base": "//", "delta": ".."}
 
-    for state_index, txn_state in enumerate(txn_states):
-        state_rows = (
-            parallel_summary.loc[parallel_summary["txn_state"] == txn_state]
-            .set_index("workers")
-            .reindex(workers)
-        )
-        offsets = [
-            x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
-        ]
-        bottoms = pd.Series(0.0, index=workers)
+    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 6), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
 
-        for component in (
-            "first_execution_finish_avg_ms",
-            "reexecution_phase_avg_ms",
-            "validation_avg_ms",
-            "commit_avg_ms",
-        ):
-            values = state_rows[component].fillna(0.0)
-            ax.bar(
-                offsets,
-                values,
-                bar_width,
-                bottom=bottoms.to_numpy(),
-                color=component_colors[component],
-                hatch=state_hatches.get(txn_state, ""),
-                edgecolor="#333333",
-                linewidth=0.7,
-                label=(
-                    f"{component_labels[component]} ({txn_state})"
-                    if state_index == 0
-                    else None
-                ),
+    for ax, executor in zip(axes, executors):
+        panel = pd.concat([
+            parallel_summary.loc[parallel_summary["executor"] == executor],
+            serial,
+        ], ignore_index=True)
+        workers = sorted(panel["workers"].unique())
+        txn_states = [s for s in ("serial", "base", "delta") if s in set(panel["txn_state"])]
+        x_positions = list(range(len(workers)))
+        bar_width = 0.8 / max(len(txn_states), 1)
+
+        for state_index, txn_state in enumerate(txn_states):
+            state_rows = (
+                panel.loc[panel["txn_state"] == txn_state]
+                .set_index("workers")
+                .reindex(workers)
             )
-            bottoms = bottoms + values
+            offsets = [
+                x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
+            ]
+            bottoms = pd.Series(0.0, index=workers)
+            for component in (
+                "first_execution_finish_avg_ms",
+                "reexecution_phase_avg_ms",
+                "validation_avg_ms",
+                "commit_avg_ms",
+            ):
+                values = state_rows[component].fillna(0.0)
+                ax.bar(
+                    offsets,
+                    values,
+                    bar_width,
+                    bottom=bottoms.to_numpy(),
+                    color=component_colors[component],
+                    hatch=state_hatches.get(txn_state, ""),
+                    edgecolor="#333333",
+                    linewidth=0.7,
+                )
+                bottoms = bottoms + values
 
-    ax.set_title("Average Latency Breakdown by Worker Count")
-    ax.set_xlabel("Workers")
-    ax.set_ylabel("Average latency per block (ms)")
-    ax.set_xticks(x_positions)
-    ax.set_xticklabels([str(worker) for worker in workers])
-    ax.grid(True, axis="y", alpha=0.3)
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel("Workers")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels([str(w) for w in workers])
+        ax.grid(True, axis="y", alpha=0.3)
 
+    axes[0].set_ylabel("Avg latency per block (ms)")
     component_handles = [
         plt.Rectangle((0, 0), 1, 1, color=component_colors[key], label=component_labels[key])
-        for key in (
-            "first_execution_finish_avg_ms",
-            "reexecution_phase_avg_ms",
-            "validation_avg_ms",
-            "commit_avg_ms",
-        )
+        for key in component_colors
     ]
     state_handles = [
         plt.Rectangle(
@@ -501,324 +604,259 @@ def plot_latency_breakdown(parallel_summary: pd.DataFrame, output_path: Path) ->
             hatch=state_hatches.get(state, ""),
             label="serial" if state == "serial" else state,
         )
-        for state in txn_states
+        for state in ("serial", "base", "delta")
     ]
-    legend = ax.legend(handles=component_handles + state_handles, ncol=2)
-    ax.add_artist(legend)
-
-    fig.tight_layout()
+    fig.legend(handles=component_handles + state_handles, loc="lower center", ncol=4)
+    fig.suptitle("Average Latency Breakdown")
+    fig.tight_layout(rect=[0, 0.06, 1, 0.95])
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
 
 
 def plot_reexecution_counts(parallel_summary: pd.DataFrame, output_path: Path) -> None:
+    """One panel per executor; bars: workers × txn_state."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    plot_summary = parallel_summary.loc[parallel_summary["txn_state"] != "serial"].copy()
+    plot_summary = parallel_summary.loc[parallel_summary["executor"] != "serial"].copy()
     if plot_summary.empty:
-        raise ValueError("no parallel benchmark summaries available for reexecution plot")
+        return
 
-    workers = sorted(plot_summary["workers"].unique())
-    txn_states = [state for state in ("base", "delta") if state in set(plot_summary["txn_state"])]
-    bar_width = 0.35
-    x_positions = list(range(len(workers)))
-    colors = {
-        "base": "#4c78a8",
-        "delta": "#f58518",
-    }
+    executors = _executors_in_summary(plot_summary)
+    txns_per_block = (plot_summary["txns_total"] / plot_summary["rows"]).dropna()
+    avg_txns_per_block = txns_per_block.mean() if not txns_per_block.empty else 0.0
 
-    fig, ax = plt.subplots(figsize=(10, 6))
-    for state_index, txn_state in enumerate(txn_states):
-        state_rows = (
-            plot_summary.loc[plot_summary["txn_state"] == txn_state]
-            .set_index("workers")
-            .reindex(workers)
-        )
-        offsets = [
-            x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
-        ]
-        values = state_rows["reexec_avg"].fillna(0.0)
-        ax.bar(
-            offsets,
-            values,
-            bar_width,
-            color=colors.get(txn_state, "#888888"),
+    colors = {"base": "#4c78a8", "delta": "#f58518"}
+    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 6), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+
+    for ax, executor in zip(axes, executors):
+        subset = plot_summary.loc[plot_summary["executor"] == executor]
+        workers = sorted(subset["workers"].unique())
+        txn_states = [s for s in ("base", "delta") if s in set(subset["txn_state"])]
+        x_positions = list(range(len(workers)))
+        bar_width = 0.8 / max(len(txn_states), 1)
+        for state_index, txn_state in enumerate(txn_states):
+            state_rows = (
+                subset.loc[subset["txn_state"] == txn_state]
+                .set_index("workers")
+                .reindex(workers)
+            )
+            offsets = [
+                x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
+            ]
+            ax.bar(
+                offsets,
+                state_rows["reexec_avg"].fillna(0.0),
+                bar_width,
+                color=colors.get(txn_state, "#888888"),
+                edgecolor="#333333",
+                linewidth=0.7,
+                label=txn_state if ax is axes[0] else None,
+            )
+        ax.axhline(avg_txns_per_block, color="#000000", linewidth=1.5,
+                   label="avg txns/block" if ax is axes[0] else None)
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel("Workers")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels([str(w) for w in workers])
+        ax.grid(True, axis="y", alpha=0.3)
+
+    axes[0].set_ylabel("Avg reexecutions per block")
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="lower center", ncol=len(labels))
+    fig.suptitle("Average Reexecution Count")
+    fig.tight_layout(rect=[0, 0.06, 1, 0.95])
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
+def _stacked_two_series_per_executor(
+    parallel_summary: pd.DataFrame,
+    output_path: Path,
+    components: tuple[tuple[str, str, str], ...],
+    title: str,
+    y_label: str,
+    require_column: str,
+) -> None:
+    """Internal helper: per-executor stacked bars over `components`, hatched by
+    txn_state. `components` is (column, label, color) tuples."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plot_summary = parallel_summary.loc[parallel_summary[require_column].notna()].copy()
+    if plot_summary.empty:
+        return
+
+    executors = _executors_in_summary(plot_summary)
+    if not executors:
+        return
+    serial = _serial_rows(plot_summary)
+
+    state_hatches = {"serial": "", "base": "//", "delta": ".."}
+    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 6), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+
+    for ax, executor in zip(axes, executors):
+        panel = pd.concat([
+            plot_summary.loc[plot_summary["executor"] == executor],
+            serial,
+        ], ignore_index=True)
+        workers = sorted(panel["workers"].unique())
+        txn_states = [s for s in ("serial", "base", "delta") if s in set(panel["txn_state"])]
+        x_positions = list(range(len(workers)))
+        bar_width = 0.8 / max(len(txn_states), 1)
+
+        for state_index, txn_state in enumerate(txn_states):
+            state_rows = (
+                panel.loc[panel["txn_state"] == txn_state]
+                .set_index("workers")
+                .reindex(workers)
+            )
+            offsets = [
+                x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
+            ]
+            bottoms = pd.Series(0.0, index=workers)
+            for col, _label, color in components:
+                values = state_rows[col].fillna(0.0)
+                ax.bar(
+                    offsets,
+                    values,
+                    bar_width,
+                    bottom=bottoms.to_numpy(),
+                    color=color,
+                    hatch=state_hatches.get(txn_state, ""),
+                    edgecolor="#333333",
+                    linewidth=0.7,
+                )
+                bottoms = bottoms + values
+
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel("Workers")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels([str(w) for w in workers])
+        ax.grid(True, axis="y", alpha=0.3)
+
+    axes[0].set_ylabel(y_label)
+    component_handles = [
+        plt.Rectangle((0, 0), 1, 1, color=color, label=label)
+        for _col, label, color in components
+    ]
+    state_handles = [
+        plt.Rectangle(
+            (0, 0),
+            1,
+            1,
+            facecolor="white",
             edgecolor="#333333",
-            linewidth=0.7,
-            label=txn_state,
+            hatch=state_hatches.get(state, ""),
+            label="serial" if state == "serial" else state,
         )
-
-    ax.set_title("Average Reexecution Count by Worker Count")
-    ax.set_xlabel("Workers")
-    ax.set_ylabel("Average reexecutions per block")
-    ax.set_xticks(x_positions)
-    ax.set_xticklabels([str(worker) for worker in workers])
-    ax.grid(True, axis="y", alpha=0.3)
-
-    txns_per_block = (
-        plot_summary["txns_total"] / plot_summary["rows"]
-    ).dropna()
-    if not txns_per_block.empty:
-        avg_txns_per_block = txns_per_block.mean()
-    else:
-        avg_txns_per_block = 0.0
-
-    ax.axhline(
-        avg_txns_per_block,
-        color="#000000",
-        linewidth=2,
-        label="avg txns per block",
-    )
-
-    ax.legend()
-
-    fig.tight_layout()
+        for state in ("serial", "base", "delta")
+    ]
+    fig.legend(handles=component_handles + state_handles, loc="lower center", ncol=4)
+    fig.suptitle(title)
+    fig.tight_layout(rect=[0, 0.06, 1, 0.95])
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
 
 
 def plot_iops(parallel_summary: pd.DataFrame, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    plot_summary = parallel_summary.loc[
-        parallel_summary["cache_disk_total_iops_avg"].notna()
-    ].copy()
-    if plot_summary.empty:
-        return
-
-    workers = sorted(plot_summary["workers"].unique())
-    txn_states = [
-        state for state in ("serial", "base", "delta") if state in set(plot_summary["txn_state"])
-    ]
-    bar_width = 0.25
-    x_positions = list(range(len(workers)))
-    component_colors = {
-        "cache_disk_read_iops_avg": "#4c78a8",
-        "cache_disk_write_iops_avg": "#f58518",
-    }
-    component_labels = {
-        "cache_disk_read_iops_avg": "Read IOPS",
-        "cache_disk_write_iops_avg": "Write IOPS",
-    }
-    state_hatches = {
-        "serial": "",
-        "base": "//",
-        "delta": "..",
-    }
-
-    fig, ax = plt.subplots(figsize=(11, 6))
-    for state_index, txn_state in enumerate(txn_states):
-        state_rows = (
-            plot_summary.loc[plot_summary["txn_state"] == txn_state]
-            .set_index("workers")
-            .reindex(workers)
-        )
-        offsets = [
-            x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
-        ]
-        bottoms = pd.Series(0.0, index=workers)
-
-        for component in ("cache_disk_read_iops_avg", "cache_disk_write_iops_avg"):
-            values = state_rows[component].fillna(0.0)
-            ax.bar(
-                offsets,
-                values,
-                bar_width,
-                bottom=bottoms.to_numpy(),
-                color=component_colors[component],
-                hatch=state_hatches.get(txn_state, ""),
-                edgecolor="#333333",
-                linewidth=0.7,
-            )
-            bottoms = bottoms + values
-
-    ax.set_title("Average Disk IOPS by Worker Count")
-    ax.set_xlabel("Workers")
-    ax.set_ylabel("Average IOPS")
-    ax.set_xticks(x_positions)
-    ax.set_xticklabels([str(worker) for worker in workers])
-    ax.grid(True, axis="y", alpha=0.3)
-
-    component_handles = [
-        plt.Rectangle((0, 0), 1, 1, color=component_colors[key], label=component_labels[key])
-        for key in ("cache_disk_read_iops_avg", "cache_disk_write_iops_avg")
-    ]
-    state_handles = [
-        plt.Rectangle(
-            (0, 0),
-            1,
-            1,
-            facecolor="white",
-            edgecolor="#333333",
-            hatch=state_hatches.get(state, ""),
-            label="serial" if state == "serial" else state,
-        )
-        for state in txn_states
-    ]
-    legend = ax.legend(handles=component_handles + state_handles, ncol=2)
-    ax.add_artist(legend)
-
-    fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
-    plt.close(fig)
+    _stacked_two_series_per_executor(
+        parallel_summary,
+        output_path,
+        (
+            ("cache_disk_read_iops_avg", "Read IOPS", "#4c78a8"),
+            ("cache_disk_write_iops_avg", "Write IOPS", "#f58518"),
+        ),
+        "Average Disk IOPS",
+        "Average IOPS",
+        "cache_disk_total_iops_avg",
+    )
 
 
 def plot_bandwidth(parallel_summary: pd.DataFrame, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    plot_summary = parallel_summary.loc[
-        parallel_summary["cache_disk_total_bandwidth_mib_per_second_avg"].notna()
-    ].copy()
-    if plot_summary.empty:
-        return
-
-    workers = sorted(plot_summary["workers"].unique())
-    txn_states = [
-        state for state in ("serial", "base", "delta") if state in set(plot_summary["txn_state"])
-    ]
-    bar_width = 0.25
-    x_positions = list(range(len(workers)))
-    component_colors = {
-        "cache_disk_read_bandwidth_mib_per_second_avg": "#4c78a8",
-        "cache_disk_write_bandwidth_mib_per_second_avg": "#f58518",
-    }
-    component_labels = {
-        "cache_disk_read_bandwidth_mib_per_second_avg": "Read bandwidth",
-        "cache_disk_write_bandwidth_mib_per_second_avg": "Write bandwidth",
-    }
-    state_hatches = {
-        "serial": "",
-        "base": "//",
-        "delta": "..",
-    }
-
-    fig, ax = plt.subplots(figsize=(11, 6))
-    for state_index, txn_state in enumerate(txn_states):
-        state_rows = (
-            plot_summary.loc[plot_summary["txn_state"] == txn_state]
-            .set_index("workers")
-            .reindex(workers)
-        )
-        offsets = [
-            x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
-        ]
-        bottoms = pd.Series(0.0, index=workers)
-
-        for component in (
-            "cache_disk_read_bandwidth_mib_per_second_avg",
-            "cache_disk_write_bandwidth_mib_per_second_avg",
-        ):
-            values = state_rows[component].fillna(0.0)
-            ax.bar(
-                offsets,
-                values,
-                bar_width,
-                bottom=bottoms.to_numpy(),
-                color=component_colors[component],
-                hatch=state_hatches.get(txn_state, ""),
-                edgecolor="#333333",
-                linewidth=0.7,
-            )
-            bottoms = bottoms + values
-
-    ax.set_title("Average Disk Bandwidth by Worker Count")
-    ax.set_xlabel("Workers")
-    ax.set_ylabel("Average bandwidth (MiB/s)")
-    ax.set_xticks(x_positions)
-    ax.set_xticklabels([str(worker) for worker in workers])
-    ax.grid(True, axis="y", alpha=0.3)
-
-    component_handles = [
-        plt.Rectangle((0, 0), 1, 1, color=component_colors[key], label=component_labels[key])
-        for key in (
-            "cache_disk_read_bandwidth_mib_per_second_avg",
-            "cache_disk_write_bandwidth_mib_per_second_avg",
-        )
-    ]
-    state_handles = [
-        plt.Rectangle(
-            (0, 0),
-            1,
-            1,
-            facecolor="white",
-            edgecolor="#333333",
-            hatch=state_hatches.get(state, ""),
-            label="serial" if state == "serial" else state,
-        )
-        for state in txn_states
-    ]
-    legend = ax.legend(handles=component_handles + state_handles, ncol=2)
-    ax.add_artist(legend)
-
-    fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
-    plt.close(fig)
+    _stacked_two_series_per_executor(
+        parallel_summary,
+        output_path,
+        (
+            ("cache_disk_read_bandwidth_mib_per_second_avg", "Read bandwidth", "#4c78a8"),
+            ("cache_disk_write_bandwidth_mib_per_second_avg", "Write bandwidth", "#f58518"),
+        ),
+        "Average Disk Bandwidth",
+        "Average bandwidth (MiB/s)",
+        "cache_disk_total_bandwidth_mib_per_second_avg",
+    )
 
 
 def plot_cpu_utilization(parallel_summary: pd.DataFrame, output_path: Path) -> None:
+    """One panel per executor, single-series bar grouped by txn_state."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
     plot_summary = parallel_summary.loc[
         parallel_summary["cpu_utilization_avg_percent"].notna()
     ].copy()
     if plot_summary.empty:
         return
 
-    workers = sorted(plot_summary["workers"].unique())
-    txn_states = [
-        state for state in ("serial", "base", "delta") if state in set(plot_summary["txn_state"])
-    ]
-    bar_width = 0.25
-    x_positions = list(range(len(workers)))
-    colors = {
-        "serial": "#7f7f7f",
-        "base": "#4c78a8",
-        "delta": "#f58518",
-    }
-    hatches = {
-        "serial": "",
-        "base": "//",
-        "delta": "..",
-    }
+    executors = _executors_in_summary(plot_summary)
+    if not executors:
+        return
+    serial = _serial_rows(plot_summary)
 
-    fig, ax = plt.subplots(figsize=(10, 6))
-    for state_index, txn_state in enumerate(txn_states):
-        state_rows = (
-            plot_summary.loc[plot_summary["txn_state"] == txn_state]
-            .set_index("workers")
-            .reindex(workers)
-        )
-        offsets = [
-            x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
-        ]
-        values = state_rows["cpu_utilization_avg_percent"].fillna(0.0)
-        ax.bar(
-            offsets,
-            values,
-            bar_width,
-            color=colors.get(txn_state, "#888888"),
-            hatch=hatches.get(txn_state, ""),
-            edgecolor="#333333",
-            linewidth=0.7,
-            label="serial" if txn_state == "serial" else txn_state,
-        )
+    colors = {"serial": "#7f7f7f", "base": "#4c78a8", "delta": "#f58518"}
+    hatches = {"serial": "", "base": "//", "delta": ".."}
 
-    ax.set_title("Average CPU Utilization by Worker Count")
-    ax.set_xlabel("Workers")
-    ax.set_ylabel("Average CPU utilization (%)")
-    ax.set_xticks(x_positions)
-    ax.set_xticklabels([str(worker) for worker in workers])
-    ax.grid(True, axis="y", alpha=0.3)
-    ax.legend()
+    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 6), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
 
-    fig.tight_layout()
+    for ax, executor in zip(axes, executors):
+        panel = pd.concat([
+            plot_summary.loc[plot_summary["executor"] == executor],
+            serial,
+        ], ignore_index=True)
+        workers = sorted(panel["workers"].unique())
+        txn_states = [s for s in ("serial", "base", "delta") if s in set(panel["txn_state"])]
+        x_positions = list(range(len(workers)))
+        bar_width = 0.8 / max(len(txn_states), 1)
+        for state_index, txn_state in enumerate(txn_states):
+            state_rows = (
+                panel.loc[panel["txn_state"] == txn_state]
+                .set_index("workers")
+                .reindex(workers)
+            )
+            offsets = [
+                x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
+            ]
+            ax.bar(
+                offsets,
+                state_rows["cpu_utilization_avg_percent"].fillna(0.0),
+                bar_width,
+                color=colors.get(txn_state, "#888888"),
+                hatch=hatches.get(txn_state, ""),
+                edgecolor="#333333",
+                linewidth=0.7,
+                label=txn_state if ax is axes[0] else None,
+            )
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel("Workers")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels([str(w) for w in workers])
+        ax.grid(True, axis="y", alpha=0.3)
+
+    axes[0].set_ylabel("Average CPU utilization (%)")
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="lower center", ncol=len(labels))
+    fig.suptitle("Average CPU Utilization")
+    fig.tight_layout(rect=[0, 0.06, 1, 0.95])
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
 
 
 def plot_execution_latencies(parallel_summary: pd.DataFrame, output_path: Path) -> None:
+    """Grid of (executor × metric) panels: rows = metric, columns = executor."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
     plot_summary = parallel_summary.loc[
         parallel_summary["reexecution_first_execution_avg_per_txn_ms"].notna()
         | parallel_summary["reexecution_speedup_vs_first_execution"].notna()
@@ -826,77 +864,69 @@ def plot_execution_latencies(parallel_summary: pd.DataFrame, output_path: Path) 
     if plot_summary.empty:
         return
 
-    workers = sorted(plot_summary["workers"].unique())
-    txn_states = [
-        state for state in ("serial", "base", "delta") if state in set(plot_summary["txn_state"])
-    ]
-    bar_width = 0.25
-    x_positions = list(range(len(workers)))
-    colors = {
-        "serial": "#7f7f7f",
-        "base": "#4c78a8",
-        "delta": "#f58518",
-    }
-    hatches = {
-        "serial": "",
-        "base": "//",
-        "delta": "..",
-    }
+    executors = _executors_in_summary(plot_summary)
+    if not executors:
+        return
+
     metrics = [
-        (
-            "reexecution_first_execution_avg_per_txn_ms",
-            "Average first execution latency of reexecuted txns (ms)",
-        ),
-        (
-            "reexecution_speedup_vs_first_execution",
-            "Reexecution speedup vs first execution (x)",
-        ),
+        ("reexecution_first_execution_avg_per_txn_ms", "Avg first-exec latency of reexecuted txns", "Latency (ms)"),
+        ("reexecution_speedup_vs_first_execution", "Reexecution speedup vs first execution", "Speedup (x)"),
     ]
+    colors = {"serial": "#7f7f7f", "base": "#4c78a8", "delta": "#f58518"}
+    hatches = {"serial": "", "base": "//", "delta": ".."}
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6), sharex=True)
-    for ax, (metric_column, title) in zip(axes, metrics):
-        metric_rows = plot_summary.loc[plot_summary[metric_column].notna()].copy()
-        if metric_rows.empty:
-            ax.set_visible(False)
-            continue
+    fig, axes = plt.subplots(
+        len(metrics), len(executors),
+        figsize=(6 * len(executors), 5 * len(metrics)),
+        squeeze=False,
+        sharex="col",
+    )
 
-        for state_index, txn_state in enumerate(txn_states):
-            state_rows = (
-                metric_rows.loc[metric_rows["txn_state"] == txn_state]
-                .set_index("workers")
-                .reindex(workers)
-            )
-            offsets = [
-                x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
+    for metric_row, (metric_column, metric_title, metric_y) in enumerate(metrics):
+        for col_idx, executor in enumerate(executors):
+            ax = axes[metric_row][col_idx]
+            subset = plot_summary.loc[
+                (plot_summary["executor"] == executor) & plot_summary[metric_column].notna()
             ]
-            values = state_rows[metric_column].fillna(0.0)
-            ax.bar(
-                offsets,
-                values,
-                bar_width,
-                color=colors.get(txn_state, "#888888"),
-                hatch=hatches.get(txn_state, ""),
-                edgecolor="#333333",
-                linewidth=0.7,
-                label="serial" if txn_state == "serial" else txn_state,
-            )
+            if subset.empty:
+                ax.set_visible(False)
+                continue
+            workers = sorted(subset["workers"].unique())
+            txn_states = [s for s in ("base", "delta") if s in set(subset["txn_state"])]
+            x_positions = list(range(len(workers)))
+            bar_width = 0.8 / max(len(txn_states), 1)
+            for state_index, txn_state in enumerate(txn_states):
+                state_rows = (
+                    subset.loc[subset["txn_state"] == txn_state]
+                    .set_index("workers")
+                    .reindex(workers)
+                )
+                offsets = [
+                    x + (state_index - (len(txn_states) - 1) / 2) * bar_width for x in x_positions
+                ]
+                ax.bar(
+                    offsets,
+                    state_rows[metric_column].fillna(0.0),
+                    bar_width,
+                    color=colors.get(txn_state, "#888888"),
+                    hatch=hatches.get(txn_state, ""),
+                    edgecolor="#333333",
+                    linewidth=0.7,
+                    label=txn_state if metric_row == 0 and col_idx == 0 else None,
+                )
+            ax.set_title(f"{EXECUTOR_LABELS.get(executor, executor)} — {metric_title}")
+            ax.set_xlabel("Workers")
+            ax.set_ylabel(metric_y)
+            ax.set_xticks(x_positions)
+            ax.set_xticklabels([str(w) for w in workers])
+            ax.grid(True, axis="y", alpha=0.3)
+            if metric_column == "reexecution_speedup_vs_first_execution":
+                ax.axhline(1.0, color="#444444", linestyle=":", linewidth=1.5)
 
-        ax.set_title(title)
-        ax.set_xlabel("Workers")
-        if metric_column.endswith("_ms"):
-            ax.set_ylabel("Latency (ms)")
-        else:
-            ax.set_ylabel("Speedup (x)")
-            ax.axhline(1.0, color="#444444", linestyle=":", linewidth=1.5)
-        ax.set_xticks(x_positions)
-        ax.set_xticklabels([str(worker) for worker in workers])
-        ax.grid(True, axis="y", alpha=0.3)
-
-    handles, labels = axes[0].get_legend_handles_labels()
+    handles, labels = axes[0][0].get_legend_handles_labels()
     if handles:
-        axes[0].legend(handles, labels)
-
-    fig.tight_layout()
+        fig.legend(handles, labels, loc="lower center", ncol=len(labels))
+    fig.tight_layout(rect=[0, 0.04, 1, 1])
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
 
@@ -913,6 +943,8 @@ def build_output_paths(output_dir: Path, plot_type: str) -> dict[str, Path]:
         "comparison": output_dir / "comparison.csv",
         "plot": output_dir / f"{plot_type}.png",
         "exec_plot": output_dir / "exec-speedup-cdf.png",
+        "cross_executor_plot": output_dir / "speedup-cdf-cross-executor.png",
+        "cross_executor_exec_plot": output_dir / "exec-speedup-cdf-cross-executor.png",
         "latency_plot": output_dir / "latency-breakdown.png",
         "reexec_plot": output_dir / "reexecution-count.png",
         "iops_plot": output_dir / "disk-iops.png",
@@ -972,7 +1004,7 @@ def main() -> int:
             f"no files matched pattern {args.pattern!r} in directory {args.directory}"
         )
 
-    all_runs = load_benchmarks(files)
+    all_runs = load_benchmarks(files, warmup_rows=args.warmup_rows)
     summary = sort_summary(build_summary(all_runs), args.sort_by)
     comparison = build_comparison(summary)
     if args.output_dir is not None:
@@ -983,18 +1015,32 @@ def main() -> int:
         if args.plot_type == "speedup-cdf":
             speedup_frame = build_speedup_frame(all_runs)
             latency_plot_summary = build_latency_plot_summary(summary)
-            plot_speedup_cdf(
+            plot_speedup_cdf_per_executor(
                 speedup_frame,
                 output_paths["plot"],
                 "speedup_vs_serial",
                 "CDF of Per-Block Parallel Speedup vs Serial",
                 "Speedup vs serial",
             )
-            plot_speedup_cdf(
+            plot_speedup_cdf_per_executor(
                 speedup_frame,
                 output_paths["exec_plot"],
                 "exec_speedup_vs_serial",
                 "CDF of Per-Block Execution-Only Speedup vs Serial",
+                "Execution-only speedup vs serial",
+            )
+            plot_speedup_cdf_cross_executor(
+                speedup_frame,
+                output_paths["cross_executor_plot"],
+                "speedup_vs_serial",
+                "Cross-Executor CDF of Per-Block Speedup vs Serial",
+                "Speedup vs serial",
+            )
+            plot_speedup_cdf_cross_executor(
+                speedup_frame,
+                output_paths["cross_executor_exec_plot"],
+                "exec_speedup_vs_serial",
+                "Cross-Executor CDF of Per-Block Execution-Only Speedup vs Serial",
                 "Execution-only speedup vs serial",
             )
             plot_latency_breakdown(latency_plot_summary, output_paths["latency_plot"])

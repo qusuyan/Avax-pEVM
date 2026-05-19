@@ -77,9 +77,13 @@ type Placement struct {
 }
 
 // PackedTx is a transaction after a policy has assigned it a queue-local slot.
+// Execute is the placement of the transaction's execution task. Validate is
+// the placement of its validation task; policies that do not emit a schedule
+// leave it zero-valued.
 type PackedTx struct {
 	Candidate Candidate
-	Placement Placement
+	Execute   Placement
+	Validate  Placement
 }
 
 // PackedBlock is an emitted block candidate from a packing policy.
@@ -112,16 +116,40 @@ func (b PackedBlock) PaddingGas(queueGasLimit uint64) uint64 {
 	return padding
 }
 
-// SortByStartGas orders block transactions by start-gas, then worker ID, then sequence.
+// SortByStartGas orders block transactions by execution start-gas, then worker ID, then sequence.
 func (b *PackedBlock) SortByStartGas() {
 	sort.Slice(b.Txs, func(i, j int) bool {
 		left := b.Txs[i]
 		right := b.Txs[j]
 		switch {
-		case left.Placement.StartGas != right.Placement.StartGas:
-			return left.Placement.StartGas < right.Placement.StartGas
-		case left.Placement.WorkerID != right.Placement.WorkerID:
-			return left.Placement.WorkerID < right.Placement.WorkerID
+		case left.Execute.StartGas != right.Execute.StartGas:
+			return left.Execute.StartGas < right.Execute.StartGas
+		case left.Execute.WorkerID != right.Execute.WorkerID:
+			return left.Execute.WorkerID < right.Execute.WorkerID
+		default:
+			return left.Candidate.Sequence < right.Candidate.Sequence
+		}
+	})
+}
+
+// SortByValidatePosition orders block transactions by their validation start
+// position under the packed (gas, workerID) total order — the same total order
+// the deterministic executor uses for commit-version comparisons. Ties on raw
+// gas are broken by worker ID, then sequence as a deterministic last resort.
+//
+// Uses SliceStable so that if a future invariant break ever produced two txs
+// at the exact same (StartGas, WorkerID, Sequence) triple, the result would
+// still be deterministic. Today the placement algorithm guarantees unique
+// sequences within a block, so SliceStable is purely defensive.
+func (b *PackedBlock) SortByValidatePosition() {
+	sort.SliceStable(b.Txs, func(i, j int) bool {
+		left := b.Txs[i]
+		right := b.Txs[j]
+		switch {
+		case left.Validate.StartGas != right.Validate.StartGas:
+			return left.Validate.StartGas < right.Validate.StartGas
+		case left.Validate.WorkerID != right.Validate.WorkerID:
+			return left.Validate.WorkerID < right.Validate.WorkerID
 		default:
 			return left.Candidate.Sequence < right.Candidate.Sequence
 		}

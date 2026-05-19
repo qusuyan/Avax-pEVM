@@ -33,7 +33,7 @@ func TestSequentialFillPolicyIncludesFittingTxsWithoutEmitting(t *testing.T) {
 		}
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("force emit current: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestSequentialFillPolicyStartsOversizedTxInFreshCurrentBlock(t *testing.T) 
 		t.Fatalf("expected final tx to be included, got CandidateIncluded=%v", result.CandidateIncluded)
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("force emit current: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 		t.Fatalf("expected oversized tx to be included in an empty queue, got CandidateIncluded=%v", result.CandidateIncluded)
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("end transaction batch 1: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 		t.Fatalf("expected second independent tx to be included without emission, got %+v", result)
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("end transaction batch: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 	if len(out.Txs) != 2 {
 		t.Fatalf("expected 2 txs in emitted block, got %d", len(out.Txs))
 	}
-	if out.Txs[0].Placement.WorkerID == out.Txs[1].Placement.WorkerID {
+	if out.Txs[0].Execute.WorkerID == out.Txs[1].Execute.WorkerID {
 		t.Fatalf("expected independent txs to land on different workers, got placements %+v", out.Txs)
 	}
 	if len(out.QueueGasUsed) != 2 {
@@ -263,7 +263,7 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 		t.Fatalf("expected second tx to be included without emission, got %+v", result)
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("end transaction batch: %v", err)
 	}
@@ -273,10 +273,10 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 	if len(out.Txs) != 2 {
 		t.Fatalf("expected 2 txs in emitted block, got %d", len(out.Txs))
 	}
-	if out.Txs[0].Placement.WorkerID != out.Txs[1].Placement.WorkerID {
+	if out.Txs[0].Execute.WorkerID != out.Txs[1].Execute.WorkerID {
 		t.Fatalf("expected conflicting txs to share a worker, got placements %+v", out.Txs)
 	}
-	if out.Txs[1].Placement.StartGas != out.Txs[0].Placement.EndGas {
+	if out.Txs[1].Execute.StartGas != out.Txs[0].Execute.EndGas {
 		t.Fatalf("expected second conflicting tx to start after first ends, got placements %+v", out.Txs)
 	}
 }
@@ -305,14 +305,14 @@ func TestConflictAwarePolicyWriteWriteCanSpreadAcrossWorkers(t *testing.T) {
 		t.Fatalf("expected second tx to be included without emission, got %+v", result)
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("force emit current: %v", err)
 	}
-	if out.Txs[0].Placement.WorkerID == out.Txs[1].Placement.WorkerID {
+	if out.Txs[0].Execute.WorkerID == out.Txs[1].Execute.WorkerID {
 		t.Fatalf("expected write-write txs to spread across workers, got placements %+v", out.Txs)
 	}
-	if out.Txs[0].Placement.StartGas != out.Txs[1].Placement.StartGas {
+	if out.Txs[0].Execute.StartGas != out.Txs[1].Execute.StartGas {
 		t.Fatalf("expected write-write txs to be schedulable in parallel, got placements %+v", out.Txs)
 	}
 }
@@ -341,14 +341,14 @@ func TestConflictAwarePolicyWriteAfterReadCanSpreadAcrossWorkers(t *testing.T) {
 		t.Fatalf("expected second tx to be included without emission, got %+v", result)
 	}
 
-	out, err := policy.ForceEmitCurrent()
+	out, _, err := policy.ForceEmitCurrent()
 	if err != nil {
 		t.Fatalf("force emit current: %v", err)
 	}
-	if out.Txs[0].Placement.WorkerID == out.Txs[1].Placement.WorkerID {
+	if out.Txs[0].Execute.WorkerID == out.Txs[1].Execute.WorkerID {
 		t.Fatalf("expected write-after-read txs to spread across workers, got placements %+v", out.Txs)
 	}
-	if out.Txs[0].Placement.StartGas != out.Txs[1].Placement.StartGas {
+	if out.Txs[0].Execute.StartGas != out.Txs[1].Execute.StartGas {
 		t.Fatalf("expected write-after-read txs to be schedulable in parallel, got placements %+v", out.Txs)
 	}
 }

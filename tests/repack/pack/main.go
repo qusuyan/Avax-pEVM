@@ -40,7 +40,7 @@ func init() {
 	flag.StringVar(&currentStateDirArg, "current-state-dir", "", "Directory containing the VM state snapshot (db and chain-data-dir).")
 	flag.Uint64Var(&endBlockArg, "end-block", 1, "End block height to read (inclusive).")
 	flag.IntVar(&chanSizeArg, "chan-size", 100, "Buffer size for the block stream.")
-	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill or conflict_aware.")
+	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill, conflict_aware, or cross_worker_conflict.")
 	flag.Uint64Var(&workersArg, "workers", 1, "Number of worker queues available to the packer.")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 0, "Gas limit used by the packer.")
 	flag.UintVar(&lookaheadBatchesArg, "lookahead-batches", 1, "Number of transaction batches visible in each ingestion window.")
@@ -203,6 +203,8 @@ func parsePolicy(name string, constraints repack.Constraints) (repack.Policy, er
 		return repack.NewSequentialFillPolicy(constraints)
 	case "conflict_aware":
 		return repack.NewConflictAwarePolicy(constraints)
+	case "cross_worker_conflict":
+		return repack.NewCrossWorkerConflictPolicy(constraints)
 	default:
 		return nil, fmt.Errorf("unknown policy %q", name)
 	}

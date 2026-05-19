@@ -3,6 +3,7 @@ package repack
 import (
 	"testing"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 )
@@ -58,9 +59,9 @@ func (p *scriptedPolicy) PushCandidate(candidate Candidate) (PushResult, error) 
 	return PushResult{CandidateIncluded: true}, nil
 }
 
-func (p *scriptedPolicy) ForceEmitCurrent() (*PackedBlock, error) {
+func (p *scriptedPolicy) ForceEmitCurrent() (*PackedBlock, *blockexecutor.Schedule, error) {
 	p.forceEmit++
-	return p.flush(), nil
+	return p.flush(), nil, nil
 }
 
 func (p *scriptedPolicy) flush() *PackedBlock {
@@ -128,7 +129,8 @@ func (a *fakeAssembler) CurrentBlockGasLimit() uint64 {
 	return a.limits[len(a.limits)-1]
 }
 
-func (a *fakeAssembler) EmitCurrent(packed *PackedBlock) (*types.Block, error) {
+func (a *fakeAssembler) EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error) {
+	_ = schedule
 	if len(a.current) == 0 {
 		return nil, nil
 	}

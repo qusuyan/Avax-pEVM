@@ -3,6 +3,7 @@ package repack
 import (
 	"fmt"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/libevm/log"
 )
 
@@ -51,7 +52,7 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error)
 	}
 	tx := PackedTx{
 		Candidate: cand,
-		Placement: Placement{
+		Execute: Placement{
 			WorkerID: 0,
 			StartGas: p.usedGas,
 			EndGas:   p.usedGas + gasUsed,
@@ -63,8 +64,8 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error)
 	return result, nil
 }
 
-func (p *SequentialFillPolicy) ForceEmitCurrent() (*PackedBlock, error) {
-	return p.flush(), nil
+func (p *SequentialFillPolicy) ForceEmitCurrent() (*PackedBlock, *blockexecutor.Schedule, error) {
+	return p.flush(), nil, nil
 }
 
 func (p *SequentialFillPolicy) flush() *PackedBlock {

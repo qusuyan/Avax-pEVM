@@ -1,17 +1,26 @@
 package repack
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
+)
 
 type PushResult struct {
-	EmittedBlock      *PackedBlock
+	EmittedBlock    *PackedBlock
+	EmittedSchedule *blockexecutor.Schedule
 	CandidateIncluded bool
 }
 
 // Policy incrementally assigns observed source transactions to emitted packed blocks.
+//
+// Policies that do not produce a deterministic-executor schedule return nil for
+// the schedule slot in both PushResult and ForceEmitCurrent; downstream
+// consumers treat a nil schedule as "use the executor's algorithmic scheduling".
 type Policy interface {
 	Name() string
 	PushCandidate(candidate Candidate) (PushResult, error)
-	ForceEmitCurrent() (*PackedBlock, error)
+	ForceEmitCurrent() (*PackedBlock, *blockexecutor.Schedule, error)
 	GasLimit() uint64
 	NumWorkers() uint64
 }

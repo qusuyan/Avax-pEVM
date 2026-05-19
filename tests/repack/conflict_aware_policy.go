@@ -3,6 +3,7 @@ package repack
 import (
 	"fmt"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/libevm/log"
 )
 
@@ -74,7 +75,7 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	start := q.gasUsed
 	packed := PackedTx{
 		Candidate: candidate,
-		Placement: Placement{
+		Execute: Placement{
 			WorkerID: q.workerID,
 			StartGas: start,
 			EndGas:   start + gasUsed,
@@ -87,14 +88,14 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	return PushResult{CandidateIncluded: true}, nil
 }
 
-func (p *ConflictAwarePolicy) ForceEmitCurrent() (*PackedBlock, error) {
+func (p *ConflictAwarePolicy) ForceEmitCurrent() (*PackedBlock, *blockexecutor.Schedule, error) {
 	if len(p.current.Txs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	block := p.current
 	block.SortByStartGas()
 	p.resetCurrent()
-	return &block, nil
+	return &block, nil, nil
 }
 
 func (p *ConflictAwarePolicy) resetCurrent() {

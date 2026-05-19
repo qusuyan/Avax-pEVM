@@ -7,6 +7,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customheader"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
@@ -28,20 +29,24 @@ type BuildOptions struct {
 }
 
 type EmittedBlock struct {
-	Packed *PackedBlock
-	Block  *types.Block
+	Packed   *PackedBlock
+	Schedule *blockexecutor.Schedule
+	Block    *types.Block
 }
 
 // TxnBatchAssembler is the execution/materialization adapter used by
 // TxnBatchBuilder. Repack uses a chain-backed assembler; synthetic generators
 // such as microbench can provide their own implementation over generated
 // transaction streams.
+//
+// EmitCurrent receives the policy's full output: the packed block, and the
+// matching schedule for schedule-producing policies (nil otherwise).
 type TxnBatchAssembler interface {
 	ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error)
 	CommitCandidate(candidate Candidate) error
 	SetCurrentBlockGasLimit(gasLimit uint64) error
 	CurrentBlockGasLimit() uint64
-	EmitCurrent(packed *PackedBlock) (*types.Block, error)
+	EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error)
 	Close() error
 }
 
@@ -224,8 +229,9 @@ func (b *packedBlockBuilder) CommitCandidate(candidate Candidate) error {
 	return nil
 }
 
-// EmitCurrent finalizes, commits, and optionally writes the current repacked block.
-func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock) (*types.Block, error) {
+// EmitCurrent finalizes, commits, and optionally writes the current repacked
+// block and matching schedule.
+func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil packed block builder")
 	}
@@ -253,7 +259,7 @@ func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock) (*types.Block, err
 		return nil, fmt.Errorf("accept block %d into source chain: %w", block.NumberU64(), err)
 	}
 	if b.blockWriter != nil {
-		if err := b.blockWriter.WriteBlock(block); err != nil {
+		if err := b.blockWriter.WriteBlock(block, schedule); err != nil {
 			return nil, fmt.Errorf("write block %d: %w", block.NumberU64(), err)
 		}
 	}
@@ -266,6 +272,15 @@ func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock) (*types.Block, err
 	return block, nil
 }
 
+// applyPackedOrder reorders the live builder's tx list and receipts to match
+// the order the policy chose for the emitted block, recomputing
+// CumulativeGasUsed and TransactionIndex from that order. For
+// CrossWorkerConflictPolicy the policy's order is "block tx list == V-position
+// (commit) order", so the resulting CumulativeGasUsed is summed in V-position
+// order — not in the order txs were actually executed by the deterministic
+// scheduler. The consensus contract only requires that receipts and txs share
+// an order, which is preserved; consumers that need execution-order gas
+// progression must derive it from the schedule, not from the receipts.
 func (b *packedBlockBuilder) applyPackedOrder(packed *PackedBlock) error {
 	if packed == nil {
 		return nil
@@ -378,11 +393,11 @@ func (b *TxnBatchBuilder) Finish() ([]*EmittedBlock, error) {
 	return b.drainCurrentAndPending(true)
 }
 
-func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, error) {
+func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockexecutor.Schedule) (*EmittedBlock, error) {
 	if packed == nil {
 		return nil, nil
 	}
-	block, err := b.builder.EmitCurrent(packed)
+	block, err := b.builder.EmitCurrent(packed, schedule)
 	if err != nil {
 		return nil, err
 	}
@@ -402,8 +417,9 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock) (*EmittedBlock, e
 		}
 	}
 	return &EmittedBlock{
-		Packed: packed,
-		Block:  block,
+		Packed:   packed,
+		Schedule: schedule,
+		Block:    block,
 	}, nil
 }
 
@@ -482,11 +498,11 @@ func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 // input batches can continue filling it.
 func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
 	var out []*EmittedBlock
-	block, err := b.policy.ForceEmitCurrent()
+	block, schedule, err := b.policy.ForceEmitCurrent()
 	if err != nil {
 		return nil, err
 	}
-	emitted, err := b.emitPackedBlock(block)
+	emitted, err := b.emitPackedBlock(block, schedule)
 	if err != nil {
 		return nil, err
 	}
@@ -505,11 +521,11 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		if len(b.pending) == 0 && !flushTail {
 			break
 		}
-		block, err := b.policy.ForceEmitCurrent()
+		block, schedule, err := b.policy.ForceEmitCurrent()
 		if err != nil {
 			return nil, err
 		}
-		emitted, err := b.emitPackedBlock(block)
+		emitted, err := b.emitPackedBlock(block, schedule)
 		if err != nil {
 			return nil, err
 		}
@@ -533,7 +549,7 @@ func (b *TxnBatchBuilder) tryCandidate(tx *types.Transaction, batchID uint64, se
 		if result.CandidateIncluded {
 			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", tx.Hash())
 		}
-		emitted, err := b.emitPackedBlock(result.EmittedBlock)
+		emitted, err := b.emitPackedBlock(result.EmittedBlock, result.EmittedSchedule)
 		return emitted, false, err
 	}
 	if !result.CandidateIncluded {

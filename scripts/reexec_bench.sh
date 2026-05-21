@@ -34,6 +34,10 @@ while true; do
   esac
 done
 
+# Set up: disable hyperthreading, set CPU governor to performance
+echo off | sudo tee /sys/devices/system/cpu/smt/control
+sudo cpupower frequency-set -g performance
+
 if [[ -z "$BLOCK_DIR" ]]; then
     echo "Error: Missing block directory"
     exit 1
@@ -76,6 +80,7 @@ if [[ -n "$PROFILE" ]]; then
   export CORETH_CPU_PPROF_FILE="$OUTPUT_DIR/$SERIAL_CONFIG.prof"
 fi
 
+sudo sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
 taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
   --current-state-dir=$WORK_DIR \
   --block-dir=$BLOCK_DIR \
@@ -102,6 +107,7 @@ for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
       export CORETH_CPU_PPROF_FILE="$OUTPUT_DIR/$TEST_CONFIG-$WORKER_COUNT.prof"
     fi
 
+    sudo sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
     taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
       --current-state-dir=$WORK_DIR \
       --block-dir=$BLOCK_DIR \

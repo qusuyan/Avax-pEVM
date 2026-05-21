@@ -24,8 +24,7 @@ const defaultRepackedBlockGapSeconds = 1200
 
 // BuildOptions configures emitted repacked block materialization.
 type BuildOptions struct {
-	BlockWriter        BlockWriter
-	ScaleBlockGasLimit bool
+	BlockWriter BlockWriter
 }
 
 type EmittedBlock struct {
@@ -70,14 +69,13 @@ type pendingEntry struct {
 
 // packedBlockBuilder owns the live state of the repacked block currently under construction.
 type packedBlockBuilder struct {
-	config        *params.ChainConfig
-	sourceChain   *core.BlockChain
-	parent        *types.Block
-	engine        consensus.Engine
-	blockGasLimit uint64
-	blockWriter   BlockWriter
-	chainView     *repackedChainView
-	executor      *Executor
+	config      *params.ChainConfig
+	sourceChain *core.BlockChain
+	parent      *types.Block
+	engine      consensus.Engine
+	blockWriter BlockWriter
+	chainView   *repackedChainView
+	executor    *Executor
 
 	statedb    *state.StateDB
 	blockState parallel.BlockState
@@ -94,7 +92,6 @@ func newPackedBlockBuilder(
 	sourceChain *core.BlockChain,
 	parent *types.Block,
 	engine consensus.Engine,
-	policy Policy,
 	opts *BuildOptions,
 ) (*packedBlockBuilder, error) {
 	if config == nil {
@@ -117,14 +114,6 @@ func newPackedBlockBuilder(
 		executor:    NewExecutor(sourceChain),
 	}
 	if opts != nil {
-		scaleFactor := uint64(1)
-		if opts.ScaleBlockGasLimit {
-			// Research-only mode: scale the logical per-worker gas limit into a
-			// concrete block gas limit. The default uses the normal Coreth
-			// gas-limit rule for validator-compatible blocks.
-			scaleFactor = policy.NumWorkers()
-		}
-		builder.blockGasLimit = policy.GasLimit() * scaleFactor
 		builder.blockWriter = opts.BlockWriter
 	}
 	builder.chainView = newRepackedChainView(sourceChain, config, parent, engine)
@@ -147,7 +136,7 @@ func NewChainTxnBatchBuilder(
 	if policy == nil {
 		return nil, fmt.Errorf("nil policy")
 	}
-	builder, err := newPackedBlockBuilder(config, sourceChain, parent, engine, policy, opts)
+	builder, err := newPackedBlockBuilder(config, sourceChain, parent, engine, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +398,7 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 		}
 		return nil, nil
 	}
-	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len(), "gasLimit", block.GasLimit())
+	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len(), "gasLimit", b.policy.GasLimit()*b.policy.NumWorkers())
 	if len(packed.Txs) != block.Transactions().Len() {
 		return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted block tx count %d", len(packed.Txs), block.Transactions().Len())
 	}
@@ -573,7 +562,7 @@ func (b *packedBlockBuilder) beginBlock() error {
 	if err != nil {
 		return fmt.Errorf("open state at parent root %s: %w", b.parent.Root().Hex(), err)
 	}
-	header, err := makeRepackedHeader(b.config, b.parent, statedb, b.engine, b.chainView, b.blockGasLimit)
+	header, err := makeRepackedHeader(b.config, b.parent, statedb, b.engine, b.chainView)
 	if err != nil {
 		return err
 	}
@@ -597,19 +586,14 @@ func makeRepackedHeader(
 	statedb *state.StateDB,
 	engine consensus.Engine,
 	chainView consensus.ChainHeaderReader,
-	blockGasLimit uint64,
 ) (*types.Header, error) {
 	time := parent.Time() + defaultRepackedBlockGapSeconds
 	timeMS := customtypes.HeaderTimeMilliseconds(parent.Header()) + defaultRepackedBlockGapSeconds*1000
 
 	extra := params.GetExtra(config)
-	gasLimit := blockGasLimit
-	if gasLimit == 0 {
-		var err error
-		gasLimit, err = customheader.GasLimit(extra, parent.Header(), timeMS)
-		if err != nil {
-			return nil, fmt.Errorf("calculate gas limit: %w", err)
-		}
+	gasLimit, err := customheader.GasLimit(extra, parent.Header(), timeMS)
+	if err != nil {
+		return nil, fmt.Errorf("calculate gas limit: %w", err)
 	}
 	baseFee, err := customheader.BaseFee(extra, parent.Header(), timeMS)
 	if err != nil {

@@ -47,8 +47,10 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 }
 
 // ObserveEmittedBlock records one emitted packed block in the running summary.
-// Packed-block metrics are computed from the policy output, while utilization
-// is computed against the actual emitted block gas limit when available.
+// Packed-block metrics are computed from the policy output. Utilization is
+// computed against the configured per-worker gas limit times the worker count,
+// not the emitted block header's gas limit (which is set by Coreth's ACP-176
+// rule and would otherwise dominate the denominator).
 func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block) {
 	var packedGasUsed uint64
 	for _, packedTx := range packed.Txs {
@@ -57,10 +59,9 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	}
 	paddingGas := packed.PaddingGas(b.summary.Constraints.GasLimit)
 	utilizationGasUsed := packedGasUsed
-	utilizationGasLimit := packed.GasLimit
+	utilizationGasLimit := b.summary.Constraints.GasLimit * b.summary.Constraints.Workers
 	if block != nil {
 		utilizationGasUsed = block.GasUsed()
-		utilizationGasLimit = block.GasLimit()
 	}
 
 	b.summary.PackedBlockCount++

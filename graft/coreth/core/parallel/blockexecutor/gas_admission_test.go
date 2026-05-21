@@ -228,8 +228,8 @@ func TestSequentialValidateMVCCExecutorFactoryRejectsNilRuntime(t *testing.T) {
 	}
 }
 
-func TestDeterministicMVCCExecutorFactoryRejectsNilRuntime(t *testing.T) {
-	ex, err := NewDeterministicMVCCExecutorFactory(Config{Workers: 2}, nilRuntimeBuilder{})
+func TestDeterministicExecutorFactoryRejectsNilRuntime(t *testing.T) {
+	ex, err := NewDeterministicExecutorFactory(Config{Workers: 2}, nilRuntimeBuilder{})
 	if err == nil {
 		t.Fatalf("expected nil runtime error, got nil")
 	}
@@ -321,7 +321,7 @@ func TestDeterministicExecutorUsesPerWorkerGasAdmission(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
 	runtimeCfg := newTestRuntime(2, recorder)
 	runtimeCfg.BlockGasLimit = 17
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -347,5 +347,98 @@ func TestDeterministicExecutorUsesPerWorkerGasAdmission(t *testing.T) {
 		if got != 17 {
 			t.Fatalf("worker %d initial remaining gas = %d, want 17", workerID, got)
 		}
+	}
+}
+
+func TestDeterministicSharedGasExecutorUsesSharedGasAdmission(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{})
+	runtimeCfg := newTestRuntime(2, recorder)
+	runtimeCfg.BlockGasLimit = 17
+	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg, func(_ int) gasAdmission {
+		return newSharedGasAdmission(runtimeCfg.BlockGasLimit)
+	})
+	if err != nil {
+		t.Fatalf("new executor failed: %v", err)
+	}
+
+	admission, ok := ex.core.gasAdmission.(*sharedGasAdmission)
+	if !ok {
+		t.Fatalf("shared-gas deterministic executor gas admission type = %T, want *sharedGasAdmission", ex.core.gasAdmission)
+	}
+	// The shared admission seeds remaining gas from the block limit and serves
+	// the same value to every worker.
+	for workerID := 0; workerID < 2; workerID++ {
+		got, err := admission.RemainingGas(workerID)
+		if err != nil {
+			t.Fatalf("worker %d remaining gas: %v", workerID, err)
+		}
+		if got != 17 {
+			t.Fatalf("worker %d initial remaining gas = %d, want 17", workerID, got)
+		}
+	}
+}
+
+func TestDeterministicSharedGasExecutorFactoryRejectsNilRuntime(t *testing.T) {
+	ex, err := NewDeterministicSharedGasExecutorFactory(Config{Workers: 2}, nilRuntimeBuilder{})
+	if err == nil {
+		t.Fatalf("expected nil runtime error, got nil")
+	}
+	if err.Error() != "nil runtime" {
+		t.Fatalf("unexpected error: got %q want %q", err.Error(), "nil runtime")
+	}
+	if ex != nil {
+		t.Fatalf("expected nil executor on error, got %#v", ex)
+	}
+}
+
+func TestFactoryByTypeResolvesDeterministicSharedGas(t *testing.T) {
+	got := FactoryByType(ExecutorTypeDeterministicSharedGas)
+	if got == nil {
+		t.Fatalf("FactoryByType(%q) = nil, want non-nil", ExecutorTypeDeterministicSharedGas)
+	}
+	if _, err := got(Config{Workers: 1}, nilRuntimeBuilder{}); err == nil || err.Error() != "nil runtime" {
+		t.Fatalf("resolved factory did not behave like NewDeterministicSharedGasExecutorFactory: %v", err)
+	}
+}
+
+// fixedRuntimeBuilder returns the same pre-built *Runtime from every
+// constructor. It is just enough for tests that need to drive an executor
+// factory through its real public entry point.
+type fixedRuntimeBuilder struct {
+	runtime *Runtime
+}
+
+func (b fixedRuntimeBuilder) NewLastWriterWinsRuntime() (*Runtime, error) { return b.runtime, nil }
+func (b fixedRuntimeBuilder) NewMVCCRuntime() (*Runtime, error)           { return b.runtime, nil }
+func (b fixedRuntimeBuilder) NewBlockSTMRuntime() (*Runtime, error)       { return b.runtime, nil }
+
+// TestDeterministicSharedGasExecutorDoublesBlockGasLimit pins the
+// measurement-mode budget rule: the shared admission must be seeded with
+// 2x the block gas limit so worst-case re-execution (every tx re-runs once)
+// cannot starve the pool. See deterministicSharedGasBudgetMultiplier.
+func TestDeterministicSharedGasExecutorDoublesBlockGasLimit(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{})
+	runtimeCfg := newTestRuntime(0, recorder)
+	runtimeCfg.BlockGasLimit = 17
+
+	ex, err := NewDeterministicSharedGasExecutorFactory(Config{Workers: 2}, fixedRuntimeBuilder{runtime: runtimeCfg})
+	if err != nil {
+		t.Fatalf("new executor failed: %v", err)
+	}
+	detEx, ok := ex.(*DeterministicExecutor)
+	if !ok {
+		t.Fatalf("factory returned %T, want *DeterministicExecutor", ex)
+	}
+	admission, ok := detEx.core.gasAdmission.(*sharedGasAdmission)
+	if !ok {
+		t.Fatalf("expected *sharedGasAdmission, got %T", detEx.core.gasAdmission)
+	}
+	want := uint64(17) * deterministicSharedGasBudgetMultiplier
+	got, err := admission.RemainingGas(0)
+	if err != nil {
+		t.Fatalf("remaining gas: %v", err)
+	}
+	if got != want {
+		t.Fatalf("shared-gas budget = %d, want %d (= block limit %d * %d)", got, want, runtimeCfg.BlockGasLimit, deterministicSharedGasBudgetMultiplier)
 	}
 }

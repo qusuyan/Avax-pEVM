@@ -53,9 +53,12 @@ SORT_COLUMNS = {
 
 # Recognized executors. The order is also the canonical plotting order, so
 # adding a new executor here automatically slots it into all plots.
+# Note: list the longer "deterministic-shared-gas" before "deterministic" so
+# the regex alternation finds the more specific match first.
 EXECUTORS = (
     "sequential-validate",
-    "deterministic-mvcc",
+    "deterministic-shared-gas",
+    "deterministic",
     "block-stm",
 )
 PARALLEL_FILE_RE = re.compile(
@@ -77,12 +80,14 @@ COLOR_CYCLE = [
 ]
 EXECUTOR_COLORS = {
     "sequential-validate": "#4c78a8",
-    "deterministic-mvcc": "#e45756",
+    "deterministic": "#e45756",
+    "deterministic-shared-gas": "#f58518",
     "block-stm": "#54a24b",
 }
 EXECUTOR_LABELS = {
     "sequential-validate": "SeqVal",
-    "deterministic-mvcc": "DetMVCC",
+    "deterministic": "Det",
+    "deterministic-shared-gas": "Det+SharedGas",
     "block-stm": "BlockSTM",
 }
 DEFAULT_WARMUP_ROWS = 1000

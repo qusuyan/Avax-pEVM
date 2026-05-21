@@ -150,10 +150,10 @@ func TestStateProcessorParallelExecutorEquivalenceMultiWorker(t *testing.T) {
 
 	for _, workers := range []int{2, 4, 8} {
 		workers := workers
-		t.Run("deterministic_mvcc_workers_"+big.NewInt(int64(workers)).String(), func(t *testing.T) {
+		t.Run("deterministic_workers_"+big.NewInt(int64(workers)).String(), func(t *testing.T) {
 			for i := 0; i < 5; i++ {
 				got := runMixedOpsBlock(t, alloc, txs, senders, receivers, logContract, storeContract, vm.Config{
-					ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory),
+					ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory),
 					ParallelExecutionWorkers: workers,
 				})
 				assertRunEquivalent(t, baseline, got)
@@ -173,7 +173,7 @@ func TestStateProcessorProcessFinalizesAcrossExecutionModes(t *testing.T) {
 		{name: "parallel-sequential", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialExecutorFactory)}},
 		{name: "parallel-sequential-validate", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 2}},
 		{name: "parallel-sequential-validate-mvcc", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateMVCCExecutorFactory), ParallelExecutionWorkers: 2}},
-		{name: "parallel-deterministic-mvcc", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory), ParallelExecutionWorkers: 2}},
+		{name: "parallel-deterministic", vmCfg: vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory), ParallelExecutionWorkers: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			finalizeCalls := 0

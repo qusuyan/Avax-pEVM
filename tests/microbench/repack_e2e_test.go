@@ -67,7 +67,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 			},
 		},
 		{
-			name: "deterministic-mvcc_w4_delta/numtxns_20000/gas_300000000/read",
+			name: "deterministic_w4_delta/numtxns_20000/gas_300000000/read",
 			cfg: repackE2EConfig{
 				NumContracts: 10000,
 				ZipfS:        0,
@@ -76,7 +76,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 				NumTxns:      20_000,
 				Operation:    ReadOnly,
 				NumWorkers:   4,
-				ExecutorType: blockexecutor.ExecutorTypeDeterministicMVCC,
+				ExecutorType: blockexecutor.ExecutorTypeDeterministic,
 				TxnStateType: parallel.TxnStateTypeDelta,
 				StateScheme:  customrawdb.FirewoodScheme,
 				GasLimit:     defaultGasLimit,
@@ -475,7 +475,7 @@ func smallRepackE2EConfig() repackE2EConfig {
 		NumTxns:      12,
 		Operation:    WriteOnly,
 		NumWorkers:   2,
-		ExecutorType: blockexecutor.ExecutorTypeDeterministicMVCC,
+		ExecutorType: blockexecutor.ExecutorTypeDeterministic,
 		TxnStateType: parallel.TxnStateTypeDelta,
 		GasLimit:     2_000_000,
 	}

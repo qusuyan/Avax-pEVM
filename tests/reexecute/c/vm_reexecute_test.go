@@ -33,7 +33,7 @@ func TestResolvePredefinedConfigBlockSTM(t *testing.T) {
 	require.Equal(float64(4), config["parallel-execution-workers"])
 }
 
-func TestResolvePredefinedConfigDeterministicMVCC(t *testing.T) {
+func TestResolvePredefinedConfigDeterministic(t *testing.T) {
 	require := require.New(t)
 	core.SkipCoinbase = false
 	t.Cleanup(func() {
@@ -41,7 +41,7 @@ func TestResolvePredefinedConfigDeterministicMVCC(t *testing.T) {
 	})
 
 	configBytes, err := resolvePredefinedConfig(
-		"firewood+parallel-deterministic-mvcc-delta",
+		"firewood+parallel-deterministic-delta",
 		map[string]any{"parallel-execution-workers": 4},
 	)
 	require.NoError(err)
@@ -50,7 +50,7 @@ func TestResolvePredefinedConfigDeterministicMVCC(t *testing.T) {
 	var config map[string]any
 	require.NoError(json.Unmarshal(configBytes, &config))
 	require.Equal("firewood", config["state-scheme"])
-	require.Equal("deterministic-mvcc", config["parallel-execution-type"])
+	require.Equal("deterministic", config["parallel-execution-type"])
 	require.Equal("delta", config[parallelTxnStateTypeKey])
 	require.Equal(float64(4), config["parallel-execution-workers"])
 }

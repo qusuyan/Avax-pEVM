@@ -38,16 +38,16 @@ func TestAlignedSchedulerGasExecutorEnablesAndRestoresKnob(t *testing.T) {
 	}
 }
 
-func TestBuildExecutorCasesIncludesAlignedDeterministicMVCC(t *testing.T) {
+func TestBuildExecutorCasesIncludesAlignedDeterministic(t *testing.T) {
 	cases := buildExecutorCases()
 	for _, c := range cases {
-		if c.executorType == executorTypeDeterministicMVCCAligned &&
+		if c.executorType == executorTypeDeterministicAligned &&
 			c.workers == 4 &&
 			c.txnStateType == parallel.TxnStateTypeDelta {
 			return
 		}
 	}
-	t.Fatalf("expected executor cases to include %s_w4_%s", executorTypeDeterministicMVCCAligned, parallel.TxnStateTypeDelta)
+	t.Fatalf("expected executor cases to include %s_w4_%s", executorTypeDeterministicAligned, parallel.TxnStateTypeDelta)
 }
 
 func TestBuildExecutorCasesIncludesBlockSTMBase(t *testing.T) {

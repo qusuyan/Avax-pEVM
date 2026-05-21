@@ -216,6 +216,16 @@ func newPerWorkerTestExecutorCore(runtimeCfg *Runtime, workerCount int) (*execut
 	return newExecutorCore(runtimeCfg, workerCount, newPerWorkerGasAdmission(workerCount, runtimeCfg.BlockGasLimit))
 }
 
+// newDeterministicTestExecutor wraps the production constructor with the
+// per-worker gas admission used by the deterministic executor in production.
+// Tests that only care about the scheduler should use this; tests targeting
+// admission choice should call newDeterministicExecutor directly.
+func newDeterministicTestExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicExecutor, error) {
+	return newDeterministicExecutor(cfg, runtimeCfg, func(workers int) gasAdmission {
+		return newPerWorkerGasAdmission(workers, runtimeCfg.BlockGasLimit)
+	})
+}
+
 type nilRuntimeBuilder struct{}
 
 func (nilRuntimeBuilder) NewLastWriterWinsRuntime() (*Runtime, error) { return nil, nil }

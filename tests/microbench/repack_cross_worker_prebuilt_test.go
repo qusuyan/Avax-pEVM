@@ -291,11 +291,11 @@ func TestCrossWorkerPolicySchedulesRunOnPrebuiltExecutor(t *testing.T) {
 		/*blockGasLimit=*/ 2_000_000,
 	)
 
-	// Reference: algorithmic deterministic MVCC executor consumes the same
+	// Reference: algorithmic deterministic executor consumes the same
 	// blocks (it ignores any installed schedule) and produces receipts via
 	// its own scheduling. Its receipts are the ground truth.
 	refVMCfg := vm.Config{
-		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory),
+		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory),
 		ParallelExecutionWorkers: 2,
 		ParallelTxnStateType:     parallel.TxnStateFactoryByType(parallel.TxnStateTypeDelta),
 	}
@@ -311,7 +311,7 @@ func TestCrossWorkerPolicySchedulesRunOnPrebuiltExecutor(t *testing.T) {
 	// Deploy blocks were not produced by the cross-worker policy, so they
 	// get a trivial single-worker sequential schedule.
 	prebuiltVMCfg := vm.Config{
-		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicMVCCPrebuiltExecutorFactory),
+		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicPrebuiltExecutorFactory),
 		ParallelExecutionWorkers: 2,
 		ParallelTxnStateType:     parallel.TxnStateFactoryByType(parallel.TxnStateTypeDelta),
 	}
@@ -372,7 +372,7 @@ func TestCrossWorkerPolicyAllIndependentBlocksRunOnPrebuiltExecutor(t *testing.T
 	defer blockexecutor.SetCurrentSchedule(prev)
 
 	prebuiltVMCfg := vm.Config{
-		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicMVCCPrebuiltExecutorFactory),
+		ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicPrebuiltExecutorFactory),
 		ParallelExecutionWorkers: 4,
 		ParallelTxnStateType:     parallel.TxnStateFactoryByType(parallel.TxnStateTypeDelta),
 	}

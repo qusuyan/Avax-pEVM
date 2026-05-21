@@ -10,8 +10,8 @@ from pathlib import Path
 import pandas as pd
 
 
-DEFAULT_BASELINE = "deterministic-mvcc"
-DEFAULT_CANDIDATE = "deterministic-mvcc-aligned"
+DEFAULT_BASELINE = "deterministic"
+DEFAULT_CANDIDATE = "deterministic-aligned"
 DEFAULT_METRIC = "exec_time_us"
 DEFAULT_GROUP_COLUMNS = [
     "num_keys",

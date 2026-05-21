@@ -15,7 +15,7 @@ import (
 
 func TestDeterministicExecutorSamplesVersionsFromWorkerGas(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
-	ex, err := newDeterministicExecutor(Config{Workers: 1}, newTestRuntime(3, recorder))
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, newTestRuntime(3, recorder))
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestDeterministicExecutorCommitVersionUsesPrechargedCommitGas(t *testing.T)
 		}
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 1}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestDeterministicExecutorCommitVersionUsesPrechargedCommitGas(t *testing.T)
 
 func TestDeterministicExecutorRespectsMinGasGating(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, newTestRuntime(3, recorder))
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, newTestRuntime(3, recorder))
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestDeterministicExecutorLeastGasSchedulingBreaksTiesByWorkerID(t *testing.
 
 func TestDeterministicExecutorRejectsTooManyWorkersForPackedOrdering(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
-	_, err := newDeterministicExecutor(Config{Workers: deterministicVersionIndexLimit}, newTestRuntime(1, recorder))
+	_, err := newDeterministicTestExecutor(Config{Workers: deterministicVersionIndexLimit}, newTestRuntime(1, recorder))
 	if err == nil {
 		t.Fatal("expected too-many-workers configuration to fail")
 	}
@@ -175,7 +175,7 @@ func TestDeterministicExecutorRejectsTooManyWorkersForPackedOrdering(t *testing.
 
 func TestDeterministicExecutorRejectsTooManyTransactionsForPackedOrdering(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
-	_, err := newDeterministicExecutor(Config{Workers: 1}, newTestRuntime(deterministicVersionIndexLimit, recorder))
+	_, err := newDeterministicTestExecutor(Config{Workers: 1}, newTestRuntime(deterministicVersionIndexLimit, recorder))
 	if err == nil {
 		t.Fatal("expected too-many-transactions configuration to fail")
 	}
@@ -207,7 +207,7 @@ func TestDeterministicExecutorChainsValidationOnCurrentWorker(t *testing.T) {
 		return &ExecutionResult{GasUsed: uint64(txIndex + 1)}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -286,7 +286,7 @@ func TestDeterministicExecutorValidationAfterPriorValidationStartsCanBeatLaterCo
 		return &ExecutionResult{GasUsed: 1}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestDeterministicExecutorPostCommitCanValidateSuccessorBeforeLeastGasTurn(t
 		return &ExecutionResult{GasUsed: 1}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -481,7 +481,7 @@ func TestDeterministicExecutorValidationOwnershipDoesNotDependOnPeerExecutionCom
 				return &ExecutionResult{GasUsed: uint64(txIndex + 1)}, nil
 			}
 
-			ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+			ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 			if err != nil {
 				t.Fatalf("new executor failed: %v", err)
 			}
@@ -565,7 +565,7 @@ func TestDeterministicExecutorSameWorkerSameGasStillAdvancesValidationChain(t *t
 		return &ExecutionResult{GasUsed: 0}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 1}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -607,7 +607,7 @@ func TestDeterministicExecutorReexecUsesFreshSnapshot(t *testing.T) {
 		return &ExecutionResult{GasUsed: uint64(txIndex + 1)}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestDeterministicExecutorCommitVersionsUniqueAtSameGas(t *testing.T) {
 		return &ExecutionResult{GasUsed: 0}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 1}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -738,7 +738,7 @@ func TestDeterministicExecutorCommitVersionStaysMonotonicAfterEarlierValidationS
 		return &ExecutionResult{GasUsed: 1}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -786,7 +786,7 @@ func TestDeterministicExecutorEarlierValidationStartDoesNotTransferLaterCommitOw
 		recorder.mu.Unlock()
 		return &ExecutionResult{GasUsed: 1}, nil
 	}
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -935,7 +935,7 @@ func TestDeterministicExecutorAcquireNextTaskStillClaimsValidationWhenExecQueueE
 
 func TestDeterministicExecutorPerWorkerGasDoesNotBreakReceiptCumulativeGas(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, newTestRuntime(3, recorder))
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, newTestRuntime(3, recorder))
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}
@@ -984,7 +984,7 @@ func TestDeterministicExecutorContextCancellation(t *testing.T) {
 		return &ExecutionResult{GasUsed: 1}, nil
 	}
 
-	ex, err := newDeterministicExecutor(Config{Workers: 2}, runtimeCfg)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
 	}

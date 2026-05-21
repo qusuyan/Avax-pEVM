@@ -40,9 +40,10 @@ type deterministicClaim struct {
 	txIndex int
 }
 
-// DeterministicExecutor implements the deterministic MVCC scheduler described
-// in the design doc. It keeps the existing sequential-validation executor
-// intact as a separate research path.
+// DeterministicExecutor implements the deterministic scheduler described in
+// the design doc (MVCC is implied — it's a precondition for determinism, not
+// a distinguishing feature). It keeps the existing sequential-validation
+// executor intact as a separate research path.
 type DeterministicExecutor struct {
 	cfg        Config
 	core       *executorCore
@@ -50,7 +51,12 @@ type DeterministicExecutor struct {
 	txExecData []slotData
 }
 
-func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicExecutor, error) {
+// newDeterministicExecutor builds the deterministic executor. The admission
+// factory is injected so the scheduler implementation is shared between the
+// per-worker gas variant (`deterministic`) and the shared gas variant
+// (`deterministic-shared-gas`); it receives the resolved worker count so a
+// per-worker admission can size itself correctly.
+func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime, newAdmission func(workers int) gasAdmission) (*DeterministicExecutor, error) {
 	workers := cfg.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
@@ -61,7 +67,7 @@ func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicEx
 	if len(runtimeCfg.Txs) >= deterministicVersionIndexLimit {
 		return nil, fmt.Errorf("tx count %d exceeds deterministic packing limit %d", len(runtimeCfg.Txs), deterministicVersionIndexLimit)
 	}
-	core, err := newExecutorCore(runtimeCfg, workers, newPerWorkerGasAdmission(workers, runtimeCfg.BlockGasLimit))
+	core, err := newExecutorCore(runtimeCfg, workers, newAdmission(workers))
 	if err != nil {
 		return nil, err
 	}

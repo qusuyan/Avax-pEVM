@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	ExecutorTypeSequential              = "sequential"
-	ExecutorTypeSequentialValidate      = "sequential-validate"
-	ExecutorTypeSequentialValidateMVCC  = "sequential-validate-mvcc"
-	ExecutorTypeDeterministicMVCC       = "deterministic-mvcc"
-	ExecutorTypeDeterministicMVCCPrebuilt = "deterministic-mvcc-prebuilt"
-	ExecutorTypeBlockSTM                = "block-stm"
+	ExecutorTypeSequential             = "sequential"
+	ExecutorTypeSequentialValidate     = "sequential-validate"
+	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
+	ExecutorTypeDeterministic          = "deterministic"
+	ExecutorTypeDeterministicSharedGas = "deterministic-shared-gas"
+	ExecutorTypeDeterministicPrebuilt  = "deterministic-prebuilt"
+	ExecutorTypeBlockSTM               = "block-stm"
 )
 
 type Factory func(cfg Config, b Builder) (Executor, error)
@@ -85,7 +86,7 @@ func NewSequentialValidateMVCCExecutorFactory(cfg Config, b Builder) (Executor, 
 	return newSequentialValidateExecutor(cfg, r)
 }
 
-func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error) {
+func NewDeterministicExecutorFactory(cfg Config, b Builder) (Executor, error) {
 	r, err := b.NewMVCCRuntime()
 	if err != nil {
 		return nil, err
@@ -93,16 +94,49 @@ func NewDeterministicMVCCExecutorFactory(cfg Config, b Builder) (Executor, error
 	if r == nil {
 		return nil, fmt.Errorf("nil runtime")
 	}
-	return newDeterministicExecutor(cfg, r)
+	return newDeterministicExecutor(cfg, r, func(workers int) gasAdmission {
+		return newPerWorkerGasAdmission(workers, r.BlockGasLimit)
+	})
 }
 
-// NewDeterministicMVCCPrebuiltExecutorFactory builds the prebuilt-schedule
+// NewDeterministicSharedGasExecutorFactory builds the deterministic executor
+// with the shared (block-wide) gas admission used by the OCC and sequential
+// executors. It is intended as a measurement counterpart to `deterministic`
+// so the overhead of per-worker gas admission can be attributed independently
+// from the scheduler/MVCC bookkeeping. See
+// doc/done/deterministic_shared_gas_design.md.
+//
+// Measurement-mode budget: the shared admission is seeded with 2x the block
+// gas limit. The deterministic scheduler may re-execute a transaction during
+// validation, and each re-execution burns gas on the worker EVM that
+// ultimately draws against the same shared pool. In the worst case every tx
+// re-executes once, so doubling the pool ensures the admission never
+// short-circuits a re-execution and we measure scheduler/MVCC overhead, not
+// gas-limit artifacts. The per-worker variant doesn't need this because each
+// worker has its own budget.
+const deterministicSharedGasBudgetMultiplier = 2
+
+func NewDeterministicSharedGasExecutorFactory(cfg Config, b Builder) (Executor, error) {
+	r, err := b.NewMVCCRuntime()
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("nil runtime")
+	}
+	sharedBudget := r.BlockGasLimit * deterministicSharedGasBudgetMultiplier
+	return newDeterministicExecutor(cfg, r, func(_ int) gasAdmission {
+		return newSharedGasAdmission(sharedBudget)
+	})
+}
+
+// NewDeterministicPrebuiltExecutorFactory builds the prebuilt-schedule
 // deterministic executor described in
 // doc/prebuilt_schedule_deterministic_executor_design.md. It consumes the
 // schedule previously installed via SetCurrentSchedule, partitioning into
 // per-worker queues. A nil or missing schedule is reported as a parse-time
 // ScheduleInvalidError.
-func NewDeterministicMVCCPrebuiltExecutorFactory(cfg Config, b Builder) (Executor, error) {
+func NewDeterministicPrebuiltExecutorFactory(cfg Config, b Builder) (Executor, error) {
 	r, err := b.NewMVCCRuntime()
 	if err != nil {
 		return nil, err
@@ -134,10 +168,12 @@ func NewBlockSTMExecutorFactory(cfg Config, b Builder) (Executor, error) {
 
 func FactoryByType(executorType string) Factory {
 	switch executorType {
-	case ExecutorTypeDeterministicMVCC:
-		return NewDeterministicMVCCExecutorFactory
-	case ExecutorTypeDeterministicMVCCPrebuilt:
-		return NewDeterministicMVCCPrebuiltExecutorFactory
+	case ExecutorTypeDeterministic:
+		return NewDeterministicExecutorFactory
+	case ExecutorTypeDeterministicSharedGas:
+		return NewDeterministicSharedGasExecutorFactory
+	case ExecutorTypeDeterministicPrebuilt:
+		return NewDeterministicPrebuiltExecutorFactory
 	case ExecutorTypeSequentialValidate:
 		return NewSequentialValidateExecutorFactory
 	case ExecutorTypeSequentialValidateMVCC:

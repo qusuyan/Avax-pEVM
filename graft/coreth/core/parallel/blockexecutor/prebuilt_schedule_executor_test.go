@@ -270,7 +270,7 @@ func TestPrebuiltScheduleRule3HappyPath(t *testing.T) {
 
 func TestPrebuiltScheduleEquivalenceReceipts(t *testing.T) {
 	recAlgo := newRuntimeRecorder(nil)
-	algo, err := newDeterministicExecutor(Config{Workers: 1}, newTestRuntime(3, recAlgo))
+	algo, err := newDeterministicTestExecutor(Config{Workers: 1}, newTestRuntime(3, recAlgo))
 	if err != nil {
 		t.Fatalf("algo new: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestSetCurrentScheduleHandoff(t *testing.T) {
 }
 
 func TestFactoryByTypeRegistersPrebuilt(t *testing.T) {
-	if FactoryByType(ExecutorTypeDeterministicMVCCPrebuilt) == nil {
+	if FactoryByType(ExecutorTypeDeterministicPrebuilt) == nil {
 		t.Fatal("factory not registered")
 	}
 }

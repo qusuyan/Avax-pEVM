@@ -105,21 +105,34 @@ var (
 			"parallel-execution-type": "sequential-validate",
 			"parallel-txn-state-type": "delta"
 		}`,
-		"parallel-deterministic-mvcc-base": `{
-			"parallel-execution-type": "deterministic-mvcc",
+		"parallel-deterministic-base": `{
+			"parallel-execution-type": "deterministic",
 			"parallel-txn-state-type": "base"
 		}`,
-		"parallel-deterministic-mvcc-delta": `{
-			"parallel-execution-type": "deterministic-mvcc",
+		"parallel-deterministic-delta": `{
+			"parallel-execution-type": "deterministic",
 			"parallel-txn-state-type": "delta"
 		}`,
-		// Prebuilt-schedule deterministic MVCC. Requires that each block in
+		// Deterministic executor with the block-wide shared gas admission used
+		// by the OCC executors. Same scheduler and MVCC bookkeeping as
+		// "deterministic", swapped admission only. Intended for measuring
+		// the overhead contributed by per-worker gas admission. See
+		// doc/done/deterministic_shared_gas_design.md.
+		"parallel-deterministic-shared-gas-base": `{
+			"parallel-execution-type": "deterministic-shared-gas",
+			"parallel-txn-state-type": "base"
+		}`,
+		"parallel-deterministic-shared-gas-delta": `{
+			"parallel-execution-type": "deterministic-shared-gas",
+			"parallel-txn-state-type": "delta"
+		}`,
+		// Prebuilt-schedule deterministic executor. Requires that each block in
 		// the replay range have its schedule stored at
 		// reexecute.ScheduleKey(height) in the source LevelDB (produced by a
 		// schedule-emitting policy such as CrossWorkerConflictPolicy). See
 		// doc/reexecute_with_prebuilt_schedule_design.md.
-		"parallel-deterministic-mvcc-prebuilt-delta": `{
-			"parallel-execution-type": "deterministic-mvcc-prebuilt",
+		"parallel-deterministic-prebuilt-delta": `{
+			"parallel-execution-type": "deterministic-prebuilt",
 			"parallel-txn-state-type": "delta"
 		}`,
 		// BlockSTM accepts both Base and Delta txn states. The delta variant
@@ -185,7 +198,7 @@ func init() {
 	predefinedConfigKeys := slices.Collect(maps.Keys(predefinedConfigs))
 	slices.Sort(predefinedConfigKeys)
 	predefinedConfigOptionsStr := fmt.Sprintf("[%s]", strings.Join(predefinedConfigKeys, ", "))
-	flag.StringVar(&configNameArg, configKey, defaultConfigKey, fmt.Sprintf("Specifies the predefined config to use for the VM. Options include %s. Multiple presets can be composed with '+', for example firewood+parallel-deterministic-mvcc-delta.", predefinedConfigOptionsStr))
+	flag.StringVar(&configNameArg, configKey, defaultConfigKey, fmt.Sprintf("Specifies the predefined config to use for the VM. Options include %s. Multiple presets can be composed with '+', for example firewood+parallel-deterministic-delta.", predefinedConfigOptionsStr))
 	flag.StringVar(&runnerTypeArg, "runner", "dev", "Type/label of the runner executing this test. Added as a metric label and to the benchmark name for grouping results.")
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")

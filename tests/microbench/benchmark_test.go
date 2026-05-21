@@ -37,7 +37,7 @@ const (
 	microbenchScenarioEnv = "PEVM_MICROBENCH_SCENARIO"
 	microbenchScenarioCSV = "PEVM_MICROBENCH_SCENARIO_CSV"
 
-	executorTypeDeterministicMVCCAligned = "deterministic-mvcc-aligned"
+	executorTypeDeterministicAligned = "deterministic-aligned"
 )
 
 type executorCase struct {
@@ -71,8 +71,8 @@ func (e alignedSchedulerGasExecutor) Run(ctx context.Context) (blockexecutor.Run
 	return e.inner.Run(ctx)
 }
 
-func newDeterministicMVCCAlignedExecutorFactory(cfg blockexecutor.Config, b blockexecutor.Builder) (blockexecutor.Executor, error) {
-	executor, err := blockexecutor.NewDeterministicMVCCExecutorFactory(cfg, b)
+func newDeterministicAlignedExecutorFactory(cfg blockexecutor.Config, b blockexecutor.Builder) (blockexecutor.Executor, error) {
+	executor, err := blockexecutor.NewDeterministicExecutorFactory(cfg, b)
 	if err != nil {
 		return nil, err
 	}
@@ -94,8 +94,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// BenchmarkParallelEVM measures serial, OCC, deterministic-MVCC, and
-// scheduler-gas-aligned deterministic-MVCC EVM
+// BenchmarkParallelEVM measures serial, OCC, deterministic, and
+// scheduler-gas-aligned deterministic EVM
 // execution across a matrix of conflict scenarios. Each b.N iteration creates
 // a fresh chain, inserts the deploy block outside the timer, then inserts
 // NumBlocks benchmark blocks inside the timer so deployment overhead is
@@ -107,8 +107,8 @@ func TestMain(m *testing.M) {
 //
 // Sweep axes:
 //   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta},
-//     deterministic-mvcc_w{1,2,4,6,8}_{base,delta},
-//     deterministic-mvcc-aligned_w{1,2,4,6,8}_{base,delta}
+//     deterministic_w{1,2,4,6,8}_{base,delta},
+//     deterministic-aligned_w{1,2,4,6,8}_{base,delta}
 //   - operation: read (ReadOnly), write (WriteOnly)
 //   - zipfS: 0.0, 0.5, 1.0, 1.5, 2.0
 //   - numKeys: 1, 1000
@@ -213,8 +213,8 @@ func buildExecutorCases() []executorCase {
 	for _, workers := range workerCounts {
 		seqValBase := executorCase{name: fmt.Sprintf("sequential-validate_base_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		seqValDelta := executorCase{name: fmt.Sprintf("sequential-validate_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		deterministic := executorCase{name: fmt.Sprintf("deterministic-mvcc_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicMVCC, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		deterministicTimeAligned := executorCase{name: fmt.Sprintf("deterministic-mvcc-aligned_base_w%d", workers), executorType: executorTypeDeterministicMVCCAligned, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		deterministic := executorCase{name: fmt.Sprintf("deterministic_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministic, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		deterministicTimeAligned := executorCase{name: fmt.Sprintf("deterministic-aligned_base_w%d", workers), executorType: executorTypeDeterministicAligned, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		// BlockSTM accepts both Base and Delta txn states (see
 		// doc/block_stm_delta_design.md).
 		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
@@ -716,10 +716,10 @@ func buildVMConfig(cfg Config) vm.Config {
 	switch cfg.executorType() {
 	case blockexecutor.ExecutorTypeSequentialValidate:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory)
-	case blockexecutor.ExecutorTypeDeterministicMVCC:
-		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicMVCCExecutorFactory)
-	case executorTypeDeterministicMVCCAligned:
-		executorFactory = blockexecutor.Factory(newDeterministicMVCCAlignedExecutorFactory)
+	case blockexecutor.ExecutorTypeDeterministic:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory)
+	case executorTypeDeterministicAligned:
+		executorFactory = blockexecutor.Factory(newDeterministicAlignedExecutorFactory)
 	case blockexecutor.ExecutorTypeBlockSTM:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory)
 	default:

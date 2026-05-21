@@ -140,6 +140,12 @@ func main() {
 		constraints.LookaheadBatches,
 		&repack.BuildOptions{
 			BlockWriter: writer,
+			// Honour the user's --gas-limit on the emitted block header.
+			// Without this, makeRepackedHeader falls back to
+			// customheader.GasLimit (the chain's natural ceiling, ~4.8B
+			// post-Fortuna) regardless of --gas-limit. With it, the block
+			// header GasLimit = policy.GasLimit() * NumWorkers.
+			ScaleBlockGasLimit: true,
 		},
 	)
 	r.NoError(err)

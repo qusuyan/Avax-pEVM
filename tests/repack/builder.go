@@ -117,12 +117,14 @@ func newPackedBlockBuilder(
 		executor:    NewExecutor(sourceChain),
 	}
 	if opts != nil {
+		scaleFactor := uint64(1)
 		if opts.ScaleBlockGasLimit {
 			// Research-only mode: scale the logical per-worker gas limit into a
 			// concrete block gas limit. The default uses the normal Coreth
 			// gas-limit rule for validator-compatible blocks.
-			builder.blockGasLimit = policy.GasLimit() * policy.NumWorkers()
+			scaleFactor = policy.NumWorkers()
 		}
+		builder.blockGasLimit = policy.GasLimit() * scaleFactor
 		builder.blockWriter = opts.BlockWriter
 	}
 	builder.chainView = newRepackedChainView(sourceChain, config, parent, engine)

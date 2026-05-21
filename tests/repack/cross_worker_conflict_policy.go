@@ -8,9 +8,13 @@ import (
 )
 
 // CrossWorkerConflictPolicy implements the placement algorithm from
-// `doc/cross_worker_conflict_policy_design.md`. For every candidate it
-// independently chooses a worker for the execution task and a (possibly
-// different) worker for the validation task, gated by two separate floors:
+// `doc/done/cross_worker_conflict_policy_design.md`, with the
+// interval-based packing refinement in
+// `doc/cross_worker_interval_packing_design.md`.
+//
+// For every candidate the policy independently chooses a worker for the
+// execution task and a (possibly different) worker for the validation task,
+// gated by two separate floors:
 //
 //   - execFloor (gates E.startGas) — R-vs-W conflicts. The candidate's MVCC
 //     snapshot must strictly clear every conflicting predecessor's commit
@@ -19,10 +23,13 @@ import (
 //     candidate's V must come strictly after every such predecessor's V in
 //     the executor's packed (gas, workerID) order.
 //
-// Separating the E and V worker decisions lets V move to a less-loaded worker
-// when its floor would otherwise leave a wide idle gap on E's worker. The
-// executor's Rule 1 silently advances each worker through any idle gas, so
-// the schedule's E.endGas and V.startGas don't need to be adjacent.
+// Each worker's schedule is held as a sorted list of `[startGas, endGas)`
+// intervals (`crossQueueState.tasks`), not a single monotone watermark.
+// Placement does a gap search that returns the lowest startGas at or above
+// the relevant floor where the worst-case reservation fits between
+// previously placed intervals. This lets sub-floor ranges remain reusable
+// for future non-conflicting candidates — the practical complaint that
+// motivated the refinement.
 //
 // There is no same-queue conflict-append fallback: a candidate that does not
 // fit anywhere is deferred to the pending queue (or triggers an emission if
@@ -33,37 +40,63 @@ import (
 // the same plan the policy chose.
 type CrossWorkerConflictPolicy struct {
 	constraints Constraints
-	// current.Txs is maintained sorted ascending by Validate.StartGas via
-	// sort-insertion in PushCandidate. The sorted invariant feeds two uses:
-	//   - the conflict floor loop iterates current.Txs to find every
-	//     R-vs-W / W-vs-W / W-vs-R predecessor (order doesn't matter for
-	//     this pass)
-	//   - resolveValCollisions binary-searches into current.Txs to find the
-	//     local validateStart neighborhood for Rule 3 collision checks
-	current PackedBlock
-	queues  []crossQueueState
+	queues      []crossQueueState
+	// placed accumulates every transaction the policy has admitted in the
+	// current block, kept sorted ascending by Validate.StartGas via
+	// sort-insertion. The conflict-floor pass walks it for R-vs-W /
+	// W-vs-W / W-vs-R predecessors; resolveValCollisions binary-searches
+	// it for Rule 3 hazard detection. PackedBlock.Txs is materialised
+	// from this slice at flush time.
+	placed []PackedTx
+	// currentGasLimit tracks the widened per-worker gas limit that any
+	// oversized singleton admitted into the current block forced. Default
+	// is constraints.GasLimit until a singleton with tx.Gas() >= that
+	// limit is admitted.
+	currentGasLimit uint64
 }
 
 func (CrossWorkerConflictPolicy) Name() string { return "cross_worker_conflict" }
 
 // validationGasPerTx is the per-tx scheduler gas charged to validation. Under
 // the no-re-execution and zero-commit-gas assumptions documented in
-// `doc/cross_worker_conflict_policy_design.md`, every validation task on every
-// worker advances worker top-level gas by exactly this much (the `+1`
+// `doc/done/cross_worker_conflict_policy_design.md`, every validation task on
+// every worker advances worker top-level gas by exactly this much (the `+1`
 // boundary bump after commitTx, with EstimateCommitGas() == 0).
 const validationGasPerTx uint64 = 1
 
-// crossQueueState holds the per-worker scheduling clock. gasUsed is the worker's
-// next available scheduled gas (the end of the latest task placed on it,
-// whether E or V). With E and V scheduled independently, a single worker's
-// queue interleaves both kinds of tasks in scheduled-gas order. isFull marks
-// a queue that cannot host the current candidate (because either its E or V
-// would overflow the per-worker gas limit); when every queue is marked the
-// policy emits the current block.
+// queueEntry is one placed task footprint on a worker, expressed as a
+// half-open interval `[startGas, endGas)`. The interval is what the executor
+// will consume at runtime; gaps between adjacent entries are slack the
+// executor's Rule 1 advances through silently.
+//
+// endGas reflects the *committed* footprint (txGasUsed for E, +1 for V); the
+// worst-case-vs-actual hazard is the same one the scalar-watermark variant
+// of this policy already lived with — runtime Rule 1 surfaces a real
+// overrun.
+type queueEntry struct {
+	startGas uint64
+	endGas   uint64
+}
+
+// crossQueueState is the per-worker schedule. tasks is sorted ascending by
+// startGas with no overlapping entries. isFull marks a queue that cannot
+// host the current candidate's worst-case reservation at or above its
+// applicable floor; when every queue is marked full the policy emits the
+// current block so subsequent candidates can retry against fresh queues.
 type crossQueueState struct {
 	workerID int
-	gasUsed  uint64
+	tasks    []queueEntry
 	isFull   bool
+}
+
+// maxEnd is the highest endGas across the queue's tasks (zero for an empty
+// queue). It plays the same role as the legacy `gasUsed` watermark in the
+// mark-full guard "queue's own clock hasn't reached the floor yet".
+func (q *crossQueueState) maxEnd() uint64 {
+	if len(q.tasks) == 0 {
+		return 0
+	}
+	return q.tasks[len(q.tasks)-1].endGas
 }
 
 func NewCrossWorkerConflictPolicy(constraints Constraints) (*CrossWorkerConflictPolicy, error) {
@@ -89,8 +122,8 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 	// Floors from previously placed transactions. Walk per-tx records (not
 	// per-queue unions) so unrelated writes never over-gate a candidate.
 	var execFloor, validateFloor uint64
-	for i := range p.current.Txs {
-		prior := &p.current.Txs[i]
+	for i := range p.placed {
+		prior := &p.placed[i]
 		priorMeta := prior.Candidate.Metadata
 		priorValStart := prior.Validate.StartGas
 		if Overlaps(candidate.Metadata.ReadSet, priorMeta.WriteSet) {
@@ -140,6 +173,11 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 	//   - cross worker: V.startGas > eEnd in the gas field, so V.Pos strictly
 	//     clears E.execCompletionPos under packed (gas, workerID) order
 	//     regardless of which worker IDs are involved.
+	//
+	// Because validateFloor > eEnd, V's findGap on the eWorker queue starts
+	// strictly past the E interval — so we do NOT need to tentatively
+	// insert E for V's gap search to be correct. We insert both reservations
+	// only after V is known to fit; a V failure leaves queue state untouched.
 	if eEnd+1 > validateFloor {
 		validateFloor = eEnd + 1
 	}
@@ -148,12 +186,8 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 		return p.handleNoFit(candidate, execFloor, txGasLimit, queueGasLimit)
 	}
 	vEnd := vStart + validationGasPerTx
-
-	// Commit both placements. When E and V land on the same worker, the V
-	// assignment overwrites the E assignment — that is correct because V was
-	// scheduled strictly after E in gas, so vEnd >= eEnd.
-	p.queues[eWorker].gasUsed = eEnd
-	p.queues[vWorker].gasUsed = vEnd
+	p.queues[eWorker].insertTask(eStart, eEnd)
+	p.queues[vWorker].insertTask(vStart, vEnd)
 
 	packed := PackedTx{
 		Candidate: candidate,
@@ -168,13 +202,9 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 			EndGas:   vEnd,
 		},
 	}
-	p.insertPacked(packed)
-	p.current.QueueGasUsed[eWorker] = p.queues[eWorker].gasUsed
-	if vWorker != eWorker {
-		p.current.QueueGasUsed[vWorker] = p.queues[vWorker].gasUsed
-	}
-	if queueGasLimit > p.current.GasLimit {
-		p.current.GasLimit = queueGasLimit
+	p.insertPlaced(packed)
+	if queueGasLimit > p.currentGasLimit {
+		p.currentGasLimit = queueGasLimit
 	}
 	return PushResult{CandidateIncluded: true}, nil
 }
@@ -182,34 +212,27 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 // chooseExecWorker picks the worker that wastes the least gas to satisfy the
 // execution floor. Ranking is:
 //
-//  1. smallest gap (`startGas - q.gasUsed`) — workers already at or above
-//     execFloor have gap 0, so they're preferred over workers that would idle
-//     up to the floor. Among workers below the floor, the most loaded (closest
-//     to the floor) is preferred so as little of the worker's gas range is
-//     wasted as possible — that wasted range can never be filled, since
-//     subsequent placements on the worker must start at >= q.gasUsed.
+//  1. smallest gap (`startGas - prev.endGas`) — workers where the candidate
+//     drops in flush with an existing interval (gap 0) are preferred over
+//     workers that would idle up to the floor.
 //  2. smallest startGas — tighter overall schedule.
 //  3. smallest worker ID — deterministic tiebreak.
 //
-// The check reserves only the E task's worst-case gas; V's reservation is
-// handled separately in chooseValWorker.
+// The check reserves the E task's worst-case (tx.Gas()) gas for the fit
+// search; the actual committed footprint is the smaller `txGasUsed`-sized
+// interval. The reservation ensures that if a follow-up task lands
+// immediately after E on the same worker, it sits past E's worst-case end
+// gas — runtime Rule 1 then cannot fail due to E overshooting its
+// speculative `txGasUsed`.
 func (p *CrossWorkerConflictPolicy) chooseExecWorker(execFloor, txGasLimit, queueGasLimit uint64) (int, uint64) {
 	best := -1
 	var bestStart, bestGap uint64
 	for i := range p.queues {
 		q := &p.queues[i]
-		startGas := q.gasUsed
-		if execFloor > startGas {
-			startGas = execFloor
-		}
-		// Use the consensus gas limit (not the speculative GasUsed) for the
-		// worst-case end-gas reservation so a tx that runs longer than its
-		// speculative estimate cannot overflow the per-worker budget that the
-		// prebuilt-schedule executor enforces via perWorkerGasAdmission.
-		if startGas+txGasLimit > queueGasLimit {
+		startGas, gap, ok := findGap(q.tasks, execFloor, txGasLimit, queueGasLimit)
+		if !ok {
 			continue
 		}
-		gap := startGas - q.gasUsed
 		if best == -1 || rankBetter(gap, startGas, q.workerID, bestGap, bestStart, p.queues[best].workerID) {
 			best = i
 			bestStart = startGas
@@ -220,39 +243,152 @@ func (p *CrossWorkerConflictPolicy) chooseExecWorker(execFloor, txGasLimit, queu
 }
 
 // chooseValWorker picks the worker that wastes the least gas to schedule V,
-// using the same gap-then-startGas-then-workerID ranking as chooseExecWorker.
-// The candidate's V floor is:
+// using the same `(gap, startGas, workerID)` ranking as chooseExecWorker.
+// The candidate's V floor includes:
 //
-//   - the worker's own gasUsed
+//   - the worker's own gap layout
 //   - validateFloor (already folded by the caller: W-vs-W / W-vs-R gating
 //     against prior Vs, plus eEnd + 1 so V always clears E's
 //     execCompletionPos under the packed total order regardless of worker IDs)
-//   - resolveValCollisions, which bumps the proposal past any prior V whose
-//     position would make the executor's Rule 3 runtime check fail
+//   - Rule 3 collision bumps (folded into findValGap), which advance the
+//     proposed start past any prior V whose position would otherwise fail
+//     the executor's Rule 3 runtime check
 //
-// gap is computed against the FINAL startGas (post-collision), so collision
-// bumps count toward the worker's wasted-gas score.
+// Returns workerID = -1 when no worker can host the V reservation, mirroring
+// chooseExecWorker.
 func (p *CrossWorkerConflictPolicy) chooseValWorker(validateFloor, queueGasLimit uint64) (int, uint64) {
 	best := -1
 	var bestStart, bestGap uint64
 	for i := range p.queues {
 		q := &p.queues[i]
-		startGas := q.gasUsed
-		if validateFloor > startGas {
-			startGas = validateFloor
-		}
-		startGas = p.resolveValCollisions(startGas, q.workerID)
-		if startGas+validationGasPerTx > queueGasLimit {
+		start, gap, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+		if !ok {
 			continue
 		}
-		gap := startGas - q.gasUsed
-		if best == -1 || rankBetter(gap, startGas, q.workerID, bestGap, bestStart, p.queues[best].workerID) {
+		if best == -1 || rankBetter(gap, start, q.workerID, bestGap, bestStart, p.queues[best].workerID) {
 			best = i
-			bestStart = startGas
+			bestStart = start
 			bestGap = gap
 		}
 	}
 	return best, bestStart
+}
+
+// findGap finds the lowest `startGas` at or above `lo` such that the
+// `[startGas, startGas + size)` interval does not overlap any entry in
+// `tasks` and `startGas + size <= queueGasLimit`. Returns the chosen
+// `startGas`, the idle gap on the worker `startGas - prevEnd` (where
+// prevEnd is the end of the immediately preceding task, or 0 if none),
+// and a fit flag.
+//
+// The walk is monotone in i (the cursor over `tasks`): each iteration
+// either accepts the current gap or advances past the current task. Worst
+// case it inspects every task; with a binary-search start the typical
+// "append at the tail" case is O(log K).
+func findGap(tasks []queueEntry, lo, size, queueGasLimit uint64) (uint64, uint64, bool) {
+	if size > queueGasLimit {
+		return 0, 0, false
+	}
+	// Binary search for the first task whose endGas > lo. Anything before
+	// that index ends at or below lo and therefore cannot constrain a
+	// reservation starting at lo or above.
+	i := sort.Search(len(tasks), func(j int) bool {
+		return tasks[j].endGas > lo
+	})
+	var prevEnd uint64
+	if i > 0 {
+		prevEnd = tasks[i-1].endGas
+	}
+	proposed := lo
+	if prevEnd > proposed {
+		proposed = prevEnd
+	}
+	for {
+		nextStart := queueGasLimit
+		if i < len(tasks) {
+			nextStart = tasks[i].startGas
+		}
+		if proposed+size <= nextStart {
+			return proposed, proposed - prevEnd, true
+		}
+		if i >= len(tasks) {
+			return 0, 0, false
+		}
+		prevEnd = tasks[i].endGas
+		proposed = prevEnd
+		i++
+	}
+}
+
+// findValGap is the validation-side analogue of findGap. In addition to
+// the gap-overlap walk, each candidate `startGas` is run through
+// resolveValCollisions to honour the executor's Rule 3 runtime hazards.
+// If the collision resolver bumps the start past the current gap's upper
+// edge, the walk advances to the next gap rather than restarting the
+// whole search from chooseValWorker. The size is fixed at
+// `validationGasPerTx` since V's reservation is always a 1-gas slot.
+//
+// resolveValCollisions only ever bumps upward (by +1 or +2), so the inner
+// bump loop terminates in O(gap-width) and the outer task walk is O(K).
+func (p *CrossWorkerConflictPolicy) findValGap(tasks []queueEntry, lo, queueGasLimit uint64, workerID int) (uint64, uint64, bool) {
+	if validationGasPerTx > queueGasLimit {
+		return 0, 0, false
+	}
+	i := sort.Search(len(tasks), func(j int) bool {
+		return tasks[j].endGas > lo
+	})
+	var prevEnd uint64
+	if i > 0 {
+		prevEnd = tasks[i-1].endGas
+	}
+	proposed := lo
+	if prevEnd > proposed {
+		proposed = prevEnd
+	}
+	for {
+		nextStart := queueGasLimit
+		if i < len(tasks) {
+			nextStart = tasks[i].startGas
+		}
+		// Try positions within the current gap, advancing `proposed` past
+		// each Rule 3 collision until either a stable position is found or
+		// the bump exceeds the gap's upper edge.
+		for proposed+validationGasPerTx <= nextStart {
+			bumped := p.resolveValCollisions(proposed, workerID)
+			if bumped == proposed {
+				return proposed, proposed - prevEnd, true
+			}
+			proposed = bumped
+		}
+		if i >= len(tasks) {
+			return 0, 0, false
+		}
+		prevEnd = tasks[i].endGas
+		proposed = prevEnd
+		i++
+	}
+}
+
+// insertTask inserts a `[startGas, endGas)` interval into a queue's sorted
+// task list. Non-overlap with neighbours is enforced via an assertion (the
+// callers — chooseExecWorker / chooseValWorker — only invoke this after a
+// findGap success, which guarantees non-overlap).
+func (q *crossQueueState) insertTask(startGas, endGas uint64) {
+	entry := queueEntry{startGas: startGas, endGas: endGas}
+	at := sort.Search(len(q.tasks), func(i int) bool {
+		return q.tasks[i].startGas >= startGas
+	})
+	// Sanity guards. Misuse should never happen: findGap returned a slot
+	// that does not overlap any neighbour, so both checks must pass.
+	if at > 0 && q.tasks[at-1].endGas > startGas {
+		panic(fmt.Sprintf("crossQueueState.insertTask: overlap with prior entry %+v at insert %+v", q.tasks[at-1], entry))
+	}
+	if at < len(q.tasks) && q.tasks[at].startGas < endGas {
+		panic(fmt.Sprintf("crossQueueState.insertTask: overlap with next entry %+v at insert %+v", q.tasks[at], entry))
+	}
+	q.tasks = append(q.tasks, queueEntry{})
+	copy(q.tasks[at+1:], q.tasks[at:len(q.tasks)-1])
+	q.tasks[at] = entry
 }
 
 // rankBetter compares two worker placements under the (gap, startGas, workerID)
@@ -268,28 +404,31 @@ func rankBetter(gap, startGas uint64, workerID int, bestGap, bestStart uint64, b
 	return workerID < bestWorkerID
 }
 
-// insertPacked inserts a PackedTx into p.current.Txs while keeping the slice
+// insertPlaced inserts a PackedTx into p.placed while keeping the slice
 // sorted ascending by Validate.StartGas. The sorted invariant is what lets
 // resolveValCollisions use binary search + a single forward walk.
 // resolveValCollisions guarantees each new V.startGas is unique among priors
 // (case 1 in the bump rules would otherwise have lifted it past the prior),
 // so sort.Search returns a single well-defined insertion point.
-func (p *CrossWorkerConflictPolicy) insertPacked(packed PackedTx) {
-	at := sort.Search(len(p.current.Txs), func(i int) bool {
-		return p.current.Txs[i].Validate.StartGas >= packed.Validate.StartGas
+func (p *CrossWorkerConflictPolicy) insertPlaced(packed PackedTx) {
+	at := sort.Search(len(p.placed), func(i int) bool {
+		return p.placed[i].Validate.StartGas >= packed.Validate.StartGas
 	})
-	p.current.Txs = append(p.current.Txs, PackedTx{})
-	copy(p.current.Txs[at+1:], p.current.Txs[at:len(p.current.Txs)-1])
-	p.current.Txs[at] = packed
+	p.placed = append(p.placed, PackedTx{})
+	copy(p.placed[at+1:], p.placed[at:len(p.placed)-1])
+	p.placed[at] = packed
 }
 
 // resolveValCollisions bumps a proposed V start gas upward until it does not
 // collide with any prior V under the prebuilt-schedule executor's Rule 3
-// runtime check. The check requires that for every pair of V positions in the
-// block, the earlier-in-sort V's commit completion position (= V.startGas + 1
-// in the gas field, with the same workerID) does not exceed the later V's
-// scheduled position under packed `(gas, workerID)` order. Three concrete
-// hazards must be avoided:
+// runtime check. It is called from findValGap, which retries the walk if a
+// bump pushes the proposal past the current gap's upper edge.
+//
+// The check requires that for every pair of V positions in the block, the
+// earlier-in-sort V's commit completion position (= V.startGas + 1 in the
+// gas field, with the same workerID) does not exceed the later V's scheduled
+// position under packed `(gas, workerID)` order. Three concrete hazards must
+// be avoided:
 //
 //   - same V.startGas across workers: whichever sorts earlier (lower
 //     workerID) commits at gas+1, exceeding the other's Pos.
@@ -298,23 +437,22 @@ func (p *CrossWorkerConflictPolicy) insertPacked(packed PackedTx) {
 //   - candidate lower in sort, gap-1 from prior, candidate.workerID > prior.workerID:
 //     candidate.commit at (candidate.V.startGas+1, candidate.workerID) exceeds prior.V.Pos.
 //
-// Implementation: p.current.Txs is kept sorted ascending by Validate.StartGas,
+// Implementation: p.placed is kept sorted ascending by Validate.StartGas,
 // so a binary search lands on the first prior that could possibly collide
 // (`Validate.StartGas >= proposed - 1`) and a single forward walk handles all
 // bumps. Each iteration either leaves `proposed` unchanged or bumps it
 // upward; the loop exits as soon as a prior is more than 1 above proposed
-// (its commit at `+1` cannot reach the candidate). Total work is O(K) where
-// K is the number of priors in the local Validate.StartGas neighborhood.
+// (its commit at `+1` cannot reach the candidate).
 func (p *CrossWorkerConflictPolicy) resolveValCollisions(proposed uint64, workerID int) uint64 {
 	lowerBound := proposed
 	if proposed > 0 {
 		lowerBound = proposed - 1
 	}
-	i := sort.Search(len(p.current.Txs), func(i int) bool {
-		return p.current.Txs[i].Validate.StartGas >= lowerBound
+	i := sort.Search(len(p.placed), func(i int) bool {
+		return p.placed[i].Validate.StartGas >= lowerBound
 	})
-	for ; i < len(p.current.Txs); i++ {
-		prior := &p.current.Txs[i].Validate
+	for ; i < len(p.placed); i++ {
+		prior := &p.placed[i].Validate
 		if prior.StartGas > proposed+1 {
 			break
 		}
@@ -331,17 +469,17 @@ func (p *CrossWorkerConflictPolicy) resolveValCollisions(proposed uint64, worker
 }
 
 // handleNoFit is the shared path for "no worker accepted either E or V". It
-// marks queues that are *naturally* exhausted (their own gasUsed has run
-// past any reasonable floor and can't fit another worst-case E), then either
-// emits the current block (if every queue is now marked full) or defers the
-// candidate to pending.
+// marks queues that are *naturally* exhausted (their own gas progression has
+// run past any reasonable floor and can't fit another worst-case E), then
+// either emits the current block (if every queue is now marked full) or
+// defers the candidate to pending.
 func (p *CrossWorkerConflictPolicy) handleNoFit(
 	candidate Candidate,
 	execFloor, txGasLimit, queueGasLimit uint64,
 ) (PushResult, error) {
 	p.markFullForCandidate(execFloor, txGasLimit, queueGasLimit)
 	if allCrossQueuesFull(p.queues) {
-		if len(p.current.Txs) == 0 {
+		if len(p.placed) == 0 {
 			return PushResult{}, fmt.Errorf("candidate at sequence %d does not fit on any worker (execFloor=%d, queueGasLimit=%d)", candidate.Sequence, execFloor, queueGasLimit)
 		}
 		block, schedule := p.flush()
@@ -353,25 +491,36 @@ func (p *CrossWorkerConflictPolicy) handleNoFit(
 	return PushResult{CandidateIncluded: false}, nil
 }
 
-// markFullForCandidate marks a queue as exhausted only when its own gasUsed
-// has progressed past the candidate's execFloor and the queue still cannot
-// fit the worst-case E. Queues whose gasUsed is below execFloor are not
-// marked, because the high floor is the result of a *specific* conflict with
-// this candidate — future non-conflicting candidates with lower or zero
-// execFloor can still use the queue's range below the floor. Marking such
-// queues full would cause a premature emission that throws away that
-// capacity, especially when only one queue has progressed far enough to
-// induce the high floor.
+// markFullForCandidate marks a queue exhausted only when no gap *anywhere*
+// in the queue can host the current candidate's worst-case E reservation.
+// Two distinct sources of slack are preserved:
+//
+//   - Queues whose own clock hasn't reached execFloor yet (the fast path
+//     below). The whole [0, queueGasLimit) range is open for future
+//     candidates with a lower floor, regardless of the current candidate's
+//     size.
+//   - Queues whose clock has reached execFloor but still have usable gaps
+//     *below* the floor between previously placed tasks. The current
+//     candidate cannot use those gaps (its execFloor pins it higher), but
+//     a future non-conflicting candidate with a lower floor can — so the
+//     queue is not marked full unless no gap of size txGasLimit exists
+//     anywhere.
 //
 // V's worst-case end gas (+1) is dominated by E's worst-case end gas in
 // every realistic configuration, so only the E side is checked here.
 func (p *CrossWorkerConflictPolicy) markFullForCandidate(execFloor, txGasLimit, queueGasLimit uint64) {
 	for i := range p.queues {
 		q := &p.queues[i]
-		if q.gasUsed < execFloor {
+		if q.maxEnd() < execFloor {
+			// Queue's own clock hasn't reached the floor yet: a future
+			// non-conflicting candidate with no floor can still use this
+			// queue's range.
 			continue
 		}
-		if q.gasUsed+txGasLimit > queueGasLimit {
+		// Search from gas 0, not from execFloor. Sub-floor gaps are
+		// invisible to the current candidate but remain available for
+		// future candidates with a lower conflict floor.
+		if _, _, ok := findGap(q.tasks, 0, txGasLimit, queueGasLimit); !ok {
 			q.isFull = true
 		}
 	}
@@ -381,19 +530,35 @@ func (p *CrossWorkerConflictPolicy) markFullForCandidate(execFloor, txGasLimit, 
 // by validation start position under the packed (gas, workerID) total order.
 // The packed block is empty (nil) when no candidates have been placed.
 func (p *CrossWorkerConflictPolicy) ForceEmitCurrent() (*PackedBlock, *blockexecutor.Schedule, error) {
-	if len(p.current.Txs) == 0 {
+	if len(p.placed) == 0 {
 		return nil, nil, nil
 	}
 	block, schedule := p.flush()
 	return block, schedule, nil
 }
 
-// flush sorts the current block by V position, builds the matching schedule
-// (txIndex == position after sort, so txIndex matches V-order = commit order),
-// resets the policy's per-block state, and returns both.
+// flush materialises the emitted PackedBlock from p.placed, computes the
+// per-worker QueueGasUsed summary, builds the matching schedule, resets the
+// policy's per-block state, and returns the pair.
 func (p *CrossWorkerConflictPolicy) flush() (*PackedBlock, *blockexecutor.Schedule) {
-	block := p.current
+	gasLimit := p.constraints.GasLimit
+	if p.currentGasLimit > gasLimit {
+		gasLimit = p.currentGasLimit
+	}
+	block := PackedBlock{
+		GasLimit:     gasLimit,
+		Txs:          make([]PackedTx, len(p.placed)),
+		QueueGasUsed: make([]uint64, p.constraints.Workers),
+	}
+	copy(block.Txs, p.placed)
+	// p.placed is already sorted ascending by Validate.StartGas via
+	// insertPlaced. SortByValidatePosition is stable and applies the full
+	// (StartGas, WorkerID, Sequence) tiebreak just in case the unique-V
+	// invariant ever weakens.
 	block.SortByValidatePosition()
+	for w := range p.queues {
+		block.QueueGasUsed[w] = p.queues[w].maxEnd()
+	}
 	schedule := scheduleFromBlock(&block)
 	p.resetCurrent()
 	return &block, schedule
@@ -417,14 +582,12 @@ func scheduleFromBlock(block *PackedBlock) *blockexecutor.Schedule {
 }
 
 func (p *CrossWorkerConflictPolicy) resetCurrent() {
-	p.current = PackedBlock{
-		GasLimit:     p.constraints.GasLimit,
-		QueueGasUsed: make([]uint64, p.constraints.Workers),
-	}
 	p.queues = make([]crossQueueState, p.constraints.Workers)
 	for i := range p.queues {
 		p.queues[i] = crossQueueState{workerID: i}
 	}
+	p.placed = p.placed[:0]
+	p.currentGasLimit = p.constraints.GasLimit
 }
 
 func (p *CrossWorkerConflictPolicy) GasLimit() uint64 {
@@ -436,9 +599,9 @@ func (p *CrossWorkerConflictPolicy) NumWorkers() uint64 {
 }
 
 // allCrossQueuesFull returns true when every queue is marked unable to host
-// the current candidate (either its E or V would overflow the per-worker gas
-// limit). This is the trigger for emitting the current block so the
-// candidate can retry against fresh queue state.
+// the current candidate (no gap can fit the candidate's worst-case E at or
+// above its execFloor). This is the trigger for emitting the current block
+// so the candidate can retry against fresh queue state.
 func allCrossQueuesFull(queues []crossQueueState) bool {
 	if len(queues) == 0 {
 		return false

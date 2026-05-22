@@ -605,7 +605,15 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			}
 
 			var validateKeyVersion = func(account *mvccAccountObjectStates, key AccountFieldKey, recorded ObjectVersion) bool {
+				// Mirror Read(): when the account was created in-block and this
+				// non-balance field was never written since, Read returns
+				// INITIAL_STATE_OBJECT_VALUE tagged with createVersion. Validate
+				// must therefore treat createVersion as the "current" version when
+				// the post-create object history is empty.
 				currentVersion := COMMITTED_VERSION
+				if createVersion != COMMITTED_VERSION && key.Kind != StateObjectBalance {
+					currentVersion = createVersion
+				}
 				if history := account.objectHistory(key); history != nil {
 					if entry := history.newestBefore(snapshotVersion, createVersion); entry != nil {
 						currentVersion = entry.Version

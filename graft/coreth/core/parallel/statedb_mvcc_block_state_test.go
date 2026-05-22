@@ -615,3 +615,70 @@ func TestStateDBMVCCBlockStateConcurrentBaselineReadsPopulateSharedCache(t *test
 		t.Fatalf("expected storage cache entry to be populated, got %v", storageValue)
 	}
 }
+
+// TestStateDBMVCCBlockStateValidateAcceptsCreateOnlyFieldReads guards the
+// Read/Validate symmetry for non-balance fields of an in-block-created account.
+// Read returns INITIAL_STATE_OBJECT_VALUE tagged with createVersion when the
+// field has no post-create writes (statedb_mvcc_block_state.go:403). Before
+// the fix, ValidateReadSet fell through to COMMITTED_VERSION in the same
+// scenario, so the recorded createVersion would not match and the validator
+// would force a re-execution that the read protocol had already accepted.
+func TestStateDBMVCCBlockStateValidateAcceptsCreateOnlyFieldReads(t *testing.T) {
+	txHashes := []common.Hash{
+		common.HexToHash("0x01"),
+		common.HexToHash("0x02"),
+	}
+	blockState := newMVCCBlockStateForTest(t, txHashes, 1)
+	addr := common.HexToAddress("0x10000000000000000000000000000000000000a1")
+
+	// Tx 0 creates the account in-block but leaves every non-balance field
+	// untouched. Balance is also untouched here so that the lifecycle entry
+	// is the only thing standing between Read and Validate.
+	ws0 := NewTxWriteSet()
+	ws0.CreateAccount(addr)
+	const createVersion ObjectVersion = 10
+	if err := blockState.ApplyWriteSet(0, createVersion, 0, ws0); err != nil {
+		t.Fatalf("failed to apply create-only write-set: %v", err)
+	}
+
+	// Tx 1 reads every non-balance field plus existence at snapshot=20. Each
+	// non-balance read should be tagged with createVersion (10) per the Read
+	// contract; existence carries the same version because the lifecycle entry
+	// is the only existence write before snapshot.
+	const snapshot ObjectVersion = 20
+	readSet := NewTxReadSet()
+	existsValue, err := blockState.Exists(addr, 0, snapshot)
+	if err != nil {
+		t.Fatalf("exists read failed: %v", err)
+	}
+	if existsValue.Version != createVersion {
+		t.Fatalf("expected exists read to carry createVersion %d, got %d", createVersion, existsValue.Version)
+	}
+	existsCache := readSet.GetExistsVersionCache(addr)
+	*existsCache = existsValue
+
+	keys := []AccountFieldKey{
+		NonceKey(),
+		CodeHashKey(),
+		CodeKey(),
+		ExtraKey(),
+		StorageKey(common.HexToHash("0x01")),
+	}
+	for _, key := range keys {
+		value, err := blockState.Read(addr, key, 0, snapshot)
+		if err != nil {
+			t.Fatalf("read key=%v failed: %v", key, err)
+		}
+		if value.Version != createVersion {
+			t.Fatalf("expected key=%v to carry createVersion %d, got %d", key, createVersion, value.Version)
+		}
+		cache := readSet.GetObjectVersionCache(addr, key)
+		*cache = value
+	}
+
+	// With Read tagging each field at createVersion, ValidateReadSet must
+	// agree even though the per-field object histories are empty.
+	if !blockState.ValidateReadSet(readSet, snapshot, 0) {
+		t.Fatal("expected validation to accept create-only field reads")
+	}
+}

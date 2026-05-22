@@ -33,6 +33,7 @@ import (
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/repackflags"
 	"github.com/ava-labs/avalanchego/graft/coreth/nativeasset"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/upgrade/ap0"
@@ -282,9 +283,9 @@ func TestNativeAssetDirectEOACall(t *testing.T) {
 }
 
 func TestSkipRepackAccountChecksGatesSelectedChecks(t *testing.T) {
-	previousSkipRepackAccountChecks := SkipRepackAccountChecks
+	previousSkipRepackAccountChecks := repackflags.SkipRepackAccountChecks
 	defer func() {
-		SkipRepackAccountChecks = previousSkipRepackAccountChecks
+		repackflags.SkipRepackAccountChecks = previousSkipRepackAccountChecks
 	}()
 
 	gasCost := new(big.Int).Mul(new(big.Int).SetUint64(ethparams.TxGas), big.NewInt(ap0.MinGasPrice))
@@ -310,19 +311,19 @@ func TestSkipRepackAccountChecksGatesSelectedChecks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			SkipRepackAccountChecks = false
+			repackflags.SkipRepackAccountChecks = false
 			require.ErrorContains(t, processSingleStateTransition(t, tt.tx, tt.balance), tt.wantErrOff)
 
-			SkipRepackAccountChecks = true
+			repackflags.SkipRepackAccountChecks = true
 			require.NoError(t, processSingleStateTransition(t, tt.tx, tt.balance))
 		})
 	}
 
 	t.Run("sender can transfer", func(t *testing.T) {
-		SkipRepackAccountChecks = false
+		repackflags.SkipRepackAccountChecks = false
 		require.ErrorContains(t, processSingleMessageTransition(t, common.Big1), ErrInsufficientFundsForTransfer.Error())
 
-		SkipRepackAccountChecks = true
+		repackflags.SkipRepackAccountChecks = true
 		require.NoError(t, processSingleMessageTransition(t, common.Big1))
 	})
 }

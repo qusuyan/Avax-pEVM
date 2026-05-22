@@ -9,6 +9,7 @@ import (
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/repackflags"
 	"github.com/ava-labs/avalanchego/graft/coreth/params/extras"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
 	"github.com/ava-labs/avalanchego/vms/components/gas"
@@ -71,7 +72,7 @@ func feeStateAfterBlock(
 
 	// Consume the gas used by the block
 	extDataGasUsed := customtypes.GetHeaderExtra(header).ExtDataGasUsed
-	if err := state.ConsumeGas(header.GasUsed, extDataGasUsed); err != nil {
+	if err := state.ConsumeGas(header.GasUsed, extDataGasUsed); !repackflags.SkipRepackAccountChecks && err != nil {
 		return acp176.State{}, fmt.Errorf("advancing the fee state: %w", err)
 	}
 

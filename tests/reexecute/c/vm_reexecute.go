@@ -26,6 +26,7 @@ import (
 	"github.com/ava-labs/avalanchego/database/leveldb"
 	"github.com/ava-labs/avalanchego/database/meterdb"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/repackflags"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm"
 	"github.com/ava-labs/avalanchego/snow/engine/snowman/block"
 	"github.com/ava-labs/avalanchego/tests"
@@ -153,6 +154,7 @@ var (
 	configBytesArg []byte
 
 	benchmarkOutputFileArg string
+	repackedBlock          bool
 )
 
 func startCPUProfileFromEnv() (*os.File, error) {
@@ -202,6 +204,7 @@ func init() {
 	flag.StringVar(&runnerTypeArg, "runner", "dev", "Type/label of the runner executing this test. Added as a metric label and to the benchmark name for grouping results.")
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")
+	flag.BoolVar(&repackedBlock, "repacked", false, "Whether the blocks being re-executed is a repacked block.")
 
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return
@@ -211,6 +214,10 @@ func init() {
 
 	if metricsCollectorEnabledArg {
 		metricsServerEnabledArg = true
+	}
+
+	if repackedBlock {
+		repackflags.SkipRepackAccountChecks = true
 	}
 
 	customLabels, err := parseCustomLabels(labelsArg)

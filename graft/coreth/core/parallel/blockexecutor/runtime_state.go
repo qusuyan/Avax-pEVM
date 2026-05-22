@@ -22,14 +22,29 @@ type txPlan struct {
 }
 
 type txExecutionData struct {
-	txState  parallel.TxnState
-	exec     *ExecutionResult
+	txState parallel.TxnState
+	exec    *ExecutionResult
+	// workerID identifies the worker EVM that produced exec and whose
+	// TopLevelGasConsumed advanced as a result.
 	workerID int
+	// stipendCount is the number of value-transferring CALL/CALLCODE opcodes
+	// observed during this execution. Each such opcode adds
+	// params.CallStipend = 2300 of "free" gas to the child's local pool that
+	// the parent never pays for, but which still flows through the worker
+	// EVM's TopLevelGasConsumed counter via the child's UseGas. Tracked so
+	// commitTx can refund the inflation into perWorkerGasAdmission once
+	// the receipt has been built.
+	stipendCount uint64
 }
 
 type gasAdmission interface {
 	RemainingGas(workerID int) (uint64, error)
 	ConsumeGas(workerID int, gasUsed uint64) (uint64, error)
+	// RefundGas credits previously-consumed gas back to the admission for
+	// the given worker. Used by commitTx to undo the EIP-150 CallStipend
+	// inflation that the prebuilt-schedule scheduler has already reserved
+	// for via the policy-side scheduler-clock metadata.
+	RefundGas(workerID int, gas uint64) error
 }
 
 type sharedGasAdmission struct {
@@ -59,15 +74,25 @@ func (g *sharedGasAdmission) ConsumeGas(_ int, gasUsed uint64) (uint64, error) {
 	}
 }
 
-// perWorkerGasAdmission derives each worker's remaining gas budget directly
-// from its EVM's top-level gas counter, so there is a single source of truth
-// for per-worker gas consumption. The structure keeps no counter of its own:
-// RemainingGas is computed as initialGas - evm.TopLevelGasConsumed(workerID)
-// at every probe.
+func (g *sharedGasAdmission) RefundGas(_ int, gas uint64) error {
+	if gas == 0 {
+		return nil
+	}
+	g.remaining.Add(gas)
+	return nil
+}
+
+// perWorkerGasAdmission derives each worker's remaining gas budget from the
+// worker EVM's top-level gas counter minus any gas refunded via RefundGas.
+// The refund channel is what keeps the budget aligned with consensus-side
+// gas usage when the scheduler-clock view of consumption (which counts
+// EIP-150 CallStipend inflation) is allowed to drift higher than
+// receipt.GasUsed.
 type perWorkerGasAdmission struct {
 	core        *executorCore
 	initialGas  uint64
 	workerCount int
+	refunded    []atomic.Uint64
 }
 
 func newPerWorkerGasAdmission(workerCount int, initialGas uint64) *perWorkerGasAdmission {
@@ -77,6 +102,7 @@ func newPerWorkerGasAdmission(workerCount int, initialGas uint64) *perWorkerGasA
 	return &perWorkerGasAdmission{
 		initialGas:  initialGas,
 		workerCount: workerCount,
+		refunded:    make([]atomic.Uint64, workerCount),
 	}
 }
 
@@ -100,10 +126,16 @@ func (g *perWorkerGasAdmission) RemainingGas(workerID int) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if consumed > g.initialGas {
+	refunded := g.refunded[workerID].Load()
+	if refunded > consumed {
+		// Refunds should never exceed actual consumption; clamp defensively.
+		refunded = consumed
+	}
+	netConsumed := consumed - refunded
+	if netConsumed > g.initialGas {
 		return 0, fmt.Errorf("gas limit reached")
 	}
-	return g.initialGas - consumed, nil
+	return g.initialGas - netConsumed, nil
 }
 
 // ConsumeGas is a no-op for the per-worker admission controller. The worker
@@ -114,6 +146,21 @@ func (g *perWorkerGasAdmission) RemainingGas(workerID int) (uint64, error) {
 // invoking ConsumeGas, so the bound check is not duplicated here either.
 func (g *perWorkerGasAdmission) ConsumeGas(workerID int, _ uint64) (uint64, error) {
 	return g.RemainingGas(workerID)
+}
+
+// RefundGas credits gas back to the worker's admission budget. Used by
+// commitTx to compensate for the EIP-150 CallStipend inflation that the
+// worker EVM's TopLevelGasConsumed accumulated but the consensus receipt
+// did not.
+func (g *perWorkerGasAdmission) RefundGas(workerID int, gas uint64) error {
+	if gas == 0 {
+		return nil
+	}
+	if err := g.checkWorkerID(workerID); err != nil {
+		return err
+	}
+	g.refunded[workerID].Add(gas)
+	return nil
 }
 
 func (g *perWorkerGasAdmission) checkWorkerID(workerID int) error {
@@ -243,15 +290,17 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		c.releaseTxnState(txState)
 		return nil, err
 	}
+	preStipendCount := evm.ValueTransferCallStipendCount()
 	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
 	if err != nil {
 		c.releaseTxnState(txState)
 		return nil, err
 	}
 	return &txExecutionData{
-		txState:  txState,
-		exec:     exec,
-		workerID: workerID,
+		txState:      txState,
+		exec:         exec,
+		workerID:     workerID,
+		stipendCount: evm.ValueTransferCallStipendCount() - preStipendCount,
 	}, nil
 }
 
@@ -294,6 +343,17 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 		return nil, err
 	}
 	receipt := c.runtime.BuildReceipt(txIndex, data.txState, data.exec, cumulativeGasUsed)
+	// Refund the EIP-150 CallStipend inflation. The policy/schedule already
+	// reserved the worst-case 2300 per stipend (so the worker's
+	// TopLevelGasConsumed advances enough to match the scheduled position),
+	// but consensus-side gas (receipt.GasUsed) never includes the stipend.
+	// Refunding into the admission keeps the per-worker budget aligned with
+	// receipt-side accumulation rather than the scheduler-clock view.
+	if data.stipendCount > 0 {
+		if err := c.gasAdmission.RefundGas(data.workerID, data.stipendCount*ethparams.CallStipend); err != nil {
+			return nil, err
+		}
+	}
 	c.AddTopLevelGas(commitWorkerID, 1)
 	return &TxResult{Receipt: receipt}, nil
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/repackflags"
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
@@ -47,13 +48,24 @@ func (e *Executor) ObserveCandidate(
 
 	signer := types.MakeSigner(e.bc.Config(), header.Number, header.Time)
 	txState := parallel.NewDeltaTxnState(blockState, tx.Hash(), int(sequence), 0, parallel.ERROR_VERSION)
+	preStipendCount := evm.ValueTransferCallStipendCount()
 	receipt, err := e.execute(uint(txIndex), evm, header, txState, usedGas, tx, signer)
 	if err != nil {
 		return Candidate{}, fmt.Errorf("execute tx %s for metadata: %w", tx.Hash(), err)
 	}
+	// Metadata.GasUsed is the *scheduler-clock* gas, not the consensus receipt
+	// GasUsed. Each value-transferring CALL/CALLCODE hands its child the
+	// EIP-150 CallStipend (params.CallStipend = 2300) of "free" gas which the
+	// parent never pays for; that gas still flows through the EVM's
+	// TopLevelGasConsumed counter via the child's UseGas. The schedule must
+	// reserve room for the *maximum* possible inflation so the executor never
+	// finds itself ahead of the scheduled gas position — leftover (unused)
+	// stipend gas is later refunded into perWorkerGasAdmission at commit.
+	stipendCount := evm.ValueTransferCallStipendCount() - preStipendCount
+	schedulerGas := receipt.GasUsed + ethparams.CallStipend*stipendCount
 	return Candidate{
 		Tx:       tx,
-		Metadata: TxMetadata{GasUsed: receipt.GasUsed, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet())},
+		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet())},
 		BatchID:  batchID,
 		Sequence: sequence,
 		txState:  txState,
@@ -77,10 +89,10 @@ func (e *Executor) execute(
 	evm.Reset(core.NewEVMTxContext(msg), txState)
 	gp := new(core.GasPool).AddGas(tx.Gas())
 
-	previousSkipRepackAccountChecks := core.SkipRepackAccountChecks
-	core.SkipRepackAccountChecks = true
+	previousSkipRepackAccountChecks := repackflags.SkipRepackAccountChecks
+	repackflags.SkipRepackAccountChecks = true
 	defer func() {
-		core.SkipRepackAccountChecks = previousSkipRepackAccountChecks
+		repackflags.SkipRepackAccountChecks = previousSkipRepackAccountChecks
 	}()
 	result, err := core.ApplyMessage(evm, msg, gp)
 	if err != nil {

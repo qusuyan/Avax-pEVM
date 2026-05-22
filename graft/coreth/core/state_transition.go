@@ -32,6 +32,7 @@ import (
 	"math"
 	"math/big"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/repackflags"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/vms/evm/predicate"
 	"github.com/ava-labs/libevm/common"
@@ -45,11 +46,6 @@ import (
 )
 
 var SkipCoinbase = false
-
-// SkipRepackAccountChecks skips top-level sender balance, nonce, and value
-// transfer checks while speculatively executing transactions for offline
-// repacking. Normal block processing must leave this disabled.
-var SkipRepackAccountChecks = false
 
 // ExecutionResult includes all output after executing given evm
 // message no matter the execution itself is successful or not.
@@ -325,7 +321,7 @@ func (st *StateTransition) buyGas() error {
 	if overflow {
 		return fmt.Errorf("%w: address %v required balance exceeds 256 bits", ErrInsufficientFunds, st.msg.From.Hex())
 	}
-	if have, want := st.state.GetBalance(st.msg.From), balanceCheckU256; !SkipRepackAccountChecks && have.Cmp(want) < 0 {
+	if have, want := st.state.GetBalance(st.msg.From), balanceCheckU256; !repackflags.SkipRepackAccountChecks && have.Cmp(want) < 0 {
 		return fmt.Errorf("%w: address %v have %v want %v", ErrInsufficientFunds, st.msg.From.Hex(), have, want)
 	}
 	if err := st.gp.SubGas(st.msg.GasLimit); err != nil {
@@ -345,10 +341,10 @@ func (st *StateTransition) preCheck() error {
 	if !msg.SkipAccountChecks {
 		// Make sure this transaction's nonce is correct.
 		stNonce := st.state.GetNonce(msg.From)
-		if msgNonce := msg.Nonce; !SkipRepackAccountChecks && stNonce < msgNonce {
+		if msgNonce := msg.Nonce; !repackflags.SkipRepackAccountChecks && stNonce < msgNonce {
 			return fmt.Errorf("%w: address %v, tx: %d state: %d", ErrNonceTooHigh,
 				msg.From.Hex(), msgNonce, stNonce)
-		} else if !SkipRepackAccountChecks && stNonce > msgNonce {
+		} else if !repackflags.SkipRepackAccountChecks && stNonce > msgNonce {
 			return fmt.Errorf("%w: address %v, tx: %d state: %d", ErrNonceTooLow,
 				msg.From.Hex(), msgNonce, stNonce)
 		} else if stNonce+1 < stNonce {
@@ -479,7 +475,7 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	if overflow {
 		return nil, fmt.Errorf("%w: address %v", ErrInsufficientFundsForTransfer, msg.From.Hex())
 	}
-	if !SkipRepackAccountChecks && !value.IsZero() && !st.evm.Context.CanTransfer(st.state, msg.From, value) {
+	if !repackflags.SkipRepackAccountChecks && !value.IsZero() && !st.evm.Context.CanTransfer(st.state, msg.From, value) {
 		return nil, fmt.Errorf("%w: address %v", ErrInsufficientFundsForTransfer, msg.From.Hex())
 	}
 

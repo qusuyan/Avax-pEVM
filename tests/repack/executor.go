@@ -130,13 +130,25 @@ func accessSetFromReadSet(readSet *parallel.TxReadSet) AccessSet {
 		return out
 	}
 	readSet.Range(func(addr common.Address, reads parallel.AccountReadSet) bool {
+		// Synthesize an exists read for every touched address even when the
+		// EVM opcode path didn't explicitly call Exist (e.g. EXTCODESIZE /
+		// EXTCODECOPY go straight to GetCode / GetCodeSize). Without this,
+		// the policy misses the R-vs-W edge against a prior lifecycle write
+		// — Read/Validate tag those follow-on field reads with the writer's
+		// createVersion, which then trips the OCC mismatch at validate time
+		// and forces a re-execution.
+		exists := false
 		if _, ok := reads.ExistsVersion(); ok {
-			out[existsAccessKey(addr)] = struct{}{}
+			exists = true
 		}
 		reads.Range(func(key parallel.AccountFieldKey, _ parallel.VersionedValue) bool {
 			out[objectAccessKey(addr, key)] = struct{}{}
+			exists = true
 			return true
 		})
+		if exists {
+			out[existsAccessKey(addr)] = struct{}{}
+		}
 		return true
 	})
 	return out

@@ -296,6 +296,80 @@ func TestCrossWorkerPerWorkerLimitUsesTxGasNotGasUsed(t *testing.T) {
 	}
 }
 
+// TestCrossWorkerPlacementReservesAtLeastTxGasUsed pins the fix for the size
+// mismatch between findGap (reservation) and insertTask (insertion). When the
+// EIP-150 CallStipend is folded into Metadata.GasUsed, the speculative gas
+// can exceed tx.Gas(); the policy must reserve at least Metadata.GasUsed so
+// the inserted [eStart, eStart+txGasUsed) interval cannot overflow a later
+// task already on the queue.
+//
+// Pre-fix, findGap saw size=txGasLimit=30 and accepted startGas=10 against
+// the pre-seeded tasks [{0,10},{50,60}] (since 10+30 ≤ 50). insertTask then
+// tried to install [10, 60) (txGasUsed=50), overlapping {50,60} and panicking
+// or silently corrupting the queue.
+func TestCrossWorkerPlacementReservesAtLeastTxGasUsed(t *testing.T) {
+	policy := newCrossWorkerPolicy(t, 1, 1000)
+	// Seed the worker queue with a tight hole exactly txGasLimit wide but
+	// strictly narrower than the stipend-inflated txGasUsed.
+	policy.queues[0].tasks = []queueEntry{{startGas: 0, endGas: 10}, {startGas: 50, endGas: 60}}
+
+	cand := candidateWithAccess(0, 30, 50, nil, nil) // txGasLimit=30, txGasUsed=50
+	result, err := policy.PushCandidate(cand)
+	if err != nil {
+		t.Fatalf("push stipend-inflated candidate: %v", err)
+	}
+	if !result.CandidateIncluded {
+		t.Fatalf("expected candidate to be included (room exists past gas=60), got CandidateIncluded=false")
+	}
+
+	// The candidate must land strictly past the pre-seeded {50,60} task so the
+	// [eStart, eStart+50) interval does not overlap it. Equivalently, eStart >= 60.
+	if got := policy.queues[0].tasks; len(got) < 3 {
+		t.Fatalf("expected at least one new task in the queue, got %+v", got)
+	}
+	// Verify no task in the queue overlaps another.
+	tasks := policy.queues[0].tasks
+	for i := 1; i < len(tasks); i++ {
+		if tasks[i-1].endGas > tasks[i].startGas {
+			t.Fatalf("task overlap between %+v and %+v", tasks[i-1], tasks[i])
+		}
+	}
+	// Find the new exec task (size = txGasUsed = 50) and assert it sits past 60.
+	var found bool
+	for _, e := range tasks {
+		if e.endGas-e.startGas == 50 {
+			found = true
+			if e.startGas < 60 {
+				t.Fatalf("expected exec slot at startGas >= 60, got %+v", e)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected an exec task of width 50 in queue, got %+v", tasks)
+	}
+}
+
+// TestCrossWorkerDoesNotWidenForStipendBeyondTxGasLimit guards against the
+// policy widening queueGasLimit on the basis of Metadata.GasUsed alone: the
+// block-level header.GasLimit is widened by builder.go using tx.Gas() (not
+// Metadata.GasUsed), so if the policy reserved past tx.Gas() purely on
+// stipend inflation, the executor's perWorkerGasAdmission would lack the
+// budget at commit time (`tx.Gas() > remainingGas` returns
+// "gas limit reached"). The safe behaviour is to defer (or, for an empty
+// block, surface an error) rather than place the candidate where it cannot
+// be honoured.
+func TestCrossWorkerDoesNotWidenForStipendBeyondTxGasLimit(t *testing.T) {
+	policy := newCrossWorkerPolicy(t, 1, 100)
+	// tx.Gas() = 50 (below per-worker limit, so builder.go does NOT widen the
+	// block-level header.GasLimit), but stipend has inflated Metadata.GasUsed
+	// to 150 (above the per-worker limit).
+	cand := candidateWithAccess(0, 50, 150, nil, nil)
+	_, err := policy.PushCandidate(cand)
+	if err == nil {
+		t.Fatalf("expected error when a stipend-only-inflated candidate cannot fit on any worker, got success")
+	}
+}
+
 func TestCrossWorkerAdmitsOversizedSingletonByWideningQueueLimit(t *testing.T) {
 	// Mirrors SequentialFillPolicy/ConflictAwarePolicy: an oversized singleton
 	// (tx.Gas() > constraints.GasLimit) lands in an empty queue by widening
@@ -868,13 +942,18 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		gap      uint64
 		ok       bool
 	}
+	// `size` doubles as txGasLimit and txGasUsed for the historical
+	// "no stipend" cases. Stipend-aware cases set the two values
+	// independently via txGasLimitOverride / txGasUsedOverride.
 	cases := []struct {
-		name           string
-		tasks          []queueEntry
-		lo             uint64
-		size           uint64
-		queueGasLimit  uint64
-		want           expect
+		name                string
+		tasks               []queueEntry
+		lo                  uint64
+		size                uint64
+		txGasLimitOverride  uint64 // 0 means use `size`
+		txGasUsedOverride   uint64 // 0 means use `size`
+		queueGasLimit       uint64
+		want                expect
 	}{
 		{
 			name:           "empty queue, fits at floor",
@@ -995,10 +1074,73 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 			queueGasLimit:  100,
 			want:           expect{startGas: 30, gap: 0, ok: true},
 		},
+		// Stipend-aware cases: txGasLimit (worst-case footprint) and
+		// txGasUsed (actual inserted footprint) are decoupled.
+		{
+			// CallStipend pushes txGasUsed past txGasLimit. The inserted
+			// slot still fits between two existing tasks because there is
+			// enough room before nextStart, and the worst-case footprint
+			// fits in the queue's gas budget.
+			name:               "stipend-inflated txGasUsed fits an interior gap",
+			tasks:              []queueEntry{{0, 10}, {80, 100}},
+			lo:                 0,
+			txGasLimitOverride: 30,
+			txGasUsedOverride:  50,
+			queueGasLimit:      1000,
+			// startGas=10 (right after tasks[0]); inserted slot is
+			// [10, 60), which sits before nextStart=80; worst case 10+30=40
+			// fits in queueGasLimit=1000.
+			want: expect{startGas: 10, gap: 0, ok: true},
+		},
+		{
+			// txGasUsed exceeds the gap before nextStart even though
+			// txGasLimit does not. Must walk past the next task.
+			name:               "stipend-inflated txGasUsed overflows next task, walks past",
+			tasks:              []queueEntry{{0, 10}, {40, 50}},
+			lo:                 0,
+			txGasLimitOverride: 20,
+			txGasUsedOverride:  35,
+			queueGasLimit:      1000,
+			// 10+35=45 > nextStart=40 → advance past {40,50}; 50+35=85,
+			// nextStart=qLim=1000, fits at startGas=50.
+			want: expect{startGas: 50, gap: 0, ok: true},
+		},
+		{
+			// txGasLimit alone exceeds the queue's gas budget — even the
+			// worst-case footprint cannot fit anywhere.
+			name:               "txGasLimit > queueGasLimit, never fits",
+			tasks:              nil,
+			lo:                 0,
+			txGasLimitOverride: 200,
+			txGasUsedOverride:  50,
+			queueGasLimit:      100,
+			want:               expect{ok: false},
+		},
+		{
+			// txGasLimit fits the queue at the tail, but stipend-inflated
+			// txGasUsed runs past queueGasLimit at the tail — defer.
+			name:               "stipend-inflated txGasUsed runs past queueGasLimit at tail",
+			tasks:              []queueEntry{{0, 70}},
+			lo:                 0,
+			txGasLimitOverride: 20,
+			txGasUsedOverride:  35,
+			queueGasLimit:      100,
+			// prevEnd=70, proposed=70; worst case 70+20=90 ≤ 100 OK; but
+			// inserted footprint 70+35=105 > nextStart=qLim=100 → not-found.
+			want: expect{ok: false},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			startGas, gap, ok := findGap(tc.tasks, tc.lo, tc.size, tc.queueGasLimit)
+			txGasLimit := tc.size
+			if tc.txGasLimitOverride != 0 {
+				txGasLimit = tc.txGasLimitOverride
+			}
+			txGasUsed := tc.size
+			if tc.txGasUsedOverride != 0 {
+				txGasUsed = tc.txGasUsedOverride
+			}
+			startGas, gap, ok := findGap(tc.tasks, tc.lo, txGasLimit, txGasUsed, tc.queueGasLimit)
 			if ok != tc.want.ok {
 				t.Fatalf("ok: got %v want %v", ok, tc.want.ok)
 			}
@@ -1064,7 +1206,7 @@ func TestCrossWorkerIntervalMarkFullChecksSubFloorGaps(t *testing.T) {
 	// Sub-floor range [0, 60) is open.
 	policy.queues[0].tasks = []queueEntry{{startGas: 60, endGas: 100}}
 
-	policy.markFullForCandidate(70 /*execFloor*/, 20 /*txGasLimit*/, 100 /*queueGasLimit*/)
+	policy.markFullForCandidate(70 /*execFloor*/, 20 /*txGasLimit*/, 20 /*txGasUsed*/, 100 /*queueGasLimit*/)
 	if policy.queues[0].isFull {
 		t.Fatalf("queue should NOT be marked full — sub-floor gap [0,60) fits a 20-gas tx")
 	}
@@ -1073,7 +1215,7 @@ func TestCrossWorkerIntervalMarkFullChecksSubFloorGaps(t *testing.T) {
 	// (above-floor or below). The queue genuinely has nowhere for a
 	// 70-gas reservation. Mark full.
 	policy.queues[0].isFull = false
-	policy.markFullForCandidate(70 /*execFloor*/, 70 /*txGasLimit*/, 100 /*queueGasLimit*/)
+	policy.markFullForCandidate(70 /*execFloor*/, 70 /*txGasLimit*/, 70 /*txGasUsed*/, 100 /*queueGasLimit*/)
 	if !policy.queues[0].isFull {
 		t.Fatalf("queue should be marked full — no 70-gas gap fits anywhere in [0,60)+[100,100)")
 	}

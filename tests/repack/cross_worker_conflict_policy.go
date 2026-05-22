@@ -152,16 +152,25 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 
 	// Mirror SequentialFillPolicy/ConflictAwarePolicy: widen the per-worker
 	// gas limit for oversized singletons so they can land on an empty queue
-	// instead of looping in pending replay.
+	// instead of looping in pending replay. The widening tracks txGasLimit
+	// only so it stays in lockstep with the block-level header.GasLimit
+	// widening that builder.go performs against the same tx.Gas() value:
+	// widening past txGasLimit here would let the policy schedule a task at
+	// a worker-gas position the executor cannot satisfy, because
+	// perWorkerGasAdmission's initialGas (= header.GasLimit) is only widened
+	// by tx.Gas() * NumWorkers and the commit-time check
+	// "tx.Gas() > remainingGas" would then fail.
 	queueGasLimit := p.constraints.GasLimit
 	if queueGasLimit < txGasLimit+validationGasPerTx {
 		queueGasLimit = txGasLimit + validationGasPerTx
 	}
 
-	// Step 1: choose the execution worker.
-	eWorker, eStart := p.chooseExecWorker(execFloor, txGasLimit, queueGasLimit)
+	// Step 1: choose the execution worker. findGap enforces both fit
+	// invariants separately: txGasLimit against queueGasLimit, txGasUsed
+	// against the next placed task's startGas. See findGap's doc.
+	eWorker, eStart := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if eWorker < 0 {
-		return p.handleNoFit(candidate, execFloor, txGasLimit, queueGasLimit)
+		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	eEnd := eStart + txGasUsed
 
@@ -183,7 +192,7 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 	}
 	vWorker, vStart := p.chooseValWorker(validateFloor, queueGasLimit)
 	if vWorker < 0 {
-		return p.handleNoFit(candidate, execFloor, txGasLimit, queueGasLimit)
+		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	vEnd := vStart + validationGasPerTx
 	p.queues[eWorker].insertTask(eStart, eEnd)
@@ -218,18 +227,17 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 //  2. smallest startGas — tighter overall schedule.
 //  3. smallest worker ID — deterministic tiebreak.
 //
-// The check reserves the E task's worst-case (tx.Gas()) gas for the fit
-// search; the actual committed footprint is the smaller `txGasUsed`-sized
-// interval. The reservation ensures that if a follow-up task lands
-// immediately after E on the same worker, it sits past E's worst-case end
-// gas — runtime Rule 1 then cannot fail due to E overshooting its
-// speculative `txGasUsed`.
-func (p *CrossWorkerConflictPolicy) chooseExecWorker(execFloor, txGasLimit, queueGasLimit uint64) (int, uint64) {
+// The fit check carries both gas values down into findGap: txGasLimit
+// pins the consensus-side worst-case footprint against the queue's gas
+// budget, while txGasUsed pins the scheduler-clock footprint that
+// insertTask will install against the next placed task. See findGap for
+// the full invariants.
+func (p *CrossWorkerConflictPolicy) chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) (int, uint64) {
 	best := -1
 	var bestStart, bestGap uint64
 	for i := range p.queues {
 		q := &p.queues[i]
-		startGas, gap, ok := findGap(q.tasks, execFloor, txGasLimit, queueGasLimit)
+		startGas, gap, ok := findGap(q.tasks, execFloor, txGasLimit, txGasUsed, queueGasLimit)
 		if !ok {
 			continue
 		}
@@ -275,18 +283,38 @@ func (p *CrossWorkerConflictPolicy) chooseValWorker(validateFloor, queueGasLimit
 }
 
 // findGap finds the lowest `startGas` at or above `lo` such that the
-// `[startGas, startGas + size)` interval does not overlap any entry in
-// `tasks` and `startGas + size <= queueGasLimit`. Returns the chosen
-// `startGas`, the idle gap on the worker `startGas - prevEnd` (where
-// prevEnd is the end of the immediately preceding task, or 0 if none),
-// and a fit flag.
+// candidate's placement on this worker satisfies BOTH of the following
+// invariants:
+//
+//	(1) startGas + txGasLimit <= queueGasLimit
+//	(2) startGas + txGasUsed  <= nextStart
+//
+// where `nextStart` is the startGas of the immediately-following task on
+// this worker (or queueGasLimit if none).
+//
+// Invariant (1) is the per-worker consensus-gas budget check: it pins the
+// worst-case footprint that the executor might actually consume against
+// the queue's gas limit (which builder.go keeps in lockstep with the
+// block-level header.GasLimit). Invariant (2) is the actual scheduling
+// constraint: the slot we will insertTask is [startGas, startGas+txGasUsed),
+// and that interval must not overlap the next placed task. Splitting the
+// check lets a stipend-inflated tx (txGasUsed > txGasLimit) fit a gap
+// whose room can accept the inserted footprint even when the historical
+// worst-case-vs-nextStart check (max(txGasLimit, txGasUsed) <= nextStart)
+// would have falsely refused it.
+//
+// Returns the chosen `startGas`, the idle gap on the worker `startGas -
+// prevEnd` (where prevEnd is the end of the immediately preceding task,
+// or 0 if none), and a fit flag.
 //
 // The walk is monotone in i (the cursor over `tasks`): each iteration
 // either accepts the current gap or advances past the current task. Worst
 // case it inspects every task; with a binary-search start the typical
 // "append at the tail" case is O(log K).
-func findGap(tasks []queueEntry, lo, size, queueGasLimit uint64) (uint64, uint64, bool) {
-	if size > queueGasLimit {
+func findGap(tasks []queueEntry, lo, txGasLimit, txGasUsed, queueGasLimit uint64) (uint64, uint64, bool) {
+	if txGasLimit > queueGasLimit {
+		// Worst-case footprint cannot fit in the queue's gas budget at any
+		// position; no walk can help.
 		return 0, 0, false
 	}
 	// Binary search for the first task whose endGas > lo. Anything before
@@ -304,14 +332,24 @@ func findGap(tasks []queueEntry, lo, size, queueGasLimit uint64) (uint64, uint64
 		proposed = prevEnd
 	}
 	for {
+		// Invariant (1): once the worst-case end overshoots queueGasLimit,
+		// no later gap on this worker can satisfy it either (proposed only
+		// grows along the walk).
+		if proposed+txGasLimit > queueGasLimit {
+			return 0, 0, false
+		}
 		nextStart := queueGasLimit
 		if i < len(tasks) {
 			nextStart = tasks[i].startGas
 		}
-		if proposed+size <= nextStart {
+		// Invariant (2): the inserted footprint must not overlap the next
+		// task (or run past queueGasLimit at the tail).
+		if proposed+txGasUsed <= nextStart {
 			return proposed, proposed - prevEnd, true
 		}
 		if i >= len(tasks) {
+			// We are at the tail and even the inserted footprint does not
+			// fit; no further advancement is possible.
 			return 0, 0, false
 		}
 		prevEnd = tasks[i].endGas
@@ -475,9 +513,9 @@ func (p *CrossWorkerConflictPolicy) resolveValCollisions(proposed uint64, worker
 // defers the candidate to pending.
 func (p *CrossWorkerConflictPolicy) handleNoFit(
 	candidate Candidate,
-	execFloor, txGasLimit, queueGasLimit uint64,
+	execFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
 ) (PushResult, error) {
-	p.markFullForCandidate(execFloor, txGasLimit, queueGasLimit)
+	p.markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if allCrossQueuesFull(p.queues) {
 		if len(p.placed) == 0 {
 			return PushResult{}, fmt.Errorf("candidate at sequence %d does not fit on any worker (execFloor=%d, queueGasLimit=%d)", candidate.Sequence, execFloor, queueGasLimit)
@@ -508,7 +546,7 @@ func (p *CrossWorkerConflictPolicy) handleNoFit(
 //
 // V's worst-case end gas (+1) is dominated by E's worst-case end gas in
 // every realistic configuration, so only the E side is checked here.
-func (p *CrossWorkerConflictPolicy) markFullForCandidate(execFloor, txGasLimit, queueGasLimit uint64) {
+func (p *CrossWorkerConflictPolicy) markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) {
 	for i := range p.queues {
 		q := &p.queues[i]
 		if q.maxEnd() < execFloor {
@@ -519,8 +557,9 @@ func (p *CrossWorkerConflictPolicy) markFullForCandidate(execFloor, txGasLimit, 
 		}
 		// Search from gas 0, not from execFloor. Sub-floor gaps are
 		// invisible to the current candidate but remain available for
-		// future candidates with a lower conflict floor.
-		if _, _, ok := findGap(q.tasks, 0, txGasLimit, queueGasLimit); !ok {
+		// future candidates with a lower conflict floor. Both invariants
+		// must hold; see findGap.
+		if _, _, ok := findGap(q.tasks, 0, txGasLimit, txGasUsed, queueGasLimit); !ok {
 			q.isFull = true
 		}
 	}

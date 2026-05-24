@@ -398,7 +398,7 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 		}
 		return nil, nil
 	}
-	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len(), "gasLimit", b.policy.GasLimit()*b.policy.NumWorkers())
+	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len(), "gasLimit", packed.GasLimit*b.policy.NumWorkers())
 	if len(packed.Txs) != block.Transactions().Len() {
 		return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted block tx count %d", len(packed.Txs), block.Transactions().Len())
 	}

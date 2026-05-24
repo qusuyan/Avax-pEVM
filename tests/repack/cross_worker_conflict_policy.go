@@ -53,6 +53,21 @@ type CrossWorkerConflictPolicy struct {
 	// is constraints.GasLimit until a singleton with tx.Gas() >= that
 	// limit is admitted.
 	currentGasLimit uint64
+	// priorWriteV / priorReadV are the per-access-key conflict-floor index
+	// that replaces the former O(P) scan of p.placed in PushCandidate. Each
+	// maps an access key to the maximum Validate.StartGas over placed txs that
+	// touched that key via the indicated mode:
+	//
+	//   - priorWriteV[k]: placed txs that WROTE k. Consulted by a candidate's
+	//     reads (R-vs-W -> execFloor) and its writes (W-vs-W -> validateFloor).
+	//   - priorReadV[k]:  placed txs that READ k. Consulted only by a
+	//     candidate's writes (W-vs-R -> validateFloor).
+	//
+	// The stored value is the raw validation start; the +2 conflict lift is
+	// applied at lookup, exactly as the old per-prior scan did. Both maps are
+	// rebuilt per block in resetCurrent.
+	priorWriteV map[string]uint64
+	priorReadV  map[string]uint64
 }
 
 func (CrossWorkerConflictPolicy) Name() string { return "cross_worker_conflict" }
@@ -119,34 +134,30 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 	txGasLimit := candidate.Tx.Gas()
 	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
 
-	// Floors from previously placed transactions. Walk per-tx records (not
-	// per-queue unions) so unrelated writes never over-gate a candidate.
+	// Floors from previously placed transactions, read from the per-key
+	// conflict-floor index instead of scanning every placed tx. Per-key (not
+	// per-queue) gating ensures unrelated writes never over-gate a candidate.
+	//
+	//   - R-vs-W (execFloor): candidate reads a key a prior wrote. The +2 lift
+	//     (= prior.V.endGas + 1) clears the predecessor's commit version
+	//     `(V.endGas, txIndex+1)` regardless of worker IDs (see
+	//     statedb_mvcc_block_state.go's strict `newestBefore` and the commit's
+	//     `txIndex+1` lower bits).
+	//   - W-vs-W / W-vs-R (validateFloor): candidate writes a key a prior wrote
+	//     or read. The same +2 gives the +1 of Rule 3 slack so the executor's
+	//     `V(i-1).commitCompletionPos <= V(i).Pos` holds across all V pairs.
 	var execFloor, validateFloor uint64
-	for i := range p.placed {
-		prior := &p.placed[i]
-		priorMeta := prior.Candidate.Metadata
-		priorValStart := prior.Validate.StartGas
-		if Overlaps(candidate.Metadata.ReadSet, priorMeta.WriteSet) {
-			// R-vs-W: candidate.E.startGas > prior.V.endGas under packed
-			// order. The +2 lift (= prior.V.endGas + 1) clears the
-			// predecessor's commit version `(V.endGas, txIndex+1)` regardless
-			// of worker IDs (see statedb_mvcc_block_state.go's strict
-			// `newestBefore` and the commit's `txIndex+1` lower bits).
-			floor := priorValStart + 2
-			if floor > execFloor {
-				execFloor = floor
-			}
+	for k := range candidate.Metadata.ReadSet {
+		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
+			execFloor = v + 2
 		}
-		if Overlaps(candidate.Metadata.WriteSet, priorMeta.WriteSet) ||
-			Overlaps(candidate.Metadata.WriteSet, priorMeta.ReadSet) {
-			// W-vs-W or W-vs-R: candidate.V.startGas > prior.V.startGas under
-			// packed order, with an additional +1 of slack so the executor's
-			// Rule 3 runtime check `V(i-1).commitCompletionPos <= V(i).Pos`
-			// holds across all V pairs.
-			floor := priorValStart + 2
-			if floor > validateFloor {
-				validateFloor = floor
-			}
+	}
+	for k := range candidate.Metadata.WriteSet {
+		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
 		}
 	}
 
@@ -212,6 +223,7 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 		},
 	}
 	p.insertPlaced(packed)
+	p.indexPlaced(candidate.Metadata, vStart)
 	if queueGasLimit > p.currentGasLimit {
 		p.currentGasLimit = queueGasLimit
 	}
@@ -429,6 +441,24 @@ func (q *crossQueueState) insertTask(startGas, endGas uint64) {
 	q.tasks[at] = entry
 }
 
+// indexPlaced folds a freshly placed tx's accesses into the conflict-floor
+// index, keyed on its validation start position. Called once per successful
+// placement (mirroring insertPlaced) so the index reflects exactly the set of
+// placed txs the old per-prior scan walked. Each key retains the maximum
+// validation start across all placed txs that touched it in the given mode.
+func (p *CrossWorkerConflictPolicy) indexPlaced(meta TxMetadata, valStart uint64) {
+	for k := range meta.WriteSet {
+		if cur, ok := p.priorWriteV[k]; !ok || valStart > cur {
+			p.priorWriteV[k] = valStart
+		}
+	}
+	for k := range meta.ReadSet {
+		if cur, ok := p.priorReadV[k]; !ok || valStart > cur {
+			p.priorReadV[k] = valStart
+		}
+	}
+}
+
 // rankBetter compares two worker placements under the (gap, startGas, workerID)
 // total order. It returns true when (gap, startGas, workerID) ranks strictly
 // better (= lexicographically less) than the current best.
@@ -625,7 +655,13 @@ func (p *CrossWorkerConflictPolicy) resetCurrent() {
 	for i := range p.queues {
 		p.queues[i] = crossQueueState{workerID: i}
 	}
+	// Clear the slice contents before truncating: p.placed[:0] keeps the
+	// backing array, whose tail slots would otherwise pin the just-emitted
+	// block's Candidates (txState -> blockState, receipt) until overwritten.
+	clear(p.placed)
 	p.placed = p.placed[:0]
+	p.priorWriteV = make(map[string]uint64)
+	p.priorReadV = make(map[string]uint64)
 	p.currentGasLimit = p.constraints.GasLimit
 }
 

@@ -689,6 +689,14 @@ func newRepackedChainView(base *core.BlockChain, config *params.ChainConfig, par
 	return view
 }
 
+// repackedChainViewRetained bounds how many recently-emitted blocks the
+// in-memory overlay keeps. The deepest backward reach of any consumer is the
+// EVM BLOCKHASH opcode (core.GetHashFn), which the EVM caps at 256 ancestors;
+// the extra headroom is slack. Any lookup that falls outside the window misses
+// the maps and falls through to v.base (the real source chain, which has every
+// emitted block via WriteBlockAndSetHead), so pruning is loss-free.
+const repackedChainViewRetained = 512
+
 func (v *repackedChainView) AddBlock(block *types.Block) {
 	if block == nil {
 		return
@@ -697,6 +705,29 @@ func (v *repackedChainView) AddBlock(block *types.Block) {
 	v.headers[block.Hash()] = block.Header()
 	v.blocks[block.Hash()] = block
 	v.byNumber[block.NumberU64()] = block
+	v.pruneBelow(block.NumberU64())
+}
+
+// pruneBelow drops overlay entries for blocks older than the retention window.
+// It walks downward from the cutoff until it hits a number that is no longer
+// present, so each emitted block is deleted exactly once and the call is
+// amortised O(1).
+func (v *repackedChainView) pruneBelow(current uint64) {
+	if current < repackedChainViewRetained {
+		return
+	}
+	for n := current - repackedChainViewRetained; ; n-- {
+		old, ok := v.byNumber[n]
+		if !ok {
+			break
+		}
+		delete(v.byNumber, n)
+		delete(v.headers, old.Hash())
+		delete(v.blocks, old.Hash())
+		if n == 0 {
+			break
+		}
+	}
 }
 
 func (v *repackedChainView) Config() *params.ChainConfig { return v.config }

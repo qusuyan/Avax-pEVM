@@ -59,7 +59,7 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	}
 	paddingGas := packed.PaddingGas(b.summary.Constraints.GasLimit)
 	utilizationGasUsed := packedGasUsed
-	utilizationGasLimit := b.summary.Constraints.GasLimit * b.summary.Constraints.Workers
+	utilizationGasLimit := packed.GasLimit * b.summary.Constraints.Workers
 	if block != nil {
 		utilizationGasUsed = block.GasUsed()
 	}

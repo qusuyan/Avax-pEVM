@@ -43,6 +43,38 @@ type crossWorkerCase struct {
 
 func newCrossWorkerCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
 	t.Helper()
+	policy, err := repack.NewCrossWorkerConflictPolicy(repack.Constraints{
+		Workers:          workers,
+		GasLimit:         perWorkerGas,
+		LookaheadBatches: 1,
+	})
+	if err != nil {
+		t.Fatalf("new cross-worker policy: %v", err)
+	}
+	return buildRepackCase(t, policy, numContracts, txnsPerBlock, txBlocks, op, perWorkerGas, blockGasLimit)
+}
+
+// newConflictAwareCase mirrors newCrossWorkerCase but drives the
+// ConflictAwarePolicy, whose schedules place each tx's V on the same worker as
+// its E.
+func newConflictAwareCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
+	t.Helper()
+	policy, err := repack.NewConflictAwarePolicy(repack.Constraints{
+		Workers:          workers,
+		GasLimit:         perWorkerGas,
+		LookaheadBatches: 1,
+	})
+	if err != nil {
+		t.Fatalf("new conflict-aware policy: %v", err)
+	}
+	return buildRepackCase(t, policy, numContracts, txnsPerBlock, txBlocks, op, perWorkerGas, blockGasLimit)
+}
+
+// buildRepackCase runs the given policy over a generated tx workload and
+// captures the emitted blocks and their matching schedules for prebuilt-executor
+// replay.
+func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBlock, txBlocks int, op OperationType, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
+	t.Helper()
 	rng := rand.New(rand.NewPCG(101, 202))
 
 	numTxns := txnsPerBlock * txBlocks
@@ -136,14 +168,6 @@ func newCrossWorkerCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, 
 		parent = deployBlocks[len(deployBlocks)-1]
 	}
 
-	policy, err := repack.NewCrossWorkerConflictPolicy(repack.Constraints{
-		Workers:          workers,
-		GasLimit:         perWorkerGas,
-		LookaheadBatches: 1,
-	})
-	if err != nil {
-		t.Fatalf("new cross-worker policy: %v", err)
-	}
 	txnBatchBuilder, err := repack.NewChainTxnBatchBuilder(
 		gspec.Config, setupChain, parent, engine, policy, 1, nil,
 	)

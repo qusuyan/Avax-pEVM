@@ -173,8 +173,10 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 	if out == nil {
 		t.Fatalf("expected one emitted block, got nil")
 	}
-	if out.GasLimit != 150 {
-		t.Fatalf("expected first block gas limit 150, got %d", out.GasLimit)
+	// 150 (tx.Gas()) + validationGasPerTx (room for the singleton's V), matching
+	// the cross_worker widening — the schedule now emits a V slot per tx.
+	if out.GasLimit != 151 {
+		t.Fatalf("expected first block gas limit 151, got %d", out.GasLimit)
 	}
 	if len(out.Txs) != 2 {
 		t.Fatalf("expected first block to contain filler and oversized tx, got %d txs", len(out.Txs))
@@ -229,7 +231,9 @@ func TestConflictAwarePolicySpreadsIndependentTxsAcrossWorkers(t *testing.T) {
 	if len(out.QueueGasUsed) != 2 {
 		t.Fatalf("expected queue gas accounting for 2 workers, got %d", len(out.QueueGasUsed))
 	}
-	if out.QueueGasUsed[0] != 30 || out.QueueGasUsed[1] != 20 {
+	// Each watermark now includes the tx's V slot plus a trailing 1-gas gap:
+	// E ends at gasUsed, V is [gasUsed+1, gasUsed+2), watermark = gasUsed+3.
+	if out.QueueGasUsed[0] != 33 || out.QueueGasUsed[1] != 23 {
 		t.Fatalf("unexpected queue gas usage: %+v", out.QueueGasUsed)
 	}
 }
@@ -276,12 +280,18 @@ func TestConflictAwarePolicyReadAfterWriteStaysOnSameWorker(t *testing.T) {
 	if out.Txs[0].Execute.WorkerID != out.Txs[1].Execute.WorkerID {
 		t.Fatalf("expected conflicting txs to share a worker, got placements %+v", out.Txs)
 	}
-	if out.Txs[1].Execute.StartGas != out.Txs[0].Execute.EndGas {
-		t.Fatalf("expected second conflicting tx to start after first ends, got placements %+v", out.Txs)
+	// R-vs-W gate: the reader's E must clear the writer's V commit version,
+	// i.e. reader.E.StartGas == writer.V.StartGas + 2.
+	if out.Txs[1].Execute.StartGas != out.Txs[0].Validate.StartGas+2 {
+		t.Fatalf("expected reader E to start at writer V.StartGas+2, got placements %+v", out.Txs)
 	}
 }
 
-func TestConflictAwarePolicyWriteWriteCanSpreadAcrossWorkers(t *testing.T) {
+// With schedule emission the policy detects the full conflict triple, so a
+// W-vs-W collision is now gated (not parallelised): the second writer funnels
+// onto the first writer's worker and its V is positioned strictly past the
+// first writer's V in packed order.
+func TestConflictAwarePolicyWriteWriteFunnelsOntoOneWorker(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
 		Workers:          2,
 		GasLimit:         100,
@@ -309,15 +319,18 @@ func TestConflictAwarePolicyWriteWriteCanSpreadAcrossWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("force emit current: %v", err)
 	}
-	if out.Txs[0].Execute.WorkerID == out.Txs[1].Execute.WorkerID {
-		t.Fatalf("expected write-write txs to spread across workers, got placements %+v", out.Txs)
+	if out.Txs[0].Execute.WorkerID != out.Txs[1].Execute.WorkerID {
+		t.Fatalf("expected write-write txs to funnel onto one worker, got placements %+v", out.Txs)
 	}
-	if out.Txs[0].Execute.StartGas != out.Txs[1].Execute.StartGas {
-		t.Fatalf("expected write-write txs to be schedulable in parallel, got placements %+v", out.Txs)
+	// out.Txs is sorted by V position, so Txs[0] is the earlier writer.
+	if !(out.Txs[1].Validate.StartGas > out.Txs[0].Validate.StartGas) {
+		t.Fatalf("expected later writer V to be gated past earlier writer V, got placements %+v", out.Txs)
 	}
 }
 
-func TestConflictAwarePolicyWriteAfterReadCanSpreadAcrossWorkers(t *testing.T) {
+// W-vs-R is likewise gated now: a writer of a slot a prior tx read funnels onto
+// that reader's worker with its V positioned past the reader's V.
+func TestConflictAwarePolicyWriteAfterReadFunnelsOntoOneWorker(t *testing.T) {
 	policy, err := NewConflictAwarePolicy(Constraints{
 		Workers:          2,
 		GasLimit:         100,
@@ -345,11 +358,11 @@ func TestConflictAwarePolicyWriteAfterReadCanSpreadAcrossWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("force emit current: %v", err)
 	}
-	if out.Txs[0].Execute.WorkerID == out.Txs[1].Execute.WorkerID {
-		t.Fatalf("expected write-after-read txs to spread across workers, got placements %+v", out.Txs)
+	if out.Txs[0].Execute.WorkerID != out.Txs[1].Execute.WorkerID {
+		t.Fatalf("expected write-after-read txs to funnel onto one worker, got placements %+v", out.Txs)
 	}
-	if out.Txs[0].Execute.StartGas != out.Txs[1].Execute.StartGas {
-		t.Fatalf("expected write-after-read txs to be schedulable in parallel, got placements %+v", out.Txs)
+	if !(out.Txs[1].Validate.StartGas > out.Txs[0].Validate.StartGas) {
+		t.Fatalf("expected writer V to be gated past reader V, got placements %+v", out.Txs)
 	}
 }
 

@@ -404,7 +404,7 @@ func (p *CrossWorkerConflictPolicy) findValGap(tasks []queueEntry, lo, queueGasL
 		// each Rule 3 collision until either a stable position is found or
 		// the bump exceeds the gap's upper edge.
 		for proposed+validationGasPerTx <= nextStart {
-			bumped := p.resolveValCollisions(proposed, workerID)
+			bumped := resolveValCollisions(p.placed, proposed, workerID)
 			if bumped == proposed {
 				return proposed, proposed - prevEnd, true
 			}
@@ -489,8 +489,9 @@ func (p *CrossWorkerConflictPolicy) insertPlaced(packed PackedTx) {
 
 // resolveValCollisions bumps a proposed V start gas upward until it does not
 // collide with any prior V under the prebuilt-schedule executor's Rule 3
-// runtime check. It is called from findValGap, which retries the walk if a
-// bump pushes the proposal past the current gap's upper edge.
+// runtime check. It is a package-level helper shared by both policies
+// (cross_worker's findValGap and conflict_aware's placement loop), each of
+// which retries if a bump pushes the proposal past its available room.
 //
 // The check requires that for every pair of V positions in the block, the
 // earlier-in-sort V's commit completion position (= V.startGas + 1 in the
@@ -505,22 +506,22 @@ func (p *CrossWorkerConflictPolicy) insertPlaced(packed PackedTx) {
 //   - candidate lower in sort, gap-1 from prior, candidate.workerID > prior.workerID:
 //     candidate.commit at (candidate.V.startGas+1, candidate.workerID) exceeds prior.V.Pos.
 //
-// Implementation: p.placed is kept sorted ascending by Validate.StartGas,
+// Implementation: placed is kept sorted ascending by Validate.StartGas,
 // so a binary search lands on the first prior that could possibly collide
 // (`Validate.StartGas >= proposed - 1`) and a single forward walk handles all
 // bumps. Each iteration either leaves `proposed` unchanged or bumps it
 // upward; the loop exits as soon as a prior is more than 1 above proposed
 // (its commit at `+1` cannot reach the candidate).
-func (p *CrossWorkerConflictPolicy) resolveValCollisions(proposed uint64, workerID int) uint64 {
+func resolveValCollisions(placed []PackedTx, proposed uint64, workerID int) uint64 {
 	lowerBound := proposed
 	if proposed > 0 {
 		lowerBound = proposed - 1
 	}
-	i := sort.Search(len(p.placed), func(i int) bool {
-		return p.placed[i].Validate.StartGas >= lowerBound
+	i := sort.Search(len(placed), func(i int) bool {
+		return placed[i].Validate.StartGas >= lowerBound
 	})
-	for ; i < len(p.placed); i++ {
-		prior := &p.placed[i].Validate
+	for ; i < len(placed); i++ {
+		prior := &placed[i].Validate
 		if prior.StartGas > proposed+1 {
 			break
 		}

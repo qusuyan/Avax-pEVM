@@ -27,6 +27,13 @@ OPTIONAL_COLUMNS = [
     "reexecution_time_ns",
     "reexecution_first_execution_time_ns",
     "first_execution_finish_time_ns",
+    "readset_validation_time_ns",
+    "write_set_commit_time_ns",
+    "storage_read_time_ns",
+    "avg_first_execution_gas_ratio",
+    "avg_readset_validation_gas_ratio",
+    "avg_reexecution_gas_ratio",
+    "avg_write_set_commit_gas_ratio",
     "cache_disk_read_requests",
     "cache_disk_write_requests",
     "cache_disk_read_iops",
@@ -67,8 +74,8 @@ PARALLEL_FILE_RE = re.compile(
     + r")-(?P<txn_state>base|delta)-(?P<workers>\d+)$"
 )
 LINE_STYLES = {
-    "base": "-",
-    "delta": "--",
+    "base": "--",
+    "delta": "-",
 }
 COLOR_CYCLE = [
     "#1f77b4",
@@ -199,6 +206,26 @@ def build_summary(all_runs: pd.DataFrame) -> pd.DataFrame:
             ),
             first_execution_finish_avg_ns=("first_execution_finish_time_ns", "mean"),
             reexecution_phase_avg_ns=("reexecution_time_ns", "mean"),
+            readset_validation_total_ns=(
+                "readset_validation_time_ns", lambda s: s.sum(min_count=1)
+            ),
+            readset_validation_avg_ns=("readset_validation_time_ns", "mean"),
+            write_set_commit_total_ns=(
+                "write_set_commit_time_ns", lambda s: s.sum(min_count=1)
+            ),
+            write_set_commit_avg_ns=("write_set_commit_time_ns", "mean"),
+            storage_read_total_ns=(
+                "storage_read_time_ns", lambda s: s.sum(min_count=1)
+            ),
+            storage_read_avg_ns=("storage_read_time_ns", "mean"),
+            first_execution_gas_ratio_avg=("avg_first_execution_gas_ratio", "mean"),
+            readset_validation_gas_ratio_avg=(
+                "avg_readset_validation_gas_ratio", "mean"
+            ),
+            reexecution_gas_ratio_avg=("avg_reexecution_gas_ratio", "mean"),
+            write_set_commit_gas_ratio_avg=(
+                "avg_write_set_commit_gas_ratio", "mean"
+            ),
             exec_avg_ns=("exec_time_ns", "mean"),
             validation_avg_ns=("validation_time_ns", "mean"),
             commit_avg_ns=("commit_time_ns", "mean"),
@@ -276,6 +303,12 @@ def build_summary(all_runs: pd.DataFrame) -> pd.DataFrame:
         "commit_avg_ns",
         "first_execution_finish_avg_ns",
         "reexecution_phase_avg_ns",
+        "readset_validation_total_ns",
+        "readset_validation_avg_ns",
+        "write_set_commit_total_ns",
+        "write_set_commit_avg_ns",
+        "storage_read_total_ns",
+        "storage_read_avg_ns",
         "exec_p50_ns",
         "exec_p95_ns",
         "exec_max_ns",
@@ -330,6 +363,15 @@ def build_comparison(summary: pd.DataFrame) -> pd.DataFrame:
     comparison["delta_exec_total_ns"] = comparison["exec_total_ns"] - baseline["exec_total_ns"]
     comparison["delta_reexec_total"] = comparison["reexec_total"] - baseline["reexec_total"]
     return comparison.reset_index(drop=True)
+
+
+def filter_to_delta_runs(all_runs: pd.DataFrame) -> pd.DataFrame:
+    """Drop parallel runs with txn_state=base. Keep serial baseline and delta runs."""
+    metadata = all_runs["file"].map(parse_parallel_metadata)
+    is_parallel_base = metadata.map(
+        lambda m: isinstance(m, dict) and m.get("txn_state") == "base"
+    )
+    return all_runs.loc[~is_parallel_base].reset_index(drop=True)
 
 
 def parse_parallel_metadata(file_name: str) -> dict[str, object] | None:
@@ -447,7 +489,7 @@ def plot_speedup_cdf_per_executor(
         ax.axvline(1.0, color="#444444", linestyle=":", linewidth=1.5)
         ax.set_title(f"{EXECUTOR_LABELS.get(executor, executor)}")
         ax.set_xlabel(x_label)
-        ax.set_xlim(left=0, right=10)
+        ax.set_xlim(left=0, right=4)
         ax.set_ylim(bottom=0, top=1)
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
@@ -500,7 +542,7 @@ def plot_speedup_cdf_cross_executor(
     ax.set_title(f"{title} ({max_workers} workers)")
     ax.set_xlabel(x_label)
     ax.set_ylabel("CDF")
-    ax.set_xlim(left=0, right=10)
+    ax.set_xlim(left=0, right=4)
     ax.set_ylim(bottom=0, top=1)
     ax.grid(True, alpha=0.3)
     ax.legend()
@@ -936,6 +978,158 @@ def plot_execution_latencies(parallel_summary: pd.DataFrame, output_path: Path) 
     plt.close(fig)
 
 
+def plot_avg_e2e_latency(speedup_frame: pd.DataFrame, output_path: Path) -> None:
+    """Single panel: mean per-block end-to-end latency vs workers, one line
+    per executor. Serial baseline drawn as a horizontal reference."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if speedup_frame.empty:
+        return
+
+    executors = [e for e in EXECUTORS if e in set(speedup_frame["executor"].unique())]
+    if not executors:
+        return
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for executor in executors:
+        subset = speedup_frame.loc[speedup_frame["executor"] == executor]
+        grouped = (
+            subset.groupby("workers")["total_runtime_ns"].mean().sort_index() / 1_000_000
+        )
+        ax.plot(
+            grouped.index.to_numpy(),
+            grouped.to_numpy(),
+            color=EXECUTOR_COLORS.get(executor, "#888888"),
+            marker="o",
+            linewidth=2,
+            label=EXECUTOR_LABELS.get(executor, executor),
+        )
+
+    serial_mean_ms = speedup_frame["serial_total_runtime_ns"].mean() / 1_000_000
+    ax.axhline(
+        serial_mean_ms,
+        color="#444444",
+        linestyle="--",
+        linewidth=1.5,
+        label=f"Serial ({serial_mean_ms:.2f} ms)",
+    )
+
+    ax.set_title("Average Per-Block End-to-End Latency")
+    ax.set_xlabel("Workers")
+    ax.set_ylabel("Mean per-block latency (ms)")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
+def plot_avg_speedup(speedup_frame: pd.DataFrame, output_path: Path) -> None:
+    """Two-panel line plot: mean per-block speedup vs workers, one line per
+    executor. Left panel = total-runtime speedup, right panel = exec-only."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if speedup_frame.empty:
+        return
+
+    executors = [e for e in EXECUTORS if e in set(speedup_frame["executor"].unique())]
+    if not executors:
+        return
+
+    metrics = [
+        ("speedup_vs_serial", "Total-runtime speedup"),
+        ("exec_speedup_vs_serial", "Execution-only speedup"),
+    ]
+
+    fig, axes = plt.subplots(1, len(metrics), figsize=(6 * len(metrics), 5), sharey=False)
+    if len(metrics) == 1:
+        axes = [axes]
+
+    for ax, (metric_column, metric_title) in zip(axes, metrics):
+        for executor in executors:
+            subset = speedup_frame.loc[speedup_frame["executor"] == executor]
+            grouped = (
+                subset.groupby("workers")[metric_column].mean().sort_index()
+            )
+            ax.plot(
+                grouped.index.to_numpy(),
+                grouped.to_numpy(),
+                color=EXECUTOR_COLORS.get(executor, "#888888"),
+                marker="o",
+                linewidth=2,
+                label=EXECUTOR_LABELS.get(executor, executor),
+            )
+        ax.axhline(1.0, color="#444444", linestyle=":", linewidth=1.5)
+        ax.set_title(metric_title)
+        ax.set_xlabel("Workers")
+        ax.set_ylabel("Mean per-block speedup vs serial")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+
+    fig.suptitle("Average Per-Block Speedup vs Serial")
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
+def plot_avg_txn_latency(parallel_summary: pd.DataFrame, output_path: Path) -> None:
+    """One panel per executor; grouped bars per worker count for
+    avg-first-execution-per-txn vs avg-reexecution-per-txn latency.
+    Serial (no reexecution) overlays at workers=1 as a reference."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plot_summary = parallel_summary.loc[
+        parallel_summary["first_execution_avg_per_txn_ms"].notna()
+        | parallel_summary["reexecution_avg_per_txn_ms"].notna()
+    ].copy()
+    if plot_summary.empty:
+        return
+
+    executors = _executors_in_summary(plot_summary)
+    if not executors:
+        return
+
+    metrics = [
+        ("first_execution_avg_per_txn_ms", "First execution", "#4c78a8"),
+        ("reexecution_avg_per_txn_ms", "Reexecution", "#e45756"),
+    ]
+
+    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 5), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+
+    for ax, executor in zip(axes, executors):
+        subset = plot_summary.loc[plot_summary["executor"] == executor]
+        workers = sorted(subset["workers"].unique())
+        x_positions = list(range(len(workers)))
+        bar_width = 0.8 / len(metrics)
+        for metric_index, (col, label, color) in enumerate(metrics):
+            metric_rows = subset.set_index("workers").reindex(workers)
+            offsets = [
+                x + (metric_index - (len(metrics) - 1) / 2) * bar_width for x in x_positions
+            ]
+            ax.bar(
+                offsets,
+                metric_rows[col].fillna(0.0),
+                bar_width,
+                color=color,
+                edgecolor="#333333",
+                linewidth=0.7,
+                label=label if ax is axes[0] else None,
+            )
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel("Workers")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels([str(w) for w in workers])
+        ax.grid(True, axis="y", alpha=0.3)
+
+    axes[0].set_ylabel("Avg latency per txn (ms)")
+    handles, labels = axes[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="lower center", ncol=len(labels))
+    fig.suptitle("Average Per-Txn Execution vs Reexecution Latency")
+    fig.tight_layout(rect=[0, 0.06, 1, 0.95])
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+
+
 def maybe_write_csv(frame: pd.DataFrame, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(output_path, index=False)
@@ -956,6 +1150,9 @@ def build_output_paths(output_dir: Path, plot_type: str) -> dict[str, Path]:
         "bandwidth_plot": output_dir / "disk-bandwidth.png",
         "cpu_plot": output_dir / "cpu-utilization.png",
         "execution_latency_plot": output_dir / "reexecuted-txn-latency.png",
+        "avg_txn_latency_plot": output_dir / "avg-txn-latency.png",
+        "avg_speedup_plot": output_dir / "avg-speedup.png",
+        "avg_e2e_latency_plot": output_dir / "avg-e2e-latency.png",
     }
 
 
@@ -1010,6 +1207,7 @@ def main() -> int:
         )
 
     all_runs = load_benchmarks(files, warmup_rows=args.warmup_rows)
+    all_runs = filter_to_delta_runs(all_runs)
     summary = sort_summary(build_summary(all_runs), args.sort_by)
     comparison = build_comparison(summary)
     if args.output_dir is not None:
@@ -1054,6 +1252,9 @@ def main() -> int:
             plot_bandwidth(latency_plot_summary, output_paths["bandwidth_plot"])
             plot_cpu_utilization(latency_plot_summary, output_paths["cpu_plot"])
             plot_execution_latencies(latency_plot_summary, output_paths["execution_latency_plot"])
+            plot_avg_txn_latency(latency_plot_summary, output_paths["avg_txn_latency_plot"])
+            plot_avg_speedup(speedup_frame, output_paths["avg_speedup_plot"])
+            plot_avg_e2e_latency(speedup_frame, output_paths["avg_e2e_latency_plot"])
 
     if args.print_table or args.output_dir is None:
         print_frames(summary, comparison)

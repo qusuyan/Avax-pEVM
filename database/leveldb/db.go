@@ -183,6 +183,12 @@ type config struct {
 	// MetricUpdateFrequency is the frequency to poll LevelDB metrics.
 	// If <= 0, LevelDB metrics aren't polled.
 	MetricUpdateFrequency time.Duration `json:"metricUpdateFrequency"`
+
+	// ReadOnly opens the database in read-only mode: LevelDB performs no
+	// recovery, compaction, journal, or manifest writes, so a pristine source
+	// directory is never mutated by readers. A corrupted DB fails to open
+	// instead of being silently rebuilt (and truncated) by RecoverFile.
+	ReadOnly bool `json:"readOnly"`
 }
 
 // New returns a wrapped LevelDB object.
@@ -223,8 +229,11 @@ func New(file string, configBytes []byte, log logging.Logger, reg prometheus.Reg
 		WriteBuffer:                   parsedConfig.WriteBuffer,
 		Filter:                        filter.NewBloomFilter(parsedConfig.FilterBitsPerKey),
 		MaxManifestFileSize:           parsedConfig.MaxManifestFileSize,
+		ReadOnly:                      parsedConfig.ReadOnly,
 	})
-	if _, corrupted := err.(*errors.ErrCorrupted); corrupted {
+	// Never rewrite the DB to recover when opened read-only: RecoverFile would
+	// mutate (and can truncate) a source we promised not to touch. Fail loudly.
+	if _, corrupted := err.(*errors.ErrCorrupted); corrupted && !parsedConfig.ReadOnly {
 		db, err = leveldb.RecoverFile(file, nil)
 	}
 	if err != nil {

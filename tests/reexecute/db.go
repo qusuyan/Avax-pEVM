@@ -50,7 +50,10 @@ func CreateBlockChanFromLevelDB(tc tests.TestContext, sourceDir string, startBlo
 	r := require.New(tc)
 	ch := make(chan BlockResult, chanSize)
 
-	db, err := leveldb.New(sourceDir, nil, logging.NoLog{}, prometheus.NewRegistry())
+	// Open the source read-only: this is a pure block reader, and a read-write
+	// open mutates the directory (manifest/journal rewrites, compaction) on
+	// every run and can truncate it via RecoverFile after an interrupted run.
+	db, err := leveldb.New(sourceDir, []byte(`{"readOnly":true}`), logging.NoLog{}, prometheus.NewRegistry())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create leveldb database from %q: %w", sourceDir, err)
 	}

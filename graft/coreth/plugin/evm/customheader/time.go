@@ -10,6 +10,7 @@ import (
 
 	"github.com/ava-labs/libevm/core/types"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/repackflags"
 	"github.com/ava-labs/avalanchego/graft/coreth/params/extras"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
 )
@@ -70,7 +71,7 @@ func VerifyTime(extraConfig *extras.ChainConfig, parent *types.Header, header *t
 	}
 
 	// Verify if the header's timestamp is not too far in the future
-	if maxBlockTimeMS := uint64(now.Add(MaxFutureBlockTime).UnixMilli()); headerTimeMS > maxBlockTimeMS {
+	if maxBlockTimeMS := uint64(now.Add(MaxFutureBlockTime).UnixMilli()); !repackflags.SkipRepackAccountChecks && headerTimeMS > maxBlockTimeMS {
 		return fmt.Errorf("%w: %d > allowed %d",
 			ErrBlockTooFarInFuture,
 			headerTimeMS,

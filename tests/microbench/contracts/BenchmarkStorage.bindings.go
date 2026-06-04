@@ -31,8 +31,8 @@ var (
 
 // BenchmarkStorageMetaData contains all meta data concerning the BenchmarkStorage contract.
 var BenchmarkStorageMetaData = &bind.MetaData{
-	ABI: "[{\"inputs\":[{\"internalType\":\"uint256[]\",\"name\":\"slotIds\",\"type\":\"uint256[]\"}],\"name\":\"hashSlots\",\"outputs\":[],\"stateMutability\":\"payable\",\"type\":\"function\"},{\"inputs\":[{\"internalType\":\"uint256[]\",\"name\":\"slotIds\",\"type\":\"uint256[]\"}],\"name\":\"readSlots\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"sum\",\"type\":\"uint256\"}],\"stateMutability\":\"payable\",\"type\":\"function\"},{\"inputs\":[{\"internalType\":\"uint256[]\",\"name\":\"slotIds\",\"type\":\"uint256[]\"},{\"internalType\":\"uint256\",\"name\":\"value\",\"type\":\"uint256\"}],\"name\":\"writeSlots\",\"outputs\":[],\"stateMutability\":\"payable\",\"type\":\"function\"}]",
-	Bin: "0x6080604052348015600e575f5ffd5b506103f48061001c5f395ff3fe608060405260043610610033575f3560e01c80636e3742541461003757806379f2ffc614610067578063e079e4a314610083575b5f5ffd5b610051600480360381019061004c9190610208565b61009f565b60405161005e919061026b565b60405180910390f35b610081600480360381019061007c91906102ae565b6100fb565b005b61009d60048036038101906100989190610208565b610149565b005b5f5f5f90505b838390508110156100f4575f5f8585848181106100c5576100c461030b565b5b9050602002013581526020019081526020015f2054826100e59190610365565b915080806001019150506100a5565b5092915050565b5f5f90505b83839050811015610143575f84848381811061011f5761011e61030b565b5b905060200201359050805f525f6020528260405f2055508080600101915050610100565b50505050565b5f5f90505b8282905081101561019a575f83838381811061016d5761016c61030b565b5b905060200201359050805f525f60205260405f2080545f5260205f2081555050808060010191505061014e565b505050565b5f5ffd5b5f5ffd5b5f5ffd5b5f5ffd5b5f5ffd5b5f5f83601f8401126101c8576101c76101a7565b5b8235905067ffffffffffffffff8111156101e5576101e46101ab565b5b602083019150836020820283011115610201576102006101af565b5b9250929050565b5f5f6020838503121561021e5761021d61019f565b5b5f83013567ffffffffffffffff81111561023b5761023a6101a3565b5b610247858286016101b3565b92509250509250929050565b5f819050919050565b61026581610253565b82525050565b5f60208201905061027e5f83018461025c565b92915050565b61028d81610253565b8114610297575f5ffd5b50565b5f813590506102a881610284565b92915050565b5f5f5f604084860312156102c5576102c461019f565b5b5f84013567ffffffffffffffff8111156102e2576102e16101a3565b5b6102ee868287016101b3565b935093505060206103018682870161029a565b9150509250925092565b7f4e487b71000000000000000000000000000000000000000000000000000000005f52603260045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52601160045260245ffd5b5f61036f82610253565b915061037a83610253565b925082820190508082111561039257610391610338565b5b9291505056fea2646970667358221220f3b463d97345e20b5cabf3e56b9698187073e5934bbe9552d985bf25bf3f2e8264736f6c637828302e382e33352d646576656c6f702e323032362e342e32392b636f6d6d69742e64356366616130300059",
+	ABI: "[{\"inputs\":[{\"internalType\":\"uint256[]\",\"name\":\"slotIds\",\"type\":\"uint256[]\"},{\"internalType\":\"uint256\",\"name\":\"rounds\",\"type\":\"uint256\"}],\"name\":\"hashSlots\",\"outputs\":[],\"stateMutability\":\"payable\",\"type\":\"function\"},{\"inputs\":[{\"internalType\":\"uint256[]\",\"name\":\"slotIds\",\"type\":\"uint256[]\"}],\"name\":\"readSlots\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"sum\",\"type\":\"uint256\"}],\"stateMutability\":\"payable\",\"type\":\"function\"},{\"inputs\":[{\"internalType\":\"uint256[]\",\"name\":\"slotIds\",\"type\":\"uint256[]\"},{\"internalType\":\"uint256\",\"name\":\"value\",\"type\":\"uint256\"}],\"name\":\"writeSlots\",\"outputs\":[],\"stateMutability\":\"payable\",\"type\":\"function\"}]",
+	Bin: "0x6080604052348015600e575f80fd5b506103e38061001c5f395ff3fe608060405260043610610033575f3560e01c80636e3742541461003757806379f2ffc614610067578063fe5bafd314610083575b5f80fd5b610051600480360381019061004c919061021d565b61009f565b60405161005e9190610280565b60405180910390f35b610081600480360381019061007c91906102c3565b6100fb565b005b61009d600480360381019061009891906102c3565b610146565b005b5f805f90505b838390508110156100f4575f808585848181106100c5576100c4610320565b5b9050602002013581526020019081526020015f2054826100e5919061037a565b915080806001019150506100a5565b5092915050565b5f5b83839050811015610140575f84848381811061011c5761011b610320565b5b905060200201359050805f525f6020528260405f20555080806001019150506100fd565b50505050565b5f5b838390508110156101ae575f84848381811061016757610166610320565b5b905060200201359050805f525f60205260405f2080545f525f5b8481101561019a5760205f205f52600181019050610181565b505f51815550508080600101915050610148565b50505050565b5f80fd5b5f80fd5b5f80fd5b5f80fd5b5f80fd5b5f8083601f8401126101dd576101dc6101bc565b5b8235905067ffffffffffffffff8111156101fa576101f96101c0565b5b602083019150836020820283011115610216576102156101c4565b5b9250929050565b5f8060208385031215610233576102326101b4565b5b5f83013567ffffffffffffffff8111156102505761024f6101b8565b5b61025c858286016101c8565b92509250509250929050565b5f819050919050565b61027a81610268565b82525050565b5f6020820190506102935f830184610271565b92915050565b6102a281610268565b81146102ac575f80fd5b50565b5f813590506102bd81610299565b92915050565b5f805f604084860312156102da576102d96101b4565b5b5f84013567ffffffffffffffff8111156102f7576102f66101b8565b5b610303868287016101c8565b93509350506020610316868287016102af565b9150509250925092565b7f4e487b71000000000000000000000000000000000000000000000000000000005f52603260045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52601160045260245ffd5b5f61038482610268565b915061038f83610268565b92508282019050808211156103a7576103a661034d565b5b9291505056fea264697066735822122097e6d348032f9d2bec0a6a5c6094e6a8ba40b45344a5d48137829927ea6e9ae564736f6c634300081a0033",
 }
 
 // BenchmarkStorageABI is the input ABI used to generate the binding from.
@@ -202,25 +202,25 @@ func (_BenchmarkStorage *BenchmarkStorageTransactorRaw) Transact(opts *bind.Tran
 	return _BenchmarkStorage.Contract.contract.Transact(opts, method, params...)
 }
 
-// HashSlots is a paid mutator transaction binding the contract method 0xe079e4a3.
+// HashSlots is a paid mutator transaction binding the contract method 0xfe5bafd3.
 //
-// Solidity: function hashSlots(uint256[] slotIds) payable returns()
-func (_BenchmarkStorage *BenchmarkStorageTransactor) HashSlots(opts *bind.TransactOpts, slotIds []*big.Int) (*types.Transaction, error) {
-	return _BenchmarkStorage.contract.Transact(opts, "hashSlots", slotIds)
+// Solidity: function hashSlots(uint256[] slotIds, uint256 rounds) payable returns()
+func (_BenchmarkStorage *BenchmarkStorageTransactor) HashSlots(opts *bind.TransactOpts, slotIds []*big.Int, rounds *big.Int) (*types.Transaction, error) {
+	return _BenchmarkStorage.contract.Transact(opts, "hashSlots", slotIds, rounds)
 }
 
-// HashSlots is a paid mutator transaction binding the contract method 0xe079e4a3.
+// HashSlots is a paid mutator transaction binding the contract method 0xfe5bafd3.
 //
-// Solidity: function hashSlots(uint256[] slotIds) payable returns()
-func (_BenchmarkStorage *BenchmarkStorageSession) HashSlots(slotIds []*big.Int) (*types.Transaction, error) {
-	return _BenchmarkStorage.Contract.HashSlots(&_BenchmarkStorage.TransactOpts, slotIds)
+// Solidity: function hashSlots(uint256[] slotIds, uint256 rounds) payable returns()
+func (_BenchmarkStorage *BenchmarkStorageSession) HashSlots(slotIds []*big.Int, rounds *big.Int) (*types.Transaction, error) {
+	return _BenchmarkStorage.Contract.HashSlots(&_BenchmarkStorage.TransactOpts, slotIds, rounds)
 }
 
-// HashSlots is a paid mutator transaction binding the contract method 0xe079e4a3.
+// HashSlots is a paid mutator transaction binding the contract method 0xfe5bafd3.
 //
-// Solidity: function hashSlots(uint256[] slotIds) payable returns()
-func (_BenchmarkStorage *BenchmarkStorageTransactorSession) HashSlots(slotIds []*big.Int) (*types.Transaction, error) {
-	return _BenchmarkStorage.Contract.HashSlots(&_BenchmarkStorage.TransactOpts, slotIds)
+// Solidity: function hashSlots(uint256[] slotIds, uint256 rounds) payable returns()
+func (_BenchmarkStorage *BenchmarkStorageTransactorSession) HashSlots(slotIds []*big.Int, rounds *big.Int) (*types.Transaction, error) {
+	return _BenchmarkStorage.Contract.HashSlots(&_BenchmarkStorage.TransactOpts, slotIds, rounds)
 }
 
 // ReadSlots is a paid mutator transaction binding the contract method 0x6e374254.

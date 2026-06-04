@@ -433,6 +433,6 @@ func TestCrossWorkerPolicyAllIndependentBlocksRunOnPrebuiltExecutor(t *testing.T
 // the parallel state processor since the last core.ClearStats() call.
 // core.ReportStats returns 15 values; the 4th is the reexec count.
 func reexecutionCount() int64 {
-	_, _, _, reexec, _, _, _, _, _, _, _, _, _, _, _ := core.ReportStats()
+	_, _, _, reexec, _, _, _, _, _, _, _, _, _, _, _, _, _ := core.ReportStats()
 	return reexec
 }

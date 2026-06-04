@@ -465,7 +465,7 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		}
 
 		b.StopTimer()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, _, _ := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
@@ -677,7 +677,7 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 		b.StopTimer()
 		pprof.StopCPUProfile()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, _, _ := core.ReportStats()
 		b.ReportMetric(float64(execTime)/float64(numBlocks)/1e3, "execTimeUs")
 		b.ReportMetric(float64(validationTime)/float64(numBlocks)/1e3, "validationTimeUs")
 		b.ReportMetric(float64(commitTime)/float64(numBlocks)/1e3, "commitTimeUs")

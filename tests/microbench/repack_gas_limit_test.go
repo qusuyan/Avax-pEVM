@@ -46,14 +46,25 @@ func TestRepackTxGasLimitReservesEnoughGas(t *testing.T) {
 	type job struct {
 		op       OperationType
 		keys     int
+		rounds   int
 		slotBase int
+	}
+	// hashRounds only affects ReadWrite (hashSlots); sweep it there to validate
+	// the per-extra-round gas term, fix it at 1 for the other ops.
+	roundsFor := func(op OperationType) []int {
+		if op == ReadWrite {
+			return []int{1, 50, 200}
+		}
+		return []int{1}
 	}
 	var jobs []job
 	slotBase := 256
 	for _, op := range ops {
-		for _, kc := range keyCounts {
-			jobs = append(jobs, job{op, kc, slotBase})
-			slotBase += kc // disjoint ranges keep every access cold
+		for _, rounds := range roundsFor(op) {
+			for _, kc := range keyCounts {
+				jobs = append(jobs, job{op, kc, rounds, slotBase})
+				slotBase += kc // disjoint ranges keep every access cold
+			}
 		}
 	}
 
@@ -109,12 +120,12 @@ func TestRepackTxGasLimitReservesEnoughGas(t *testing.T) {
 			for i := range keyIDs {
 				keyIDs[i] = j.slotBase + i
 			}
-			calldata, packErr := packCalldata(parsedABI, Config{Operation: j.op}, keyIDs)
+			calldata, packErr := packCalldata(parsedABI, Config{Operation: j.op, HashRounds: j.rounds}, keyIDs)
 			if packErr != nil {
 				panic(packErr)
 			}
 			tx, signErr := types.SignTx(
-				types.NewTransaction(0, contractAddr, common.Big1, repackTxGasLimit(j.op, j.keys), gasPrice, calldata),
+				types.NewTransaction(0, contractAddr, common.Big1, repackTxGasLimit(j.op, j.keys, j.rounds), gasPrice, calldata),
 				signer, senderKeys[blockIdx-1],
 			)
 			if signErr != nil {
@@ -127,21 +138,21 @@ func TestRepackTxGasLimitReservesEnoughGas(t *testing.T) {
 		t.Fatalf("GenerateChainWithGenesis: %v", err)
 	}
 
-	t.Logf("%-6s %6s %10s %10s %8s", "op", "keys", "used", "cap", "cap/used")
+	t.Logf("%-6s %6s %6s %10s %10s %8s", "op", "keys", "rounds", "used", "cap", "cap/used")
 	for idx, j := range jobs {
 		blockReceipts := receipts[idx+1]
 		if len(blockReceipts) != 1 {
 			t.Fatalf("job %d: expected 1 receipt, got %d", idx, len(blockReceipts))
 		}
 		r := blockReceipts[0]
-		gasCap := repackTxGasLimit(j.op, j.keys)
+		gasCap := repackTxGasLimit(j.op, j.keys, j.rounds)
 
 		// Primary check: the tx ran with exactly the derived limit and must have
 		// executed successfully — a Failed status here means out-of-gas, i.e. the
 		// limit did not reserve enough.
 		if r.Status != types.ReceiptStatusSuccessful {
-			t.Errorf("%s keys=%d: limit %d did not reserve enough gas (receipt status %d, out-of-gas)",
-				opName(j.op), j.keys, gasCap, r.Status)
+			t.Errorf("%s keys=%d rounds=%d: limit %d did not reserve enough gas (receipt status %d, out-of-gas)",
+				opName(j.op), j.keys, j.rounds, gasCap, r.Status)
 			continue
 		}
 
@@ -149,10 +160,10 @@ func TestRepackTxGasLimitReservesEnoughGas(t *testing.T) {
 		// limit is not wastefully loose.
 		used := r.GasUsed
 		ratio := float64(gasCap) / float64(used)
-		t.Logf("%-6s %6d %10d %10d %8.4f", opName(j.op), j.keys, used, gasCap, ratio)
+		t.Logf("%-6s %6d %6d %10d %10d %8.4f", opName(j.op), j.keys, j.rounds, used, gasCap, ratio)
 		if ratio > maxRepackGasLimitOverhead {
-			t.Errorf("%s keys=%d: limit %d is %.0f%% over the %d gas used (too loose, wastes admission budget)",
-				opName(j.op), j.keys, gasCap, (ratio-1)*100, used)
+			t.Errorf("%s keys=%d rounds=%d: limit %d is %.0f%% over the %d gas used (too loose, wastes admission budget)",
+				opName(j.op), j.keys, j.rounds, gasCap, (ratio-1)*100, used)
 		}
 	}
 }

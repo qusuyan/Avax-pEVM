@@ -47,6 +47,13 @@ type Config struct {
 	// accesses within its chosen contract.
 	KeysPerTx int
 
+	// HashRounds is the number of KECCAK256 rounds the ReadWrite (hashSlots)
+	// operation applies to each key's value before writing it back. It tunes
+	// per-key CPU cost independently of state access / conflict surface; 0 or 1
+	// reproduces the original single-hash behavior. Ignored for ReadOnly and
+	// WriteOnly.
+	HashRounds int
+
 	// TxsPerBlock is the number of transactions per benchmark block.
 	// TxsPerBlock distinct sender accounts are funded; each sender submits
 	// exactly one transaction per block (nonce = benchmark-block index).

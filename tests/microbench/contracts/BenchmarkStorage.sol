@@ -46,16 +46,21 @@ contract BenchmarkStorage {
     }
 
     /**
-     * @dev Read each slot in `slotIds`, hash the read value, then write the
-     *      hash back to the same slot (SLOAD, KECCAK256, then SSTORE).
+     * @dev Read each slot in `slotIds`, hash the read value `rounds` times, then
+     *      write the final hash back to the same slot (SLOAD, KECCAK256 x rounds,
+     *      then SSTORE). `rounds` makes the per-key CPU cost (hashing) tunable
+     *      independently of the state access and conflict surface: `rounds == 1`
+     *      reproduces the original single-hash behavior, while larger values make
+     *      each transaction (and therefore each parallel-executor re-execution)
+     *      proportionally more expensive without touching additional slots.
      *      Produces true read-write conflicts: a transaction that reads a slot
      *      will fail parallel read-set validation if another transaction commits
      *      a write to the same slot first, causing a retry.
      *
-     * Minimum gas: 21_000 + numSlots * (2_100 + 30 + 22_100)
-     *              (cold SLOAD + KECCAK256 + cold SSTORE)
+     * Minimum gas: 21_000 + numSlots * (2_100 + 30 + 22_100 + (rounds-1)*~36)
+     *              (cold SLOAD + KECCAK256 x rounds + cold SSTORE)
      */
-    function hashSlots(uint256[] calldata slotIds) external payable {
+    function hashSlots(uint256[] calldata slotIds, uint256 rounds) external payable {
         for (uint256 i = 0; i < slotIds.length; i++) {
             uint256 slotId = slotIds[i];
             assembly ("memory-safe") {
@@ -65,7 +70,10 @@ contract BenchmarkStorage {
                 let storageKey := keccak256(0x00, 0x40)
 
                 mstore(0x00, sload(storageKey))
-                sstore(storageKey, keccak256(0x00, 0x20))
+                for { let r := 0 } lt(r, rounds) { r := add(r, 1) } {
+                    mstore(0x00, keccak256(0x00, 0x20))
+                }
+                sstore(storageKey, mload(0x00))
             }
         }
     }

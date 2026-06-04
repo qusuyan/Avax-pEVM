@@ -3,11 +3,8 @@ package blockexecutor
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"unsafe"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	coreparams "github.com/ava-labs/avalanchego/graft/coreth/params"
@@ -241,9 +238,11 @@ func versionIndex(v parallel.ObjectVersion) uint64 {
 }
 
 func bumpTopLevelGasConsumed(evm *vm.EVM, delta uint64) {
-	field := reflect.ValueOf(evm).Elem().FieldByName("topLevelGasConsumed")
-	ptr := (*atomic.Uint64)(unsafe.Pointer(field.UnsafeAddr()))
-	ptr.Add(delta)
+	// Advance the worker's cumulative scheduler-accounting gas exactly (the
+	// validation/commit path, which flushes any pending local batch and adds
+	// straight to the shared counter). Used by scheduler tests to set up
+	// per-worker gas positions without running the interpreter.
+	evm.ConsumeTopLevelGas(delta)
 }
 
 func newMVCCRuntimeForValidationConflict(t *testing.T) *Runtime {

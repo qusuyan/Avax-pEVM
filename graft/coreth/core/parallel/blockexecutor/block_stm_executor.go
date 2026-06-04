@@ -474,6 +474,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 	firstExecFinish := time.Duration(0)
 	reexecutionTimes := make([]time.Duration, txCount)
 	reexecCounts := make([]int64, txCount)
+	lastExecTimes := make([]time.Duration, txCount)
 	for i := 0; i < txCount; i++ {
 		data := e.finalData[i].Load()
 		if data == nil {
@@ -499,6 +500,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 		}
 		reexecutionTimes[i] = durations[i].reExecution
 		reexecCounts[i] = durations[i].reExecCount
+		lastExecTimes[i] = durations[i].lastExecutionDuration
 	}
 
 	if err := e.core.writeBack(); err != nil {
@@ -511,6 +513,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 		FirstExecFinish:     firstExecFinish,
 		ReexecutionTimes:    reexecutionTimes,
 		ReexecCounts:        reexecCounts,
+		LastExecutionTimes:  lastExecTimes,
 	}, nil
 }
 
@@ -574,6 +577,10 @@ func (e *BlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, tas
 		durations[task.txIndex].reExecution += executionDuration
 		durations[task.txIndex].reExecCount++
 	}
+	// Record this incarnation's execution duration. Executions of a given tx are
+	// serialized, so the last write here is the final (committed) incarnation's
+	// duration.
+	durations[task.txIndex].lastExecutionDuration = executionDuration
 
 	follow, ok := e.scheduler.finishExecution(task.txIndex, task.incarnation, didNotWriteNewKeys)
 	return follow, ok, nil

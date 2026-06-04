@@ -15,4 +15,3 @@ func WorkerIDFromContext(ctx context.Context) (int, bool) {
 	id, ok := ctx.Value(workerIDContextKey{}).(int)
 	return id, ok
 }
-

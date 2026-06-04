@@ -366,6 +366,7 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 	readSetValidationGasRatios := make([]float64, txCount)
 	reexecutionGasRatios := make([]float64, txCount)
 	writeSetCommitGasRatios := make([]float64, txCount)
+	lastExecTimes := make([]time.Duration, txCount)
 	for i := 0; i < txCount; i++ {
 		firstExecutionTimes[i] = durations[i].firstExecution
 		readSetValidationTimes[i] = durations[i].readSetValidation
@@ -379,6 +380,7 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 		readSetValidationGasRatios[i] = durations[i].readSetValidationRatio
 		reexecutionGasRatios[i] = durations[i].reExecutionRatio
 		writeSetCommitGasRatios[i] = durations[i].writeSetCommitRatio
+		lastExecTimes[i] = durations[i].lastExecutionDuration
 	}
 	return RunResult{
 		Receipts:                   receipts,
@@ -386,6 +388,7 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 		FirstExecFinish:            firstExecFinish,
 		ReexecutionTimes:           reexecutionTimes,
 		ReexecCounts:               reexecCounts,
+		LastExecutionTimes:         lastExecTimes,
 		ReadSetValidationTimes:     readSetValidationTimes,
 		WriteSetCommitTimes:        writeSetCommitTimes,
 		FirstExecutionGasRatios:    firstExecutionGasRatios,
@@ -588,6 +591,7 @@ func (e *PrebuiltScheduleExecutor) runExecutionTask(
 	}
 	executionDuration := time.Since(start)
 	durations[txIndex].firstExecution = executionDuration
+	durations[txIndex].lastExecutionDuration = executionDuration
 	durations[txIndex].firstExecutionFinish = time.Since(blockStart)
 
 	workerGas, err = e.core.workerGasConsumed(workerID)
@@ -649,6 +653,7 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 		e.core.releaseExecutionData(old)
 		data = reexecData
 		durations[txIndex].reExecution = reexecutionDuration
+		durations[txIndex].lastExecutionDuration = reexecutionDuration
 		durations[txIndex].reExecCount++
 		workerGas, err = e.core.workerGasConsumed(workerID)
 		if err != nil {

@@ -196,6 +196,10 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		}
 		if result.ReexecCounts[i] > 0 {
 			txReexecutionFirstExecTimer.Inc(result.FirstExecutionTimes[i].Nanoseconds())
+			txReexecutedTxnCounter.Inc(1)
+			if i < len(result.LastExecutionTimes) {
+				txReexecutedLastReexecTimer.Inc(result.LastExecutionTimes[i].Nanoseconds())
+			}
 		}
 	}
 	var usedGas uint64

@@ -23,11 +23,15 @@ const (
 type Factory func(cfg Config, b Builder) (Executor, error)
 
 type RunResult struct {
-	Receipts                   types.Receipts
-	FirstExecutionTimes        []time.Duration
-	FirstExecFinish            time.Duration
-	ReexecutionTimes           []time.Duration
-	ReexecCounts               []int64
+	Receipts            types.Receipts
+	FirstExecutionTimes []time.Duration
+	FirstExecFinish     time.Duration
+	ReexecutionTimes    []time.Duration
+	ReexecCounts        []int64
+	// LastExecutionTimes records, per transaction, the execution DURATION of
+	// that tx's FINAL (committed) execution. For a re-executed tx this is the
+	// latency of its last re-execution.
+	LastExecutionTimes         []time.Duration
 	ReadSetValidationTimes     []time.Duration
 	WriteSetCommitTimes        []time.Duration
 	FirstExecutionGasRatios    []float64

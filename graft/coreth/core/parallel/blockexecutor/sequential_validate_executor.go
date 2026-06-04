@@ -20,17 +20,21 @@ const (
 )
 
 type slotDurations struct {
-	firstExecution         time.Duration
-	firstExecutionFinish   time.Duration
-	readSetValidation      time.Duration
-	reExecution            time.Duration
-	writeSetCommit         time.Duration
+	firstExecution       time.Duration
+	firstExecutionFinish time.Duration
+	readSetValidation    time.Duration
+	reExecution          time.Duration
+	writeSetCommit       time.Duration
+	// lastExecutionDuration is the duration of the final (committed) execution of
+	// this tx. Overwritten on every execution so the last one written — the final
+	// execution — survives.
+	lastExecutionDuration  time.Duration
 	reExecCount            int64
 	firstExecutionRatio    float64
 	readSetValidationRatio float64
 	reExecutionRatio       float64
 	writeSetCommitRatio    float64
-	_                      [6]time.Duration // padding to avoid false sharing
+	_                      [5]time.Duration // padding to avoid false sharing
 }
 
 // SequentialValidateExecutor implements:
@@ -141,6 +145,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 					old := e.slotData[nextToValidate].data.Swap(reexecData)
 					e.core.releaseExecutionData(old)
 					durations[nextToValidate].reExecution = time.Since(start)
+					durations[nextToValidate].lastExecutionDuration = durations[nextToValidate].reExecution
 					durations[nextToValidate].reExecCount = 1
 					result, err := e.core.commitTx(nextToValidate, reexecData, commitVersion, workerID)
 					e.slotData[nextToValidate].data.Store(nil)
@@ -175,6 +180,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 			}
 			durations[i].firstExecution = time.Since(start)
 			durations[i].firstExecutionFinish = time.Since(blockStart)
+			durations[i].lastExecutionDuration = durations[i].firstExecution
 			e.slotData[i].data.Store(data)
 			e.slotMeta[i].state.Store(slotReady)
 		}
@@ -199,6 +205,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 	firstExecFinish := time.Duration(0)
 	reexecutionTimes := make([]time.Duration, txCount)
 	reexecCounts := make([]int64, txCount)
+	lastExecTimes := make([]time.Duration, txCount)
 	for i := 0; i < txCount; i++ {
 		firstExecutionTimes[i] = durations[i].firstExecution
 		if durations[i].firstExecutionFinish > firstExecFinish {
@@ -206,6 +213,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 		}
 		reexecutionTimes[i] = durations[i].reExecution
 		reexecCounts[i] = durations[i].reExecCount
+		lastExecTimes[i] = durations[i].lastExecutionDuration
 	}
 	return RunResult{
 		Receipts:            receipts,
@@ -213,6 +221,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 		FirstExecFinish:     firstExecFinish,
 		ReexecutionTimes:    reexecutionTimes,
 		ReexecCounts:        reexecCounts,
+		LastExecutionTimes:  lastExecTimes,
 	}, nil
 }
 

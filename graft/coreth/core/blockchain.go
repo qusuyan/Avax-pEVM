@@ -128,6 +128,13 @@ var (
 	txReexecutionTimer          = metrics.GetOrRegisterCounter("chain/txs/executions/reexec", nil)
 	txReexecutionFirstExecTimer = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-first", nil)
 	txReexecutionCounter        = metrics.GetOrRegisterCounter("chain/txs/reexec/count", nil)
+	// txReexecutedTxnCounter counts DISTINCT transactions that needed at least one
+	// re-execution (vs txReexecutionCounter, which sums re-execution attempts). It
+	// lets callers report the mean first-execution time of re-executed txns.
+	txReexecutedTxnCounter = metrics.GetOrRegisterCounter("chain/txs/reexec/txns", nil)
+	// txReexecutedLastReexecTimer sums, over re-executed txns, the duration of the
+	// LAST (committed) incarnation — i.e. the final re-execution's latency.
+	txReexecutedLastReexecTimer = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-last", nil)
 	txFistExecFinishTimer       = metrics.GetOrRegisterCounter("chain/txs/executions/reexec-only", nil)
 	txReadSetValidationTimer    = metrics.GetOrRegisterCounter("chain/txs/validations/readset", nil)
 	txWriteSetCommitTimer       = metrics.GetOrRegisterCounter("chain/txs/commits/writeset", nil)
@@ -2662,7 +2669,7 @@ func (bc *BlockChain) repairTxIndexTail(newTail uint64) error {
 	return nil
 }
 
-func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64, int64, int64, int64, float64, float64, float64, float64) {
+func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64, int64, int64, int64, float64, float64, float64, float64, int64, int64) {
 	accountReadTime := accountReadTimer.Snapshot()
 	storageReadTime := storageReadTimer.Snapshot()
 	snapshotAccountReadTime := snapshotAccountReadTimer.Snapshot()
@@ -2687,6 +2694,8 @@ func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64, int6
 	commitTime := accountCommitTime.Count() + storageCommitTime.Count() + snapshotCommitTime.Count() + triedbCommitTime.Count() + blockWriteTime.Count()
 
 	reexecCount := txReexecutionCounter.Snapshot().Count()
+	reexecutedTxnCount := txReexecutedTxnCounter.Snapshot().Count()
+	reexecutedLastReexecTime := txReexecutedLastReexecTimer.Snapshot().Count()
 	firstExecutionTime := txFirstExecutionTimer.Snapshot().Count()
 	reexecutionTime := txReexecutionTimer.Snapshot().Count()
 	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count()
@@ -2697,7 +2706,7 @@ func ReportStats() (int64, int64, int64, int64, int64, int64, int64, int64, int6
 	readSetValidationGasRatio := txReadSetValidationGasRatioCounter.Snapshot().Count()
 	reexecutionGasRatio := txReexecutionGasRatioCounter.Snapshot().Count()
 	writeSetCommitGasRatio := txWriteSetCommitGasRatioCounter.Snapshot().Count()
-	return execTime, validationTime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio
+	return execTime, validationTime, commitTime, reexecCount, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, reexecutedTxnCount, reexecutedLastReexecTime
 }
 
 func ClearStats() {
@@ -2720,6 +2729,8 @@ func ClearStats() {
 	blockWriteTimer.Clear()
 
 	txReexecutionCounter.Clear()
+	txReexecutedTxnCounter.Clear()
+	txReexecutedLastReexecTimer.Clear()
 	txFirstExecutionTimer.Clear()
 	txReexecutionTimer.Clear()
 	txReexecutionFirstExecTimer.Clear()

@@ -183,6 +183,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	readSetValidationGasRatios := make([]float64, txCount)
 	reexecutionGasRatios := make([]float64, txCount)
 	writeSetCommitGasRatios := make([]float64, txCount)
+	lastExecTimes := make([]time.Duration, txCount)
 	for i := 0; i < txCount; i++ {
 		firstExecutionTimes[i] = durations[i].firstExecution
 		readSetValidationTimes[i] = durations[i].readSetValidation
@@ -196,6 +197,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		readSetValidationGasRatios[i] = durations[i].readSetValidationRatio
 		reexecutionGasRatios[i] = durations[i].reExecutionRatio
 		writeSetCommitGasRatios[i] = durations[i].writeSetCommitRatio
+		lastExecTimes[i] = durations[i].lastExecutionDuration
 	}
 	return RunResult{
 		Receipts:                   receipts,
@@ -203,6 +205,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		FirstExecFinish:            firstExecFinish,
 		ReexecutionTimes:           reexecutionTimes,
 		ReexecCounts:               reexecCounts,
+		LastExecutionTimes:         lastExecTimes,
 		ReadSetValidationTimes:     readSetValidationTimes,
 		WriteSetCommitTimes:        writeSetCommitTimes,
 		FirstExecutionGasRatios:    firstExecutionGasRatios,
@@ -389,6 +392,7 @@ func (e *DeterministicExecutor) runExecutionTask(
 	}
 	executionDuration := time.Since(start)
 	durations[txIndex].firstExecution = executionDuration
+	durations[txIndex].lastExecutionDuration = executionDuration
 	durations[txIndex].firstExecutionFinish = time.Since(blockStart)
 
 	// Publish both the execution boundary and execution data before marking the
@@ -449,6 +453,7 @@ func (e *DeterministicExecutor) runValidationTask(
 		e.core.releaseExecutionData(old)
 		data = reexecData
 		durations[txIndex].reExecution = reexecutionDuration
+		durations[txIndex].lastExecutionDuration = reexecutionDuration
 		durations[txIndex].reExecCount++
 		workerGas, err = e.core.workerGasConsumed(workerID)
 		if err != nil {

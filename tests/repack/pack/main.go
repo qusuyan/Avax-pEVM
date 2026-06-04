@@ -32,7 +32,8 @@ var (
 	lookaheadBatchesArg uint
 	repackedBlockDirArg string
 	// configJSONArg       string
-	summaryFileArg string
+	summaryFileArg   string
+	candidateDumpArg string
 )
 
 func init() {
@@ -47,6 +48,7 @@ func init() {
 	flag.StringVar(&repackedBlockDirArg, "repacked-block-dir", "", "Optional LevelDB directory to write emitted repacked blocks.")
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
+	flag.StringVar(&candidateDumpArg, "candidate-dump", "", "Optional path to write the captured candidate stream for offline policy replay.")
 	flag.Parse()
 }
 
@@ -147,6 +149,16 @@ func main() {
 		r.NoError(txnBatchBuilder.Close())
 	}()
 
+	var captureWriter *repack.CaptureWriter
+	if candidateDumpArg != "" {
+		captureWriter, err = repack.NewCaptureWriter(candidateDumpArg)
+		r.NoError(err)
+		txnBatchBuilder.SetCapture(captureWriter)
+		defer func() {
+			r.NoError(captureWriter.Close())
+		}()
+	}
+
 	log.Info("Packing blocks", "start", startBlock, "end", endBlockArg)
 
 	blockChan, err := reexecute.CreateBlockChanFromLevelDB(tc, blockDirArg, startBlock, endBlockArg, chanSizeArg)
@@ -160,6 +172,9 @@ func main() {
 		err = rlp.DecodeBytes(result.BlockBytes, block)
 		r.NoError(err, "parse block %d", result.Height)
 		summaryBuilder.ObserveSourceBlock(len(block.Transactions()), block.GasUsed())
+		if captureWriter != nil {
+			r.NoError(captureWriter.WriteBatchHeader(result.Height, len(block.Transactions()), block.GasUsed()))
+		}
 
 		if result.Height%1000 == 0 {
 			log.Info("Processing block", "height", result.Height)
@@ -198,14 +213,5 @@ func main() {
 }
 
 func parsePolicy(name string, constraints repack.Constraints) (repack.Policy, error) {
-	switch name {
-	case "sequential_fill":
-		return repack.NewSequentialFillPolicy(constraints)
-	case "conflict_aware":
-		return repack.NewConflictAwarePolicy(constraints)
-	case "cross_worker_conflict":
-		return repack.NewCrossWorkerConflictPolicy(constraints)
-	default:
-		return nil, fmt.Errorf("unknown policy %q", name)
-	}
+	return repack.NewPolicyByName(name, constraints)
 }

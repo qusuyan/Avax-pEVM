@@ -4,6 +4,7 @@ import (
 	"sort"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 )
 
@@ -65,8 +66,13 @@ type Candidate struct {
 	Metadata TxMetadata
 	BatchID  uint64
 	Sequence uint64
-	txState  parallel.TxnState
-	receipt  *types.Receipt
+	// Sender is the recovered transaction sender. Policies that reorder the
+	// stream (e.g. the emit-trigger probe under a relaxed semantics constraint)
+	// must keep each sender's transactions in source (nonce) order, so they need
+	// the sender identity. Populated by the executor when observing a candidate.
+	Sender  common.Address
+	txState parallel.TxnState
+	receipt *types.Receipt
 }
 
 // Placement records queue-local timing assigned by a policy.

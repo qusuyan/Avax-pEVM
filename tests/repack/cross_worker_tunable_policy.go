@@ -1,0 +1,492 @@
+package repack
+
+import (
+	"fmt"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
+	"github.com/ava-labs/libevm/common"
+)
+
+// CrossWorkerTunablePolicy is a configurable generalization of
+// CrossWorkerConflictPolicy used to explore the packing knobs catalogued in
+// `doc/done/utilization_investigation.md`. The baseline configuration (ExecMinGap +
+// ValMinGap, no deferral) reproduces CrossWorkerConflictPolicy exactly; the
+// other configurations toggle one knob at a time so each lever can be measured
+// in isolation. The original policy file is left untouched per the
+// investigation brief; this sibling reuses the package-level helpers
+// (findGap, findValGap, resolveValCollisions, crossQueueState, rankBetter).
+//
+// The dominant finding the investigation surfaced: the baseline scatters
+// validation tasks across workers at the gas positions dictated by each E's
+// end, which fragments whichever low-ID worker absorbs them and caps
+// utilization near 50% even on a conflict-free stream. The ValSameWorker /
+// ValSameWorkerPreferred knobs keep each tx's V local to its E worker, which
+// removes that fragmentation.
+
+// ExecStrategy selects which worker hosts a candidate's execution task (Knob A).
+type ExecStrategy int
+
+const (
+	// ExecMinGap ranks workers by (gap, startGas, workerID) — the baseline.
+	ExecMinGap ExecStrategy = iota
+	// ExecBestFit consolidates: among workers that fit, prefer the one whose
+	// placement starts highest (tightest fit), leaving emptier workers free for
+	// future large candidates. Ranked by (gap, -startGas, workerID).
+	ExecBestFit
+	// ExecWorstFit spreads: prefer the worker that ends emptiest after
+	// placement. Ranked by (gap, maxEndAfter asc, workerID).
+	ExecWorstFit
+)
+
+// ValStrategy selects which worker hosts a candidate's validation task (Knob B).
+type ValStrategy int
+
+const (
+	// ValMinGap ranks all workers by (gap, startGas, workerID) — the baseline.
+	ValMinGap ValStrategy = iota
+	// ValSameWorker forces V onto E's worker; if V cannot fit there the
+	// candidate is treated as not-fitting (B1, strict).
+	ValSameWorker
+	// ValSameWorkerPreferred tries E's worker first and only falls back to the
+	// baseline cross-worker search when V does not fit locally. This keeps the
+	// common case fragmentation-free while still letting the topmost E on a
+	// worker validate elsewhere instead of forcing a premature emit.
+	ValSameWorkerPreferred
+)
+
+// ProbeTaintMode controls how the emit-trigger probe preserves correctness when
+// it defers a no-fit candidate to keep the block open.
+type ProbeTaintMode int
+
+const (
+	// ProbeTaintConflict (default) preserves full sequential semantics: once a
+	// candidate is deferred, every later candidate that conflicts with it (any
+	// shared read/write key) also defers. Correct against the original chain's
+	// receipts/state, but cascades on hot contracts.
+	ProbeTaintConflict ProbeTaintMode = iota
+	// ProbeTaintSender preserves only per-sender (nonce) order: once a
+	// candidate is deferred, only later candidates *from the same sender* defer.
+	// Cross-sender state conflicts are allowed to be reordered, so the repacked
+	// chain may diverge from the original execution — valid only when that
+	// divergence is acceptable (the chain stays internally consistent and each
+	// sender's transactions keep nonce order). Far less cascade than Conflict.
+	ProbeTaintSender
+)
+
+// CrossWorkerTunableConfig is a named knob configuration.
+type CrossWorkerTunableConfig struct {
+	PolicyName string
+	Exec       ExecStrategy
+	Val        ValStrategy
+
+	// GapDeferFrac (Knob C1): if the chosen exec placement would idle more than
+	// this fraction of the worker's remaining range above prevEnd, defer the
+	// candidate to a later block instead of admitting it. 0 disables.
+	GapDeferFrac float64
+
+	// DeferOversizedSingleton (Knob C2b): when tx.Gas() exceeds the per-worker
+	// limit and the current block is non-empty, defer the oversized tx so it
+	// lands in its own dedicated block instead of widening (and thereby
+	// inflating the capacity denominator of) the current block.
+	DeferOversizedSingleton bool
+
+	// ProbeTaint selects which later candidates must also defer once the
+	// emit-trigger probe (MarkFullProbeGas) has deferred a candidate to keep the
+	// block open. See ProbeTaintMode.
+	ProbeTaint ProbeTaintMode
+
+	// MarkFullProbeGas changes the emit trigger. A worker is normally marked
+	// "full" (and the block emitted once all workers are full) when it cannot
+	// host the *current* candidate's worst-case reservation anywhere. A large
+	// candidate therefore emits the block even though smaller reusable gaps
+	// remain, wasting them. When MarkFullProbeGas > 0, a worker is marked full
+	// only when it cannot host a reservation of this (small) size — so a large
+	// candidate that does not fit is deferred (re-tried in a later block)
+	// instead of sealing the current one, and the block keeps filling with
+	// smaller stream candidates until even a probe-sized reservation no longer
+	// fits anywhere. This trades a little large-tx latency for much denser
+	// blocks. Set to roughly the minimum transaction gas (e.g. 21000).
+	MarkFullProbeGas uint64
+}
+
+type CrossWorkerTunablePolicy struct {
+	constraints     Constraints
+	config          CrossWorkerTunableConfig
+	queues          []crossQueueState
+	placed          []PackedTx
+	currentGasLimit uint64
+	priorWriteV     map[string]uint64
+	priorReadV      map[string]uint64
+	// deferredRead / deferredWrite accumulate the access sets of candidates the
+	// emit-trigger probe deferred to keep the current block open. Any later
+	// candidate conflicting with this union must also defer, so source order is
+	// never inverted between a conflicting pair (correctness — see
+	// MarkFullProbeGas). Both reset per block in resetCurrent.
+	deferredRead  AccessSet
+	deferredWrite AccessSet
+	// deferredSenders holds the senders whose transactions have been probe-
+	// deferred in the current block, used by ProbeTaintSender to keep each
+	// sender's later transactions in nonce order.
+	deferredSenders map[common.Address]struct{}
+}
+
+func (p *CrossWorkerTunablePolicy) Name() string { return p.config.PolicyName }
+
+func NewCrossWorkerTunablePolicy(constraints Constraints, config CrossWorkerTunableConfig) (*CrossWorkerTunablePolicy, error) {
+	constraints, err := NormalizeConstraints(constraints)
+	if err != nil {
+		return nil, err
+	}
+	if constraints.Workers <= 0 {
+		return nil, fmt.Errorf("workers must be positive")
+	}
+	if config.PolicyName == "" {
+		config.PolicyName = "cross_worker_tunable"
+	}
+	p := &CrossWorkerTunablePolicy{constraints: constraints, config: config}
+	p.resetCurrent()
+	return p, nil
+}
+
+func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResult, error) {
+	if candidate.Tx == nil {
+		return PushResult{}, fmt.Errorf("nil tx at sequence %d", candidate.Sequence)
+	}
+	txGasLimit := candidate.Tx.Gas()
+	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
+
+	var execFloor, validateFloor uint64
+	for k := range candidate.Metadata.ReadSet {
+		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
+			execFloor = v + 2
+		}
+	}
+	for k := range candidate.Metadata.WriteSet {
+		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+	}
+	// Emit-trigger correctness gate: if the probe has deferred an earlier
+	// candidate that this one conflicts with, this candidate must defer too —
+	// placing it now would commit it ahead of the earlier conflicting candidate
+	// and invert sequential order. Independent candidates fall through and keep
+	// filling the block.
+	if p.config.MarkFullProbeGas > 0 && p.mustDeferForOrder(candidate) {
+		return p.deferred(candidate), nil
+	}
+
+	// Knob C2: defer an oversized singleton when the current block already holds
+	// work, so it gets its own block rather than inflating this block's
+	// capacity denominator across all workers.
+	if p.config.DeferOversizedSingleton && txGasLimit+validationGasPerTx > p.constraints.GasLimit && len(p.placed) > 0 {
+		return p.deferred(candidate), nil
+	}
+
+	queueGasLimit := p.constraints.GasLimit
+	if queueGasLimit < txGasLimit+validationGasPerTx {
+		queueGasLimit = txGasLimit + validationGasPerTx
+	}
+
+	eWorker, eStart, ePrevEnd := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	if eWorker < 0 {
+		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	}
+	eEnd := eStart + txGasUsed
+
+	// Knob C1: if admitting this candidate would idle too large a fraction of
+	// the chosen worker's remaining range, defer it. Only meaningful on a
+	// non-empty block (a fresh block has zero floors and zero gap), so deferral
+	// always has a future block to retry against.
+	if p.config.GapDeferFrac > 0 && len(p.placed) > 0 {
+		idle := eStart - ePrevEnd
+		remaining := queueGasLimit - ePrevEnd
+		if remaining > 0 && float64(idle) > p.config.GapDeferFrac*float64(remaining) {
+			return p.deferred(candidate), nil
+		}
+	}
+
+	if eEnd+1 > validateFloor {
+		validateFloor = eEnd + 1
+	}
+	vWorker, vStart := p.chooseValWorker(eWorker, validateFloor, queueGasLimit)
+	if vWorker < 0 {
+		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	}
+	vEnd := vStart + validationGasPerTx
+	p.queues[eWorker].insertTask(eStart, eEnd)
+	p.queues[vWorker].insertTask(vStart, vEnd)
+
+	packed := PackedTx{
+		Candidate: candidate,
+		Execute:   Placement{WorkerID: eWorker, StartGas: eStart, EndGas: eEnd},
+		Validate:  Placement{WorkerID: vWorker, StartGas: vStart, EndGas: vEnd},
+	}
+	p.insertPlaced(packed)
+	p.indexPlaced(candidate.Metadata, vStart)
+	if queueGasLimit > p.currentGasLimit {
+		p.currentGasLimit = queueGasLimit
+	}
+	return PushResult{CandidateIncluded: true}, nil
+}
+
+// chooseExecWorker returns (worker, startGas, prevEnd). prevEnd is the end of
+// the task immediately preceding the chosen slot (or 0), used by Knob C1.
+func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) (int, uint64, uint64) {
+	best := -1
+	var bestStart, bestPrevEnd uint64
+	var bestKey execRankKey
+	for i := range p.queues {
+		q := &p.queues[i]
+		startGas, gap, ok := findGap(q.tasks, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+		if !ok {
+			continue
+		}
+		key := p.execKey(gap, startGas, startGas+txGasUsed, q.workerID)
+		if best == -1 || key.less(bestKey) {
+			best = i
+			bestStart = startGas
+			bestPrevEnd = startGas - gap
+			bestKey = key
+		}
+	}
+	if best == -1 {
+		return -1, 0, 0
+	}
+	return best, bestStart, bestPrevEnd
+}
+
+// execRankKey is the lexicographic ranking key for exec-worker selection. The
+// primary component is always the idle gap; the secondary component depends on
+// the strategy.
+type execRankKey struct {
+	gap      uint64
+	secDesc  bool // if true, secondary is compared descending
+	sec      uint64
+	workerID int
+}
+
+func (k execRankKey) less(o execRankKey) bool {
+	if k.gap != o.gap {
+		return k.gap < o.gap
+	}
+	if k.sec != o.sec {
+		if k.secDesc {
+			return k.sec > o.sec
+		}
+		return k.sec < o.sec
+	}
+	return k.workerID < o.workerID
+}
+
+func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter uint64, workerID int) execRankKey {
+	switch p.config.Exec {
+	case ExecBestFit:
+		// Tightest fit: prefer the highest startGas (consolidate onto fuller
+		// workers, keep emptier workers free for large future candidates).
+		return execRankKey{gap: gap, secDesc: true, sec: startGas, workerID: workerID}
+	case ExecWorstFit:
+		// Spread: prefer the worker that ends emptiest after placement.
+		return execRankKey{gap: gap, secDesc: false, sec: endAfter, workerID: workerID}
+	default: // ExecMinGap
+		return execRankKey{gap: gap, secDesc: false, sec: startGas, workerID: workerID}
+	}
+}
+
+// chooseValWorker selects the validation worker subject to the Val strategy.
+func (p *CrossWorkerTunablePolicy) chooseValWorker(eWorker int, validateFloor, queueGasLimit uint64) (int, uint64) {
+	switch p.config.Val {
+	case ValSameWorker:
+		return p.valOnWorker(eWorker, validateFloor, queueGasLimit)
+	case ValSameWorkerPreferred:
+		if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
+			return w, start
+		}
+		return p.valMinGap(validateFloor, queueGasLimit)
+	default: // ValMinGap
+		return p.valMinGap(validateFloor, queueGasLimit)
+	}
+}
+
+func (p *CrossWorkerTunablePolicy) valOnWorker(worker int, validateFloor, queueGasLimit uint64) (int, uint64) {
+	q := &p.queues[worker]
+	start, _, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+	if !ok {
+		return -1, 0
+	}
+	return worker, start
+}
+
+func (p *CrossWorkerTunablePolicy) valMinGap(validateFloor, queueGasLimit uint64) (int, uint64) {
+	best := -1
+	var bestStart, bestGap uint64
+	for i := range p.queues {
+		q := &p.queues[i]
+		start, gap, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+		if !ok {
+			continue
+		}
+		if best == -1 || rankBetter(gap, start, q.workerID, bestGap, bestStart, p.queues[best].workerID) {
+			best = i
+			bestStart = start
+			bestGap = gap
+		}
+	}
+	return best, bestStart
+}
+
+// findValGap mirrors CrossWorkerConflictPolicy.findValGap but reads this
+// policy's placed slice for Rule 3 collision resolution.
+func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLimit uint64, workerID int) (uint64, uint64, bool) {
+	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
+}
+
+func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64) {
+	for k := range meta.WriteSet {
+		if cur, ok := p.priorWriteV[k]; !ok || valStart > cur {
+			p.priorWriteV[k] = valStart
+		}
+	}
+	for k := range meta.ReadSet {
+		if cur, ok := p.priorReadV[k]; !ok || valStart > cur {
+			p.priorReadV[k] = valStart
+		}
+	}
+}
+
+func (p *CrossWorkerTunablePolicy) insertPlaced(packed PackedTx) {
+	at := sortSearchPlaced(p.placed, packed.Validate.StartGas)
+	p.placed = append(p.placed, PackedTx{})
+	copy(p.placed[at+1:], p.placed[at:len(p.placed)-1])
+	p.placed[at] = packed
+}
+
+func (p *CrossWorkerTunablePolicy) handleNoFit(
+	candidate Candidate,
+	execFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
+) (PushResult, error) {
+	p.markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	if allCrossQueuesFull(p.queues) {
+		if len(p.placed) == 0 {
+			return PushResult{}, fmt.Errorf("candidate at sequence %d does not fit on any worker (execFloor=%d, queueGasLimit=%d)", candidate.Sequence, execFloor, queueGasLimit)
+		}
+		block, schedule := p.flush()
+		return PushResult{EmittedBlock: block, EmittedSchedule: schedule}, nil
+	}
+	// Block stays open and this candidate is deferred.
+	return p.deferred(candidate), nil
+}
+
+// deferred returns the "not included" result for a candidate the policy is
+// deferring, recording the deferral into the probe taint sets when the
+// emit-trigger probe is active. Every deferral path (the order gate, oversized
+// and gap deferrals, and no-fit) funnels through here so that later candidates
+// which must stay behind this one — per ProbeTaint — always defer too,
+// regardless of WHY this candidate was deferred. Otherwise a deferral that
+// skipped recording could let a later conflicting/same-sender candidate commit
+// ahead of it and invert source order.
+func (p *CrossWorkerTunablePolicy) deferred(candidate Candidate) PushResult {
+	if p.config.MarkFullProbeGas > 0 {
+		p.recordDeferred(candidate)
+	}
+	return PushResult{CandidateIncluded: false}
+}
+
+// mustDeferForOrder reports whether a candidate must defer because the probe has
+// already deferred an earlier candidate it cannot be placed ahead of. Under
+// ProbeTaintConflict this is any read/write conflict (full sequential
+// semantics); under ProbeTaintSender it is only a same-sender (nonce-order)
+// dependency.
+func (p *CrossWorkerTunablePolicy) mustDeferForOrder(candidate Candidate) bool {
+	if p.config.ProbeTaint == ProbeTaintSender {
+		_, ok := p.deferredSenders[candidate.Sender]
+		return ok
+	}
+	meta := candidate.Metadata
+	return Overlaps(meta.ReadSet, p.deferredWrite) ||
+		Overlaps(meta.WriteSet, p.deferredWrite) ||
+		Overlaps(meta.WriteSet, p.deferredRead)
+}
+
+// recordDeferred remembers a probe-deferred candidate so mustDeferForOrder can
+// keep later dependent candidates behind it.
+func (p *CrossWorkerTunablePolicy) recordDeferred(candidate Candidate) {
+	if p.config.ProbeTaint == ProbeTaintSender {
+		p.deferredSenders[candidate.Sender] = struct{}{}
+		return
+	}
+	for k := range candidate.Metadata.ReadSet {
+		p.deferredRead[k] = struct{}{}
+	}
+	for k := range candidate.Metadata.WriteSet {
+		p.deferredWrite[k] = struct{}{}
+	}
+}
+
+func (p *CrossWorkerTunablePolicy) markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) {
+	// By default a queue is "full" when it cannot host the current candidate's
+	// worst-case reservation. With MarkFullProbeGas set, fullness is judged
+	// against a small fixed probe instead, so a large no-fit candidate defers
+	// (the block stays open for smaller candidates) rather than forcing an emit.
+	probeLimit, probeUsed := txGasLimit, txGasUsed
+	if p.config.MarkFullProbeGas > 0 {
+		probeLimit, probeUsed = p.config.MarkFullProbeGas, p.config.MarkFullProbeGas
+	}
+	for i := range p.queues {
+		q := &p.queues[i]
+		if q.maxEnd() < execFloor {
+			continue
+		}
+		if _, _, ok := findGap(q.tasks, 0, probeLimit, probeUsed, queueGasLimit); !ok {
+			q.isFull = true
+		}
+	}
+}
+
+func (p *CrossWorkerTunablePolicy) ForceEmitCurrent() (*PackedBlock, *blockexecutor.Schedule, error) {
+	if len(p.placed) == 0 {
+		return nil, nil, nil
+	}
+	block, schedule := p.flush()
+	return block, schedule, nil
+}
+
+func (p *CrossWorkerTunablePolicy) flush() (*PackedBlock, *blockexecutor.Schedule) {
+	gasLimit := p.constraints.GasLimit
+	if p.currentGasLimit > gasLimit {
+		gasLimit = p.currentGasLimit
+	}
+	block := PackedBlock{
+		GasLimit:     gasLimit,
+		Txs:          make([]PackedTx, len(p.placed)),
+		QueueGasUsed: make([]uint64, p.constraints.Workers),
+	}
+	copy(block.Txs, p.placed)
+	block.SortByValidatePosition()
+	for w := range p.queues {
+		block.QueueGasUsed[w] = p.queues[w].maxEnd()
+	}
+	schedule := scheduleFromBlock(&block)
+	p.resetCurrent()
+	return &block, schedule
+}
+
+func (p *CrossWorkerTunablePolicy) resetCurrent() {
+	p.queues = make([]crossQueueState, p.constraints.Workers)
+	for i := range p.queues {
+		p.queues[i] = crossQueueState{workerID: i}
+	}
+	clear(p.placed)
+	p.placed = p.placed[:0]
+	p.priorWriteV = make(map[string]uint64)
+	p.priorReadV = make(map[string]uint64)
+	p.deferredRead = make(AccessSet)
+	p.deferredWrite = make(AccessSet)
+	p.deferredSenders = make(map[common.Address]struct{})
+	p.currentGasLimit = p.constraints.GasLimit
+}
+
+func (p *CrossWorkerTunablePolicy) GasLimit() uint64   { return p.constraints.GasLimit }
+func (p *CrossWorkerTunablePolicy) NumWorkers() uint64 { return p.constraints.Workers }

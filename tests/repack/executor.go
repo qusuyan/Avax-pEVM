@@ -47,6 +47,10 @@ func (e *Executor) ObserveCandidate(
 	}
 
 	signer := types.MakeSigner(e.bc.Config(), header.Number, header.Time)
+	sender, err := types.Sender(signer, tx)
+	if err != nil {
+		return Candidate{}, fmt.Errorf("recover sender for tx %s: %w", tx.Hash(), err)
+	}
 	txState := parallel.NewDeltaTxnState(blockState, tx.Hash(), int(sequence), 0, parallel.ERROR_VERSION)
 	preStipendCount := evm.ValueTransferCallStipendCount()
 	receipt, err := e.execute(uint(txIndex), evm, header, txState, usedGas, tx, signer)
@@ -68,6 +72,7 @@ func (e *Executor) ObserveCandidate(
 		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet())},
 		BatchID:  batchID,
 		Sequence: sequence,
+		Sender:   sender,
 		txState:  txState,
 		receipt:  receipt,
 	}, nil

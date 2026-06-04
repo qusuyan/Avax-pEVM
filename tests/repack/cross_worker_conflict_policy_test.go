@@ -946,133 +946,133 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 	// "no stipend" cases. Stipend-aware cases set the two values
 	// independently via txGasLimitOverride / txGasUsedOverride.
 	cases := []struct {
-		name                string
-		tasks               []queueEntry
-		lo                  uint64
-		size                uint64
-		txGasLimitOverride  uint64 // 0 means use `size`
-		txGasUsedOverride   uint64 // 0 means use `size`
-		queueGasLimit       uint64
-		want                expect
+		name               string
+		tasks              []queueEntry
+		lo                 uint64
+		size               uint64
+		txGasLimitOverride uint64 // 0 means use `size`
+		txGasUsedOverride  uint64 // 0 means use `size`
+		queueGasLimit      uint64
+		want               expect
 	}{
 		{
-			name:           "empty queue, fits at floor",
-			tasks:          nil,
-			lo:             0,
-			size:           50,
-			queueGasLimit:  1000,
-			want:           expect{startGas: 0, gap: 0, ok: true},
+			name:          "empty queue, fits at floor",
+			tasks:         nil,
+			lo:            0,
+			size:          50,
+			queueGasLimit: 1000,
+			want:          expect{startGas: 0, gap: 0, ok: true},
 		},
 		{
-			name:           "empty queue, floor lifts startGas",
-			tasks:          nil,
-			lo:             100,
-			size:           50,
-			queueGasLimit:  1000,
-			want:           expect{startGas: 100, gap: 100, ok: true},
+			name:          "empty queue, floor lifts startGas",
+			tasks:         nil,
+			lo:            100,
+			size:          50,
+			queueGasLimit: 1000,
+			want:          expect{startGas: 100, gap: 100, ok: true},
 		},
 		{
-			name:           "single task, fits before it",
-			tasks:          []queueEntry{{50, 60}},
-			lo:             0,
-			size:           20,
-			queueGasLimit:  1000,
-			want:           expect{startGas: 0, gap: 0, ok: true},
+			name:          "single task, fits before it",
+			tasks:         []queueEntry{{50, 60}},
+			lo:            0,
+			size:          20,
+			queueGasLimit: 1000,
+			want:          expect{startGas: 0, gap: 0, ok: true},
 		},
 		{
-			name:           "single task, gap below too small, fits after",
-			tasks:          []queueEntry{{30, 40}},
-			lo:             0,
-			size:           50,
-			queueGasLimit:  1000,
+			name:          "single task, gap below too small, fits after",
+			tasks:         []queueEntry{{30, 40}},
+			lo:            0,
+			size:          50,
+			queueGasLimit: 1000,
 			// gap is measured against the immediate prev task's endGas
 			// at the chosen placement (40-40=0). The pre-task [0,30)
 			// space is stranded by tasks[0]'s placement, not by this one.
-			want:           expect{startGas: 40, gap: 0, ok: true},
+			want: expect{startGas: 40, gap: 0, ok: true},
 		},
 		{
-			name:           "floor lands inside a task, fits after",
-			tasks:          []queueEntry{{30, 40}},
-			lo:             35,
-			size:           5,
-			queueGasLimit:  1000,
-			want:           expect{startGas: 40, gap: 0, ok: true},
+			name:          "floor lands inside a task, fits after",
+			tasks:         []queueEntry{{30, 40}},
+			lo:            35,
+			size:          5,
+			queueGasLimit: 1000,
+			want:          expect{startGas: 40, gap: 0, ok: true},
 		},
 		{
-			name:           "no gap fits, return not-found",
-			tasks:          []queueEntry{{0, 50}, {51, 52}, {52, 100}},
-			lo:             0,
-			size:           20,
-			queueGasLimit:  100,
-			want:           expect{ok: false},
+			name:          "no gap fits, return not-found",
+			tasks:         []queueEntry{{0, 50}, {51, 52}, {52, 100}},
+			lo:            0,
+			size:          20,
+			queueGasLimit: 100,
+			want:          expect{ok: false},
 		},
 		{
-			name:           "fits exactly at queueGasLimit",
-			tasks:          []queueEntry{{0, 50}},
-			lo:             0,
-			size:           50,
-			queueGasLimit:  100,
-			want:           expect{startGas: 50, gap: 0, ok: true},
+			name:          "fits exactly at queueGasLimit",
+			tasks:         []queueEntry{{0, 50}},
+			lo:            0,
+			size:          50,
+			queueGasLimit: 100,
+			want:          expect{startGas: 50, gap: 0, ok: true},
 		},
 		{
-			name:           "size > queueGasLimit",
-			tasks:          nil,
-			lo:             0,
-			size:           1000,
-			queueGasLimit:  100,
-			want:           expect{ok: false},
+			name:          "size > queueGasLimit",
+			tasks:         nil,
+			lo:            0,
+			size:          1000,
+			queueGasLimit: 100,
+			want:          expect{ok: false},
 		},
 		{
-			name:           "two tasks with a gap between, fits in the gap",
-			tasks:          []queueEntry{{0, 30}, {60, 100}},
-			lo:             0,
-			size:           20,
-			queueGasLimit:  100,
+			name:          "two tasks with a gap between, fits in the gap",
+			tasks:         []queueEntry{{0, 30}, {60, 100}},
+			lo:            0,
+			size:          20,
+			queueGasLimit: 100,
 			// startGas=30 sits right after tasks[0], so gap=0; the
 			// [30,60) sub-gap is the gap *the new task occupies*, not
 			// the idle it creates.
-			want:           expect{startGas: 30, gap: 0, ok: true},
+			want: expect{startGas: 30, gap: 0, ok: true},
 		},
 		{
-			name:           "two tasks with a gap, but floor pushes past",
-			tasks:          []queueEntry{{0, 30}, {60, 100}},
-			lo:             50,
-			size:           20,
-			queueGasLimit:  1000,
+			name:          "two tasks with a gap, but floor pushes past",
+			tasks:         []queueEntry{{0, 30}, {60, 100}},
+			lo:            50,
+			size:          20,
+			queueGasLimit: 1000,
 			// startGas=100 sits right after tasks[1], so gap=0; the
 			// floor at 50 prompted skipping the [30,60) gap because
 			// 50+20 > 60.
-			want:           expect{startGas: 100, gap: 0, ok: true},
+			want: expect{startGas: 100, gap: 0, ok: true},
 		},
 		{
-			name:           "floor between tasks, fits in the gap above floor",
-			tasks:          []queueEntry{{0, 30}, {100, 200}},
-			lo:             50,
-			size:           20,
-			queueGasLimit:  300,
+			name:          "floor between tasks, fits in the gap above floor",
+			tasks:         []queueEntry{{0, 30}, {100, 200}},
+			lo:            50,
+			size:          20,
+			queueGasLimit: 300,
 			// prev = tasks[0]={0,30}; proposed lifts to floor=50;
 			// [50,100) is wide enough; gap = 50-30 = 20 (the idle
 			// between tasks[0].endGas and the floor).
-			want:           expect{startGas: 50, gap: 20, ok: true},
+			want: expect{startGas: 50, gap: 20, ok: true},
 		},
 		{
-			name:           "adjacent intervals, walk past both to fit",
+			name: "adjacent intervals, walk past both to fit",
 			// Three zero-gap-adjacent intervals at [0,10), [10,20), [20,30);
 			// no free space below 30. size=15 forces walking past all
 			// three to find the [30, qlimit) tail.
-			tasks:          []queueEntry{{0, 10}, {10, 20}, {20, 30}},
-			lo:             0,
-			size:           15,
-			queueGasLimit:  100,
-			want:           expect{startGas: 30, gap: 0, ok: true},
+			tasks:         []queueEntry{{0, 10}, {10, 20}, {20, 30}},
+			lo:            0,
+			size:          15,
+			queueGasLimit: 100,
+			want:          expect{startGas: 30, gap: 0, ok: true},
 		},
 		{
-			name:           "adjacent intervals with floor inside last, fits after",
-			tasks:          []queueEntry{{0, 10}, {10, 20}, {20, 30}},
-			lo:             25, // inside the third interval
-			size:           5,
-			queueGasLimit:  100,
-			want:           expect{startGas: 30, gap: 0, ok: true},
+			name:          "adjacent intervals with floor inside last, fits after",
+			tasks:         []queueEntry{{0, 10}, {10, 20}, {20, 30}},
+			lo:            25, // inside the third interval
+			size:          5,
+			queueGasLimit: 100,
+			want:          expect{startGas: 30, gap: 0, ok: true},
 		},
 		// Stipend-aware cases: txGasLimit (worst-case footprint) and
 		// txGasUsed (actual inserted footprint) are decoupled.

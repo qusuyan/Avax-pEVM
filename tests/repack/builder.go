@@ -58,13 +58,27 @@ type TxnBatchBuilder struct {
 	builder          TxnBatchAssembler
 	lookaheadBatches uint
 	batchesSeen      uint
-	pending          []pendingEntry
+	// capture, when non-nil, records each candidate's first observation so the
+	// stream can be replayed offline against other policies. See capture.go.
+	capture *CaptureWriter
+	// pending owns every deferred candidate and the rule that a sender's
+	// transactions are committed in global source — i.e. nonce — order: a
+	// sender explicitly orders its own transactions, so the repacker must never
+	// commit them out of that order (a real validator would reject the block).
+	// See pendingQueue.
+	pending *pendingQueue
 }
 
-type pendingEntry struct {
-	tx       *types.Transaction
-	batchID  uint64
-	sequence uint64
+// SetCapture attaches a capture writer that records the candidate stream as it
+// is first observed. Pass nil to disable.
+func (b *TxnBatchBuilder) SetCapture(capture *CaptureWriter) {
+	b.capture = capture
+}
+
+// SetPendingOrder selects the order deferred candidates are retried (default
+// FIFO). Per-sender order is preserved under any setting (see PendingOrder).
+func (b *TxnBatchBuilder) SetPendingOrder(order PendingOrder) {
+	b.pending.order = order
 }
 
 // packedBlockBuilder owns the live state of the repacked block currently under construction.
@@ -151,6 +165,7 @@ func NewTxnBatchBuilder(policy Policy, builder TxnBatchAssembler, lookaheadBatch
 		policy:           policy,
 		builder:          builder,
 		lookaheadBatches: lookaheadBatches,
+		pending:          newPendingQueue(PendingFIFO),
 	}
 }
 
@@ -340,17 +355,26 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 	if b.builder == nil {
 		return nil, fmt.Errorf("nil packed block builder")
 	}
+	candidate, err := b.observeCandidate(tx, batchID, sequence, true)
+	if err != nil {
+		return nil, err
+	}
+	entry := pendingEntry{tx: tx, batchID: batchID, sequence: sequence, sender: candidate.Sender}
+
+	// If the sender already has an outstanding transaction, this one must wait
+	// behind it (nonce order) — don't even offer it to the policy.
+	if b.pending.hasSender(candidate.Sender) {
+		b.pending.enqueue(entry)
+		return nil, nil
+	}
+
 	var out []*EmittedBlock
-	emitted, included, err := b.tryCandidate(tx, batchID, sequence)
+	emitted, included, err := b.pushCandidate(candidate)
 	if err != nil {
 		return nil, err
 	}
 	if !included {
-		b.pending = append(b.pending, pendingEntry{
-			tx:       tx,
-			batchID:  batchID,
-			sequence: sequence,
-		})
+		b.pending.enqueue(entry)
 	}
 	if emitted != nil {
 		out = append(out, emitted)
@@ -432,12 +456,26 @@ func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
 	progressed := false
 	stagnantPasses := 0
-	for len(b.pending) > 0 {
+	for b.pending.len() > 0 {
 		passIncluded := false
 		passEmitted := false
-		remaining := make([]pendingEntry, 0, len(b.pending))
-		for _, entry := range b.pending {
-			emitted, included, err := b.tryCandidate(entry.tx, entry.batchID, entry.sequence)
+		// Drain the currently-ready transactions onto the block. Placing one may
+		// promote that sender's next transaction into the queue, which this same
+		// pass then picks up; transactions that don't fit are set aside in
+		// leftover and re-enqueued after the pass (they may fit once the block
+		// emits and a fresh one starts). Per-sender order is automatic: a sender
+		// never has more than one transaction in the queue at a time.
+		var leftover []pendingEntry
+		for {
+			entry, ok := b.pending.dequeue()
+			if !ok {
+				break
+			}
+			candidate, err := b.observeCandidate(entry.tx, entry.batchID, entry.sequence, false)
+			if err != nil {
+				return nil, false, err
+			}
+			emitted, included, err := b.pushCandidate(candidate)
 			if err != nil {
 				return nil, false, err
 			}
@@ -449,11 +487,14 @@ func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 			if included {
 				progressed = true
 				passIncluded = true
+				b.pending.placed(entry.sender)
 				continue
 			}
-			remaining = append(remaining, entry)
+			leftover = append(leftover, entry)
 		}
-		b.pending = remaining
+		for _, entry := range leftover {
+			b.pending.restore(entry)
+		}
 		if passIncluded {
 			stagnantPasses = 0
 			continue
@@ -509,7 +550,7 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		if !drainedProgress {
 			break
 		}
-		if len(b.pending) == 0 && !flushTail {
+		if b.pending.len() == 0 && !flushTail {
 			break
 		}
 		block, schedule, err := b.policy.ForceEmitCurrent()
@@ -527,18 +568,36 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 	return out, nil
 }
 
-func (b *TxnBatchBuilder) tryCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (*EmittedBlock, bool, error) {
+// observeCandidate speculatively executes a transaction to obtain its
+// metadata/sender, capturing it on first observation when a capture writer is
+// attached.
+func (b *TxnBatchBuilder) observeCandidate(tx *types.Transaction, batchID uint64, sequence uint64, firstObservation bool) (Candidate, error) {
 	candidate, err := b.builder.ObserveCandidate(tx, batchID, sequence)
 	if err != nil {
-		return nil, false, err
+		return Candidate{}, err
 	}
+	if firstObservation && b.capture != nil {
+		if err := b.capture.ObserveCandidate(candidate); err != nil {
+			return Candidate{}, fmt.Errorf("capture candidate %d: %w", sequence, err)
+		}
+	}
+	return candidate, nil
+}
+
+// pushCandidate offers an already-observed candidate to the policy and applies
+// the result: it materializes an emitted block (and reports the candidate was
+// not included), commits an included candidate, or reports a deferral. Per-
+// sender ordering is handled by the caller (ProcessTx / replayPendingFully) via
+// the pending/blocked structures, so pushCandidate is only ever called on a
+// candidate that is allowed to be placed now.
+func (b *TxnBatchBuilder) pushCandidate(candidate Candidate) (*EmittedBlock, bool, error) {
 	result, err := b.policy.PushCandidate(candidate)
 	if err != nil {
 		return nil, false, err
 	}
 	if result.EmittedBlock != nil {
 		if result.CandidateIncluded {
-			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", tx.Hash())
+			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", candidate.Tx.Hash())
 		}
 		emitted, err := b.emitPackedBlock(result.EmittedBlock, result.EmittedSchedule)
 		return emitted, false, err

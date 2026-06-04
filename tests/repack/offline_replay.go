@@ -1,0 +1,240 @@
+package repack
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math/big"
+	"strconv"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
+	"github.com/ava-labs/libevm/common"
+	"github.com/ava-labs/libevm/core/types"
+)
+
+// offline_replay.go drives the real TxnBatchBuilder + SummaryBuilder + policy
+// over a captured candidate stream, substituting a lightweight assembler for
+// the EVM-backed one. Because the control flow (pending replay, lookahead
+// drain, emit triggers) is the production builder unchanged, the only
+// approximation is the fixed-metadata caveat documented in capture.go.
+
+// offlineCandidate is a pre-decoded capture record: the synthetic tx the
+// builder threads through ProcessTx, plus the metadata and access sets the
+// policy reads. Access sets are built once and shared read-only across the
+// (possibly many) re-observations a deferred candidate incurs.
+type offlineCandidate struct {
+	tx           *types.Transaction
+	schedulerGas uint64
+	receiptGas   uint64
+	sender       common.Address
+	read         AccessSet
+	write        AccessSet
+}
+
+var offlineDummyTo = common.HexToAddress("0x00000000000000000000000000000000000f1f0")
+
+func accessSetFromHashes(hashes []uint64) AccessSet {
+	if len(hashes) == 0 {
+		return nil
+	}
+	out := make(AccessSet, len(hashes))
+	for _, h := range hashes {
+		out[strconv.FormatUint(h, 16)] = struct{}{}
+	}
+	return out
+}
+
+func newOfflineCandidate(rec *CandidateRecord) *offlineCandidate {
+	var sender common.Address
+	binary.BigEndian.PutUint64(sender[:8], rec.SenderHash)
+	return &offlineCandidate{
+		tx:           types.NewTransaction(rec.Sequence, offlineDummyTo, nil, rec.GasLimit, nil, nil),
+		schedulerGas: rec.SchedulerGas,
+		receiptGas:   rec.ReceiptGas,
+		sender:       sender,
+		read:         accessSetFromHashes(rec.ReadKeys),
+		write:        accessSetFromHashes(rec.WriteKeys),
+	}
+}
+
+// offlineAssembler implements TxnBatchAssembler without an EVM. ObserveCandidate
+// returns the captured metadata; CommitCandidate accumulates the realized
+// (receipt) gas; EmitCurrent materializes a header-only block whose GasUsed()
+// equals the sum of realized gas — exactly the value the real pipeline's
+// applyPackedOrder installs, and the numerator SummaryBuilder reads.
+type offlineAssembler struct {
+	candidates map[uint64]*offlineCandidate
+	height     uint64
+	gasLimit   uint64
+	committed  int
+}
+
+func newOfflineAssembler(candidates map[uint64]*offlineCandidate, startHeight uint64) *offlineAssembler {
+	return &offlineAssembler{candidates: candidates, height: startHeight}
+}
+
+func (a *offlineAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error) {
+	oc, ok := a.candidates[sequence]
+	if !ok {
+		return Candidate{}, fmt.Errorf("offline replay: no captured candidate for sequence %d", sequence)
+	}
+	return Candidate{
+		Tx:       tx,
+		Metadata: TxMetadata{GasUsed: oc.schedulerGas, ReadSet: oc.read, WriteSet: oc.write},
+		BatchID:  batchID,
+		Sequence: sequence,
+		Sender:   oc.sender,
+		receipt:  &types.Receipt{GasUsed: oc.receiptGas},
+	}, nil
+}
+
+func (a *offlineAssembler) CommitCandidate(candidate Candidate) error {
+	if candidate.receipt == nil {
+		return fmt.Errorf("offline replay: candidate %d missing receipt", candidate.Sequence)
+	}
+	a.committed++
+	return nil
+}
+
+func (a *offlineAssembler) SetCurrentBlockGasLimit(gasLimit uint64) error {
+	a.gasLimit = gasLimit
+	return nil
+}
+
+func (a *offlineAssembler) CurrentBlockGasLimit() uint64 { return a.gasLimit }
+
+func (a *offlineAssembler) EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error) {
+	_ = schedule
+	if a.committed == 0 {
+		return nil, nil
+	}
+	txs := packed.Transactions()
+	var gasUsed uint64
+	for _, pt := range packed.Txs {
+		if pt.Candidate.receipt != nil {
+			gasUsed += pt.Candidate.receipt.GasUsed
+		}
+	}
+	header := &types.Header{
+		Number:   new(big.Int).SetUint64(a.height),
+		GasUsed:  gasUsed,
+		GasLimit: a.gasLimit,
+	}
+	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: txs})
+	a.height++
+	a.committed = 0
+	a.gasLimit = 0
+	return block, nil
+}
+
+func (a *offlineAssembler) Close() error { return nil }
+
+// ReplayCapture runs the given policy over a captured stream and returns the
+// packing summary. See ReplayCaptureDetailed for per-block utilizations.
+func ReplayCapture(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64) (Summary, error) {
+	summary, _, err := ReplayCaptureDetailed(events, policy, constraints, startHeight)
+	return summary, err
+}
+
+// ReplayCaptureDetailed runs the given policy over a captured stream with the
+// default (FIFO) pending order. See ReplayCaptureWithOptions for the pending
+// order knob.
+func ReplayCaptureDetailed(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64) (Summary, []float64, error) {
+	summary, perBlock, _, err := ReplayCaptureWithOptions(events, policy, constraints, startHeight, ReplayOptions{})
+	return summary, perBlock, err
+}
+
+// ReplayOptions tunes the offline replay's builder behavior.
+type ReplayOptions struct {
+	PendingOrder PendingOrder
+}
+
+// senderNonceViolations counts, within one emitted block (txs in committed /
+// validation-position order), how many times a sender's transaction commits
+// out of source order. Source order equals nonce order per sender (a sender's
+// transactions appear in the source chain in nonce order), so this is the
+// offline proxy for per-sender nonce-order violations.
+func senderNonceViolations(block *PackedBlock) int {
+	last := make(map[common.Address]uint64)
+	seen := make(map[common.Address]bool)
+	violations := 0
+	for _, pt := range block.Txs {
+		s := pt.Candidate.Sender
+		if seen[s] && pt.Candidate.Sequence <= last[s] {
+			violations++
+		}
+		seen[s] = true
+		last[s] = pt.Candidate.Sequence
+	}
+	return violations
+}
+
+// ReplayCaptureWithOptions runs the given policy over a captured stream and
+// returns the packing summary plus the per-emitted-block utilization
+// (block.GasUsed / per-block capacity), mirroring pack/main.go's
+// per-source-block loop: one EndTxnBatch per source block, a final
+// EndTxnBatch, then Finish. pendingOrder selects how deferred candidates are
+// retried.
+func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64, opts ReplayOptions) (Summary, []float64, int, error) {
+	candidates := make(map[uint64]*offlineCandidate)
+	for i := range events {
+		if rec := events[i].Candidate; rec != nil {
+			candidates[rec.Sequence] = newOfflineCandidate(rec)
+		}
+	}
+
+	assembler := newOfflineAssembler(candidates, startHeight)
+	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
+	builder.SetPendingOrder(opts.PendingOrder)
+	summaryBuilder := NewSummaryBuilder(policy.Name(), constraints)
+
+	var perBlockUtil []float64
+	nonceViolations := 0
+	observe := func(emitted []*EmittedBlock) {
+		for _, eb := range emitted {
+			summaryBuilder.ObserveEmittedBlock(*eb.Packed, eb.Block)
+			capacity := eb.Packed.GasLimit * constraints.Workers
+			if capacity > 0 {
+				perBlockUtil = append(perBlockUtil, float64(eb.Block.GasUsed())/float64(capacity))
+			}
+			nonceViolations += senderNonceViolations(eb.Packed)
+		}
+	}
+
+	firstBatch := true
+	for i := range events {
+		ev := events[i]
+		if ev.Batch != nil {
+			if !firstBatch {
+				emitted, err := builder.EndTxnBatch()
+				if err != nil {
+					return Summary{}, nil, 0, err
+				}
+				observe(emitted)
+			}
+			firstBatch = false
+			summaryBuilder.ObserveSourceBlock(ev.Batch.SourceTxs, ev.Batch.SourceGas)
+			continue
+		}
+		rec := ev.Candidate
+		oc := candidates[rec.Sequence]
+		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Sequence)
+		if err != nil {
+			return Summary{}, nil, 0, err
+		}
+		observe(emitted)
+	}
+	if !firstBatch {
+		emitted, err := builder.EndTxnBatch()
+		if err != nil {
+			return Summary{}, nil, 0, err
+		}
+		observe(emitted)
+	}
+	emitted, err := builder.Finish()
+	if err != nil {
+		return Summary{}, nil, 0, err
+	}
+	observe(emitted)
+
+	return summaryBuilder.Summary(), perBlockUtil, nonceViolations, nil
+}

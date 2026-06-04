@@ -2,7 +2,12 @@
 
 ## Status
 
-Open. Investigation to be delegated.
+**Resolved.** See `utilization_investigation_findings.md`. Root cause: the
+baseline scatters validation tasks across workers, fragmenting capacity and
+capping utilization near 50% even with zero conflicts. Fix (Knob B): place each
+tx's validation on its execution worker — registered as the `cross_worker`
+policy (`cw_vlocalpref`). Real 67M corpus, 4 workers: 0.6588 → 0.7192
+(+6.0 pp); offline sweep shows +7.6 to +16.5 pp at 4–8 workers.
 
 ## Problem
 

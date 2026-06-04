@@ -7,8 +7,8 @@ import (
 )
 
 type PushResult struct {
-	EmittedBlock    *PackedBlock
-	EmittedSchedule *blockexecutor.Schedule
+	EmittedBlock      *PackedBlock
+	EmittedSchedule   *blockexecutor.Schedule
 	CandidateIncluded bool
 }
 

@@ -1,6 +1,7 @@
 package repack
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
@@ -105,10 +106,16 @@ func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, 
 	}
 	a.observeCount[sequence]++
 	a.currentLenAtObserve[sequence] = append(a.currentLenAtObserve[sequence], len(a.current))
+	// A distinct sender per candidate keeps the (now default-on) per-sender
+	// ordering guard inert for these builder-mechanics tests; sender-ordering
+	// behavior is covered by builder_sender_order_test.go.
+	var sender common.Address
+	binary.BigEndian.PutUint64(sender[:8], sequence+1)
 	return Candidate{
 		Tx:       tx,
 		BatchID:  batchID,
 		Sequence: sequence,
+		Sender:   sender,
 	}, nil
 }
 
@@ -229,8 +236,8 @@ func TestTxnBatchBuilderFinishForceEmitsAndReplaysPending(t *testing.T) {
 		}
 	}
 
-	if len(builder.pending) != 1 {
-		t.Fatalf("expected one pending tx before finish, got %d", len(builder.pending))
+	if builder.pending.len() != 1 {
+		t.Fatalf("expected one pending tx before finish, got %d", builder.pending.len())
 	}
 
 	out, err := builder.Finish()
@@ -263,8 +270,8 @@ func TestTxnBatchBuilderFinishForceEmitsAndReplaysPending(t *testing.T) {
 	if policy.forceEmit == 0 {
 		t.Fatalf("expected finish to force emit current work")
 	}
-	if len(builder.pending) != 0 {
-		t.Fatalf("expected pending queue to be empty after finish, got %d", len(builder.pending))
+	if builder.pending.len() != 0 {
+		t.Fatalf("expected pending queue to be empty after finish, got %d", builder.pending.len())
 	}
 }
 
@@ -379,8 +386,8 @@ func TestTxnBatchBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing
 	if out[0].Block.Transactions()[0].Nonce() != 0 || out[0].Block.Transactions()[1].Nonce() != 2 {
 		t.Fatalf("unexpected boundary block tx order: %d, %d", out[0].Block.Transactions()[0].Nonce(), out[0].Block.Transactions()[1].Nonce())
 	}
-	if len(builder.pending) != 0 {
-		t.Fatalf("expected pending queue empty after replay, got %d", len(builder.pending))
+	if builder.pending.len() != 0 {
+		t.Fatalf("expected pending queue empty after replay, got %d", builder.pending.len())
 	}
 	// Sequence 1 should be replayed into the new current block and kept there
 	// (not force-emitted) because pending replay is exhausted.
@@ -411,11 +418,11 @@ func TestTxnBatchBuilderFinishBestEffortLeavesPermanentlyDeferredPending(t *test
 	if len(out) != 0 {
 		t.Fatalf("expected no emitted blocks for permanently deferred pending, got %d", len(out))
 	}
-	if len(builder.pending) != 1 {
-		t.Fatalf("expected pending to remain after best-effort finish, got %d", len(builder.pending))
+	if builder.pending.len() != 1 {
+		t.Fatalf("expected pending to remain after best-effort finish, got %d", builder.pending.len())
 	}
-	if builder.pending[0].sequence != 42 {
-		t.Fatalf("expected pending sequence 42, got %d", builder.pending[0].sequence)
+	if builder.pending.ready[0].sequence != 42 {
+		t.Fatalf("expected pending sequence 42, got %d", builder.pending.ready[0].sequence)
 	}
 }
 
@@ -457,8 +464,8 @@ func TestTxnBatchBuilderProcessTxEmissionReplaysPendingWithoutForceEmit(t *testi
 	if policy.forceEmit != 0 {
 		t.Fatalf("expected no force emit during normal ProcessTx emission path, got %d", policy.forceEmit)
 	}
-	if len(builder.pending) != 0 {
-		t.Fatalf("expected pending queue to be drained after replay, got %d", len(builder.pending))
+	if builder.pending.len() != 0 {
+		t.Fatalf("expected pending queue to be drained after replay, got %d", builder.pending.len())
 	}
 	if len(assembler.current) != 1 {
 		t.Fatalf("expected new current block to hold replayed tx 2 without emission, got %d txs", len(assembler.current))
@@ -491,8 +498,8 @@ func TestTxnBatchBuilderReExecutesConflictDeferredTxOnFreshStateAfterEmission(t 
 	} else if len(out) != 0 {
 		t.Fatalf("expected no emission after deferring tx 1, got %d", len(out))
 	}
-	if len(builder.pending) != 1 {
-		t.Fatalf("expected tx 1 in pending after conflict-style deferral, got %d pending", len(builder.pending))
+	if builder.pending.len() != 1 {
+		t.Fatalf("expected tx 1 in pending after conflict-style deferral, got %d pending", builder.pending.len())
 	}
 	if policy.seen[1] != 1 {
 		t.Fatalf("expected tx 1 observed exactly once before emission, got %d", policy.seen[1])
@@ -527,8 +534,8 @@ func TestTxnBatchBuilderReExecutesConflictDeferredTxOnFreshStateAfterEmission(t 
 	if lensAtObserve[1] != 0 {
 		t.Fatalf("expected tx 1 retry to observe an empty current block (fresh state), got len=%d", lensAtObserve[1])
 	}
-	if len(builder.pending) != 0 {
-		t.Fatalf("expected pending drained after fresh-state replay, got %d", len(builder.pending))
+	if builder.pending.len() != 0 {
+		t.Fatalf("expected pending drained after fresh-state replay, got %d", builder.pending.len())
 	}
 	if len(assembler.current) != 2 {
 		t.Fatalf("expected fresh current block to hold tx 1 and tx 2 after replay, got %d", len(assembler.current))

@@ -98,6 +98,12 @@ type PackedBlock struct {
 	GasLimit     uint64
 	Txs          []PackedTx
 	QueueGasUsed []uint64
+	// LongestChain is the block's longest RAW (read-after-write) dependency chain,
+	// computed incrementally by the packing policy as it places transactions
+	// (cross-worker reuses its priorWriteV bookkeeping; sequential_fill its
+	// lastWriterDepth map) rather than in a post-hoc pass. 0 means not computed
+	// (e.g. policies/harnesses that do not track it).
+	LongestChain int
 }
 
 // Transactions returns the ordered transaction list for replay or chain building.
@@ -107,6 +113,17 @@ func (b PackedBlock) Transactions() []*types.Transaction {
 		out = append(out, tx.Candidate.Tx)
 	}
 	return out
+}
+
+// IntraBlockParallelism (IBP) is the block's transaction count divided by its
+// longest RAW dependency chain (PackedBlock.LongestChain): 1.0 for a fully serial
+// block, up to the tx count for a fully independent block. Returns 0 for an empty
+// block or one whose chain was not computed.
+func (b PackedBlock) IntraBlockParallelism() float64 {
+	if len(b.Txs) == 0 || b.LongestChain <= 0 {
+		return 0
+	}
+	return float64(len(b.Txs)) / float64(b.LongestChain)
 }
 
 func (b PackedBlock) PaddingGas(queueGasLimit uint64) uint64 {

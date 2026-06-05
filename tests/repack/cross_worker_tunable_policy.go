@@ -117,6 +117,14 @@ type CrossWorkerTunablePolicy struct {
 	currentGasLimit uint64
 	priorWriteV     map[string]uint64
 	priorReadV      map[string]uint64
+	// priorWriteDepth mirrors priorWriteV: the RAW dependency depth of the latest
+	// writer of each key. A candidate's depth is 1 + max(priorWriteDepth) over the
+	// keys it reads, computed for free in the same loop that derives execFloor from
+	// priorWriteV. blockMaxDepth is the running longest RAW chain, stamped onto
+	// PackedBlock.LongestChain at flush. (Repack never commits a tx before a tx it
+	// RAW-depends on, so the latest writer seen is the predecessor — no sort.)
+	priorWriteDepth map[string]int
+	blockMaxDepth   int
 	// deferredRead / deferredWrite accumulate the access sets of candidates the
 	// emit-trigger probe deferred to keep the current block open. Any later
 	// candidate conflicting with this union must also defer, so source order is
@@ -156,9 +164,13 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
 
 	var execFloor, validateFloor uint64
+	depth := 1 // RAW dependency depth: 1 + max depth of the latest writer of any key read
 	for k := range candidate.Metadata.ReadSet {
 		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
 			execFloor = v + 2
+		}
+		if d := p.priorWriteDepth[k]; d+1 > depth {
+			depth = d + 1
 		}
 	}
 	for k := range candidate.Metadata.WriteSet {
@@ -225,7 +237,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		Validate:  Placement{WorkerID: vWorker, StartGas: vStart, EndGas: vEnd},
 	}
 	p.insertPlaced(packed)
-	p.indexPlaced(candidate.Metadata, vStart)
+	p.indexPlaced(candidate.Metadata, vStart, depth)
 	if queueGasLimit > p.currentGasLimit {
 		p.currentGasLimit = queueGasLimit
 	}
@@ -343,16 +355,20 @@ func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLi
 	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
 }
 
-func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64) {
+func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64, depth int) {
 	for k := range meta.WriteSet {
 		if cur, ok := p.priorWriteV[k]; !ok || valStart > cur {
 			p.priorWriteV[k] = valStart
+			p.priorWriteDepth[k] = depth // depth of the new latest writer of k
 		}
 	}
 	for k := range meta.ReadSet {
 		if cur, ok := p.priorReadV[k]; !ok || valStart > cur {
 			p.priorReadV[k] = valStart
 		}
+	}
+	if depth > p.blockMaxDepth {
+		p.blockMaxDepth = depth
 	}
 }
 
@@ -462,6 +478,7 @@ func (p *CrossWorkerTunablePolicy) flush() (*PackedBlock, *blockexecutor.Schedul
 		GasLimit:     gasLimit,
 		Txs:          make([]PackedTx, len(p.placed)),
 		QueueGasUsed: make([]uint64, p.constraints.Workers),
+		LongestChain: p.blockMaxDepth,
 	}
 	copy(block.Txs, p.placed)
 	block.SortByValidatePosition()
@@ -482,6 +499,8 @@ func (p *CrossWorkerTunablePolicy) resetCurrent() {
 	p.placed = p.placed[:0]
 	p.priorWriteV = make(map[string]uint64)
 	p.priorReadV = make(map[string]uint64)
+	p.priorWriteDepth = make(map[string]int)
+	p.blockMaxDepth = 0
 	p.deferredRead = make(AccessSet)
 	p.deferredWrite = make(AccessSet)
 	p.deferredSenders = make(map[common.Address]struct{})

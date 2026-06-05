@@ -33,6 +33,7 @@ var (
 	repackedBlockDirArg string
 	// configJSONArg       string
 	summaryFileArg   string
+	ibpFileArg       string
 	candidateDumpArg string
 )
 
@@ -48,6 +49,7 @@ func init() {
 	flag.StringVar(&repackedBlockDirArg, "repacked-block-dir", "", "Optional LevelDB directory to write emitted repacked blocks.")
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
+	flag.StringVar(&ibpFileArg, "ibp-file", "", "Optional path to write the per-block intra-block-parallelism (IBP) distribution as CSV.")
 	flag.StringVar(&candidateDumpArg, "candidate-dump", "", "Optional path to write the captured candidate stream for offline policy replay.")
 	flag.Parse()
 }
@@ -165,6 +167,14 @@ func main() {
 	r.NoError(err)
 
 	summaryBuilder := repack.NewSummaryBuilder(policy.Name(), constraints)
+	// Stream per-block IBP records out as blocks are emitted, rather than
+	// buffering the whole distribution and writing it at the end.
+	if ibpFileArg != "" {
+		ibpWriter, err := repack.NewIBPCSVWriter(ibpFileArg)
+		r.NoError(err)
+		defer func() { r.NoError(ibpWriter.Close()) }()
+		summaryBuilder.SetIBPWriter(ibpWriter)
+	}
 	var nextSequence uint64
 	for result := range blockChan {
 		r.NoError(result.Err)
@@ -185,20 +195,20 @@ func main() {
 			r.NoError(err)
 			nextSequence++
 			for _, emitted := range emittedBlocks {
-				summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
+				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
 			}
 		}
 		emittedBlocks, err := txnBatchBuilder.EndTxnBatch()
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
-			summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
+			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
 		}
 	}
 
 	emittedBlocks, err := txnBatchBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
-		summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block)
+		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
 	}
 
 	summary := summaryBuilder.Summary()

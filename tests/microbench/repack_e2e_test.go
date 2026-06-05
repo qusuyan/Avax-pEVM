@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -354,6 +355,14 @@ func runRepackE2EBenchmark(b *testing.B, cfg repackE2EConfig) {
 			b.ReportMetric(float64(numBenchmarkBlocks), "blocks")
 			b.ReportMetric(float64(totalBenchmarkTxs)/float64(numBenchmarkBlocks), "txsPerBlock")
 			b.ReportMetric(100*float64(totalBenchmarkGas)/(float64(numBenchmarkBlocks)*float64(cfg.gasLimit())), "blockGasUtilPct")
+			// Intra-block parallelism of the packing (tx count / longest RAW
+			// dependency chain): a property of the emitted blocks, constant across
+			// iterations. Higher => more independent work per block. The full
+			// per-block distribution is in ibp.csv (when IBP_CSV_DIR is set) for
+			// offline analysis.
+			b.ReportMetric(setup.AverageIBP, "ibpAvg")
+			b.ReportMetric(setup.AggregateIBP, "ibpAgg")
+			b.ReportMetric(float64(setup.MaxLongestChain), "maxDepChain")
 		}
 		if totalBenchmarkTxs > 0 {
 			totalTxs := float64(totalBenchmarkTxs)
@@ -466,7 +475,33 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		tb.Fatalf("NumTxns must be positive, got %d", cfg.NumTxns)
 	}
 
-	numAllKeys := cfg.NumContracts + cfg.NumTxns
+	// Sender pool: reuse a bounded set of senders round-robin (with per-sender
+	// nonces) instead of one fresh key per transaction. We only need enough
+	// senders to keep the in-flight working set distinct; the base cap is
+	// gas-bounded — maxTxnsPerBlock = (perWorkerGasLimit / minGasPerTx) *
+	// numWorkers — times senderPoolScale. The 10x in that scale sizes the pool so
+	// the default ~20k-tx workload clamps to NumTxns (=> sender i, nonce 0 =>
+	// the original unique-sender workload, same accounts and IBP), while larger
+	// (e.g. 20x) workloads still get a bounded pool (~23.5k accounts, not 400k).
+	// Each tx's conflict footprint (read/write sets) depends only on the
+	// contract+slots, not the sender, so the conflict *rate* is unchanged; reuse
+	// introduces per-sender nonce ordering (a sender's later tx waits for its
+	// earlier one), which can mildly shift how txns group into blocks.
+	const senderPoolScale = 20 // 2x in-flight headroom * 10x to match the 20k-tx baseline account count
+	workers := cfg.NumWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	minGasPerTx := repackTxGasLimit(cfg.Operation, cfg.KeysPerTx, 1)
+	senderPoolSize := senderPoolScale * int(repackPerWorkerGasLimit/minGasPerTx) * workers
+	if senderPoolSize < 1 {
+		senderPoolSize = 1
+	}
+	if senderPoolSize > cfg.NumTxns {
+		senderPoolSize = cfg.NumTxns // never more senders than transactions
+	}
+
+	numAllKeys := cfg.NumContracts + senderPoolSize
 	keys := make([]*ecdsa.PrivateKey, numAllKeys)
 	for i := range keys {
 		var err error
@@ -587,9 +622,35 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		}
 	}()
 
+	// Stream per-block IBP records to CSV (one row per emitted block, not buffered
+	// in bulk) when IBP_CSV_DIR is set — a run can emit many blocks.
+	var ibpCSV *repack.IBPCSVWriter
+	if dir := os.Getenv("IBP_CSV_DIR"); dir != "" {
+		name := fmt.Sprintf("ibp_%s_%s_op-%v_rounds-%d_keys-%d_numkeys-%d_zipf-%.1f_w%d.csv",
+			cfg.ExecutorType, cfg.PackingPolicy, cfg.Operation, cfg.HashRounds,
+			cfg.KeysPerTx, cfg.NumKeys, cfg.ZipfS, cfg.NumWorkers)
+		w, err := repack.NewIBPCSVWriter(filepath.Join(dir, name))
+		if err != nil {
+			tb.Fatalf("open ibp csv: %v", err)
+		}
+		ibpCSV = w
+		defer func() {
+			if err := ibpCSV.Close(); err != nil {
+				tb.Fatalf("close ibp csv: %v", err)
+			}
+		}()
+	}
+
 	var (
 		benchmarkBlocks []*types.Block
 		schedules       []*blockexecutor.Schedule
+		// Running IBP aggregates (no per-block buffer; the full distribution is
+		// streamed to ibp.csv as blocks are emitted).
+		ibpSum        float64
+		ibpTotalTx    int
+		ibpTotalChain int
+		ibpMaxChain   int
+		ibpBlockCount int
 	)
 	requireSchedule := cfg.PackingPolicy == packingPolicyCrossWorkerFillSender
 	collect := func(emitted []*repack.EmittedBlock) {
@@ -599,6 +660,31 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 			}
 			benchmarkBlocks = append(benchmarkBlocks, eb.Block)
 			schedules = append(schedules, eb.Schedule)
+			// IBP is a property of the packing: the longest RAW dependency chain is
+			// computed during packing and carried on the block (LongestChain).
+			if eb.Packed != nil {
+				txCount := len(eb.Packed.Txs)
+				chain := eb.Packed.LongestChain
+				ibp := 0.0
+				if chain > 0 {
+					ibp = float64(txCount) / float64(chain)
+				}
+				if ibpCSV != nil {
+					rec := repack.IBPRecord{
+						Index: ibpBlockCount, Height: eb.Packed.Height, TxCount: txCount, LongestChain: chain, IBP: ibp,
+					}
+					if err := ibpCSV.Write(rec); err != nil {
+						tb.Fatalf("write ibp csv row: %v", err)
+					}
+				}
+				ibpSum += ibp
+				ibpTotalTx += txCount
+				ibpTotalChain += chain
+				if chain > ibpMaxChain {
+					ibpMaxChain = chain
+				}
+				ibpBlockCount++
+			}
 		}
 	}
 
@@ -608,12 +694,18 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		if err != nil {
 			tb.Fatalf("pack calldata tx %d: %v", txIdx, err)
 		}
+		// Round-robin senders with per-sender nonces: tx i goes to pool sender
+		// i%poolSize at nonce i/poolSize. Each sender's nonces are contiguous, so
+		// re-execution (which validates nonces) stays valid; the repack builder
+		// preserves per-sender (nonce) order across the emitted blocks.
+		senderIdx := txIdx % len(senderKeys)
+		nonce := uint64(txIdx / len(senderKeys))
 		tx, err := types.SignTx(
 			types.NewTransaction(
-				0, contractAddrs[contractPlan[txIdx]], common.Big1,
+				nonce, contractAddrs[contractPlan[txIdx]], common.Big1,
 				repackTxGasLimit(cfg.Operation, cfg.KeysPerTx, roundsPlan[txIdx]), gasPrice, calldata,
 			),
-			signer, senderKeys[txIdx],
+			signer, senderKeys[senderIdx],
 		)
 		if err != nil {
 			tb.Fatalf("sign benchmark tx %d: %v", txIdx, err)
@@ -624,6 +716,8 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		}
 		collect(emitted)
 	}
+	// Blocks emitted so far filled mid-stream while txns were flowing (steady
+	// state). EndTxnBatch/Finish flush the remaining work.
 	emitted, err := txnBatchBuilder.EndTxnBatch()
 	if err != nil {
 		tb.Fatalf("end repack benchmark batch: %v", err)
@@ -639,12 +733,24 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		tb.Fatalf("repacked benchmark tx count mismatch: got %d want %d", got, want)
 	}
 
+	averageIBP := 0.0
+	if ibpBlockCount > 0 {
+		averageIBP = ibpSum / float64(ibpBlockCount)
+	}
+	aggregateIBP := 0.0
+	if ibpTotalChain > 0 {
+		aggregateIBP = float64(ibpTotalTx) / float64(ibpTotalChain)
+	}
+
 	return &Setup{
 		Gspec:           gspec,
 		StateScheme:     cfg.StateScheme,
 		TempBase:        tb.TempDir(),
 		DeployBlocks:    deployBlocks,
 		BenchmarkBlocks: benchmarkBlocks,
+		AverageIBP:      averageIBP,
+		AggregateIBP:    aggregateIBP,
+		MaxLongestChain: ibpMaxChain,
 	}, schedules
 }
 

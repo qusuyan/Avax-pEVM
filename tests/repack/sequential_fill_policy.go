@@ -14,6 +14,10 @@ type SequentialFillPolicy struct {
 	constraints Constraints
 	current     PackedBlock
 	usedGas     uint64
+	// lastWriterDepth tracks, per key, the RAW dependency depth of its latest
+	// writer in the current block, so the block's longest RAW chain
+	// (current.LongestChain) is a by-product of placement. Reset per block.
+	lastWriterDepth map[string]int
 }
 
 func (SequentialFillPolicy) Name() string { return "sequential_fill" }
@@ -60,6 +64,24 @@ func (p *SequentialFillPolicy) PushCandidate(cand Candidate) (PushResult, error)
 	}
 	p.current.Txs = append(p.current.Txs, tx)
 	p.usedGas += gasUsed
+	// RAW dependency depth: 1 + max depth of the latest writer of any key read.
+	// Txs are placed in source order, so the latest writer of a key seen so far
+	// is the predecessor — no sort needed.
+	depth := 1
+	for k := range cand.Metadata.ReadSet {
+		if d := p.lastWriterDepth[k]; d+1 > depth {
+			depth = d + 1
+		}
+	}
+	if depth > p.current.LongestChain {
+		p.current.LongestChain = depth
+	}
+	for k := range cand.Metadata.WriteSet {
+		if p.lastWriterDepth == nil {
+			p.lastWriterDepth = make(map[string]int)
+		}
+		p.lastWriterDepth[k] = depth
+	}
 	result.CandidateIncluded = true
 	return result, nil
 }
@@ -75,6 +97,7 @@ func (p *SequentialFillPolicy) flush() *PackedBlock {
 	block := p.current
 	p.current = PackedBlock{GasLimit: p.constraints.GasLimit}
 	p.usedGas = 0
+	p.lastWriterDepth = nil
 	return &block
 }
 

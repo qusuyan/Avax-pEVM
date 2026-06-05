@@ -191,7 +191,8 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 	nonceViolations := 0
 	observe := func(emitted []*EmittedBlock) {
 		for _, eb := range emitted {
-			summaryBuilder.ObserveEmittedBlock(*eb.Packed, eb.Block)
+			// No IBP writer is set here, so ObserveEmittedBlock never errors.
+			_ = summaryBuilder.ObserveEmittedBlock(*eb.Packed, eb.Block)
 			capacity := eb.Packed.GasLimit * constraints.Workers
 			if capacity > 0 {
 				perBlockUtil = append(perBlockUtil, float64(eb.Block.GasUsed())/float64(capacity))

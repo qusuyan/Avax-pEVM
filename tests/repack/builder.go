@@ -412,6 +412,8 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 	if packed == nil {
 		return nil, nil
 	}
+	// PackedBlock.LongestChain is set by the policy as it packs (cross-worker
+	// reuses its priorWriteV bookkeeping; sequential_fill uses a small tracker).
 	block, err := b.builder.EmitCurrent(packed, schedule)
 	if err != nil {
 		return nil, err

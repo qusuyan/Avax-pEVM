@@ -51,6 +51,16 @@ type Setup struct {
 	// benchmark iteration (inside the timer). Each block contains TxsPerBlock
 	// transactions targeting Zipf-sampled contracts and randomly drawn keys.
 	BenchmarkBlocks []*types.Block
+
+	// Intra-block parallelism (IBP = tx count / longest RAW dependency chain) of
+	// the emitted benchmark blocks, a property of the packing policy. AverageIBP
+	// is the per-block mean; AggregateIBP weights by tx count (total txs / total
+	// longest-chain); MaxLongestChain is the worst single-block critical path.
+	// Computed during packing; the full per-block distribution is streamed to
+	// ibp.csv when IBP_CSV_DIR is set (use it for percentiles/tails offline).
+	AverageIBP      float64
+	AggregateIBP    float64
+	MaxLongestChain int
 }
 
 // NewSetup builds the genesis spec and pre-generates 1+NumBlocks blocks.

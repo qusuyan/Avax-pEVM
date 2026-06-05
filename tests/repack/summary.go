@@ -1,9 +1,11 @@
 package repack
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 
 	"github.com/ava-labs/libevm/core/types"
 )
@@ -21,12 +23,39 @@ type Summary struct {
 	AveragePackedBlockGas    float64     `json:"average_packed_block_gas"`
 	AveragePackedUtilization float64     `json:"average_packed_utilization"`
 	MaxPackedBlockGas        uint64      `json:"max_packed_block_gas"`
+	// Intra-block parallelism (IBP) = block tx count / longest dependency chain.
+	// AverageIBP is the mean over emitted blocks; AggregateIBP weights by tx
+	// count (total txs / total longest-chain length); MaxLongestChain is the
+	// worst single-block critical path observed. Higher IBP => more parallelism.
+	AverageIBP        float64 `json:"average_ibp"`
+	AggregateIBP      float64 `json:"aggregate_ibp"`
+	TotalLongestChain int     `json:"total_longest_chain"`
+	MaxLongestChain   int     `json:"max_longest_chain"`
+}
+
+// IBPRecord is one emitted block's intra-block-parallelism datapoint. The slice
+// of these (one per block) is the IBP *distribution* — averages alone hide how
+// packing spreads conflicts across blocks. Written to ibp.csv. Index is the
+// emission order (0-based), which is the TIME axis: a conflict-aware packer
+// front-loads parallelizable txns and defers conflicts, so IBP can drift down
+// over Index as the parallel work drains — the row order alone records this.
+type IBPRecord struct {
+	Index        int     `json:"index"`
+	Height       uint64  `json:"height"`
+	TxCount      int     `json:"tx_count"`
+	LongestChain int     `json:"longest_chain"`
+	IBP          float64 `json:"ibp"`
 }
 
 // SummaryBuilder incrementally aggregates source-chain and packed-block metrics.
 type SummaryBuilder struct {
 	summary          Summary
 	totalUtilization float64
+	totalIBP         float64 // sum of per-block IBP, for the block-averaged mean
+	// ibp, when set, receives one record per emitted block as it is observed, so
+	// the per-block distribution is streamed out instead of buffered (a run can
+	// emit many blocks). The aggregate Summary fields are still kept in-memory.
+	ibp *IBPCSVWriter
 }
 
 // NewSummaryBuilder initializes an empty packing summary for the selected policy.
@@ -37,6 +66,12 @@ func NewSummaryBuilder(policyName string, constraints Constraints) *SummaryBuild
 			Constraints: constraints,
 		},
 	}
+}
+
+// SetIBPWriter streams each emitted block's IBP record to w as it is observed.
+// Pass nil to disable. The caller owns w and must Close it after packing.
+func (b *SummaryBuilder) SetIBPWriter(w *IBPCSVWriter) {
+	b.ibp = w
 }
 
 // ObserveSourceBlock records source-chain block statistics before repacking.
@@ -51,7 +86,7 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 // computed against the configured per-worker gas limit times the worker count,
 // not the emitted block header's gas limit (which is set by Coreth's ACP-176
 // rule and would otherwise dominate the denominator).
-func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block) {
+func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block) error {
 	var packedGasUsed uint64
 	for _, packedTx := range packed.Txs {
 		tx := packedTx.Candidate.Tx
@@ -64,16 +99,43 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 		utilizationGasUsed = block.GasUsed()
 	}
 
+	txCount := len(packed.Txs)
+	longestChain := packed.LongestChain
+	ibp := 0.0
+	if longestChain > 0 {
+		ibp = float64(txCount) / float64(longestChain)
+	}
+
+	// Index is the 0-based emission order; PackedBlockCount is the count after
+	// this block, so the index is its pre-increment value.
+	index := b.summary.PackedBlockCount
 	b.summary.PackedBlockCount++
-	b.summary.PackedTxCount += len(packed.Txs)
+	b.summary.PackedTxCount += txCount
 	b.summary.PackedTotalGas += packedGasUsed
 	b.summary.PaddingGas += paddingGas
+	b.summary.TotalLongestChain += longestChain
+	if longestChain > b.summary.MaxLongestChain {
+		b.summary.MaxLongestChain = longestChain
+	}
+	b.totalIBP += ibp
 	if packedGasUsed > b.summary.MaxPackedBlockGas {
 		b.summary.MaxPackedBlockGas = packedGasUsed
 	}
 	if utilizationGasLimit > 0 {
 		b.totalUtilization += float64(utilizationGasUsed) / float64(utilizationGasLimit)
 	}
+
+	// Stream this block's IBP record out as it is emitted, rather than buffering.
+	if b.ibp != nil {
+		return b.ibp.Write(IBPRecord{
+			Index:        index,
+			Height:       packed.Height,
+			TxCount:      txCount,
+			LongestChain: longestChain,
+			IBP:          ibp,
+		})
+	}
+	return nil
 }
 
 // Summary returns the finalized aggregate metrics collected so far.
@@ -82,8 +144,55 @@ func (b *SummaryBuilder) Summary() Summary {
 	if summary.PackedBlockCount > 0 {
 		summary.AveragePackedBlockGas = float64(summary.PackedTotalGas+summary.PaddingGas) / float64(summary.PackedBlockCount)
 		summary.AveragePackedUtilization = b.totalUtilization / float64(summary.PackedBlockCount)
+		summary.AverageIBP = b.totalIBP / float64(summary.PackedBlockCount)
+	}
+	if summary.TotalLongestChain > 0 {
+		summary.AggregateIBP = float64(summary.PackedTxCount) / float64(summary.TotalLongestChain)
 	}
 	return summary
+}
+
+// IBPCSVWriter streams the per-block IBP distribution to a CSV file, writing one
+// row per emitted block as it is produced rather than buffering the whole
+// distribution and writing in bulk — important when a run emits many blocks.
+type IBPCSVWriter struct {
+	f *os.File
+	w *csv.Writer
+}
+
+// NewIBPCSVWriter creates the file and writes the header. Close it when done.
+func NewIBPCSVWriter(path string) (*IBPCSVWriter, error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("create ibp csv %q: %w", path, err)
+	}
+	w := csv.NewWriter(f)
+	if err := w.Write([]string{"block_index", "height", "tx_count", "longest_chain", "ibp"}); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("write ibp csv header: %w", err)
+	}
+	return &IBPCSVWriter{f: f, w: w}, nil
+}
+
+// Write appends one block's record. It buffers via csv.Writer; Close flushes.
+func (c *IBPCSVWriter) Write(r IBPRecord) error {
+	return c.w.Write([]string{
+		strconv.Itoa(r.Index),
+		strconv.FormatUint(r.Height, 10),
+		strconv.Itoa(r.TxCount),
+		strconv.Itoa(r.LongestChain),
+		strconv.FormatFloat(r.IBP, 'f', 4, 64),
+	})
+}
+
+// Close flushes and closes the file.
+func (c *IBPCSVWriter) Close() error {
+	c.w.Flush()
+	if err := c.w.Error(); err != nil {
+		c.f.Close()
+		return fmt.Errorf("flush ibp csv: %w", err)
+	}
+	return c.f.Close()
 }
 
 // WriteSummary writes a JSON summary to disk.

@@ -50,14 +50,24 @@ type TxnBatchAssembler interface {
 }
 
 // TxnBatchBuilder packs an incoming transaction stream into emitted blocks.
-// The stream can come from source-chain blocks, synthetic microbench generation, or
-// any other producer. EndTxnBatch acts as a lookahead barrier: once enough
-// batches have ended, the builder drains the current packing window.
+// The stream can come from source-chain blocks, synthetic microbench generation,
+// or any other producer. A pluggable emissionStrategy decides what each batch
+// boundary (EndTxnBatch) does: the default lookaheadEmission drains the current
+// packing window once enough batches have ended; other strategies can force-emit
+// per batch and drop expired pending transactions.
 type TxnBatchBuilder struct {
-	policy           Policy
-	builder          TxnBatchAssembler
-	lookaheadBatches uint
-	batchesSeen      uint
+	policy  Policy
+	builder TxnBatchAssembler
+	// emission decides when a batch boundary emits a block and what (if anything)
+	// is dropped. Defaults to lookaheadEmission (the original lookahead-barrier
+	// behavior).
+	emission emissionStrategy
+	// onDrop, when non-nil, is invoked once per sender whose pending chain a
+	// drop-enabled emission strategy (perBatchEmission) evicts at a batch
+	// boundary, with that sender's lowest dropped nonce (its next valid nonce).
+	// nil and inert on the rebuild path; the microbench wires it to rewind a
+	// dropped sender's generator nonce so it keeps producing contiguous txns.
+	onDrop func(common.Address, uint64)
 	// capture, when non-nil, records each candidate's first observation so the
 	// stream can be replayed offline against other policies. See capture.go.
 	capture *CaptureWriter
@@ -79,6 +89,25 @@ func (b *TxnBatchBuilder) SetCapture(capture *CaptureWriter) {
 // FIFO). Per-sender order is preserved under any setting (see PendingOrder).
 func (b *TxnBatchBuilder) SetPendingOrder(order PendingOrder) {
 	b.pending.order = order
+}
+
+// SetPerBatchEmission switches the builder to per-batch emission with TTL drop:
+// every EndTxnBatch emits at most one block (the per-slot service cap — force-
+// emitting the open block unless the policy already emitted one mid-window) and
+// evicts pending transactions that have waited more than ttl batches. This is the
+// microbench's steady-state feeding mode; the default lookahead behavior (used by
+// the rebuild/pack/offline paths) is unchanged.
+func (b *TxnBatchBuilder) SetPerBatchEmission(ttl uint64) {
+	b.emission = newPerBatchEmission(ttl)
+}
+
+// SetOnDrop registers a callback invoked once per sender whose pending chain a
+// drop-enabled emission strategy evicts at a batch boundary, with that sender's
+// lowest dropped nonce (its next valid nonce). The microbench uses it to rewind a
+// dropped sender's generator nonce so it keeps producing contiguous nonces.
+// Pass nil to disable.
+func (b *TxnBatchBuilder) SetOnDrop(fn func(common.Address, uint64)) {
+	b.onDrop = fn
 }
 
 // packedBlockBuilder owns the live state of the repacked block currently under construction.
@@ -158,14 +187,11 @@ func NewChainTxnBatchBuilder(
 }
 
 func NewTxnBatchBuilder(policy Policy, builder TxnBatchAssembler, lookaheadBatches uint) *TxnBatchBuilder {
-	if lookaheadBatches == 0 {
-		lookaheadBatches = 1
-	}
 	return &TxnBatchBuilder{
-		policy:           policy,
-		builder:          builder,
-		lookaheadBatches: lookaheadBatches,
-		pending:          newPendingQueue(PendingFIFO),
+		policy:   policy,
+		builder:  builder,
+		emission: newLookaheadEmission(lookaheadBatches),
+		pending:  newPendingQueue(PendingFIFO),
 	}
 }
 
@@ -361,6 +387,14 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 	}
 	entry := pendingEntry{tx: tx, batchID: batchID, sequence: sequence, sender: candidate.Sender}
 
+	// Per-slot service cap: once this window's block has been emitted, later
+	// arrivals wait for the next window rather than starting a second block.
+	// Always false for lookahead emission.
+	if b.emission.deferToPending() {
+		b.pending.enqueue(entry)
+		return nil, nil
+	}
+
 	// If the sender already has an outstanding transaction, this one must wait
 	// behind it (nonce order) — don't even offer it to the policy.
 	if b.pending.hasSender(candidate.Sender) {
@@ -378,34 +412,36 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 	}
 	if emitted != nil {
 		out = append(out, emitted)
-		refilled, _, err := b.replayPendingFully()
-		if err != nil {
-			return nil, err
+		b.emission.notePolicyEmit()
+		// Replay pending into the current block, unless the strategy just closed
+		// the window (service cap) — then survivors wait for the next boundary.
+		if !b.emission.deferToPending() {
+			refilled, _, err := b.replayPending(false)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, refilled...)
 		}
-		out = append(out, refilled...)
 	}
 	return out, nil
 }
 
-func (b *TxnBatchBuilder) EndTxnBatch() ([]*EmittedBlock, error) {
+// EndTxnBatch signals the end of a source batch (the discrete clock tick) and
+// returns any blocks emitted as a result. batchID is the source/window
+// identifier; the default lookahead strategy ignores it, while drop-enabled
+// strategies use it to age and evict pending transactions.
+func (b *TxnBatchBuilder) EndTxnBatch(batchID uint64) ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil transaction batch builder")
 	}
-	b.batchesSeen++
-	if b.lookaheadBatches == 0 {
-		b.lookaheadBatches = 1
-	}
-	if b.batchesSeen%b.lookaheadBatches != 0 {
-		return nil, nil
-	}
-	return b.drainCurrentAndPending(false)
+	return b.emission.endBatch(b, batchID)
 }
 
 func (b *TxnBatchBuilder) Finish() ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil transaction batch builder")
 	}
-	return b.drainCurrentAndPending(true)
+	return b.emission.finish(b)
 }
 
 func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockexecutor.Schedule) (*EmittedBlock, error) {
@@ -440,7 +476,7 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 	}, nil
 }
 
-// replayPendingFully retries pending entries in passes until replay stalls.
+// replayPending retries pending entries in passes until replay stalls.
 //
 // A "progress" step is either:
 // - including a previously pending tx into the current in-progress block, or
@@ -450,17 +486,24 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 // current block but does not fill/emit it, it leaves that partial current block
 // open for subsequent normal processing.
 //
+// When stopAfterEmit is true, replay returns as soon as one block has been
+// emitted, leaving the remaining pending entries for a later replay. This
+// enforces the per-batch one-block-per-slot service cap (perBatchEmission). The
+// unbounded form (stopAfterEmit=false) is used by the lookahead/Finish drains,
+// which intentionally flush as many blocks as pending allows.
+//
 // It returns:
 // - emitted blocks produced during replay,
 // - whether any replay progress occurred,
 // - an error if replay failed.
-func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
+func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool) ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
 	progressed := false
 	stagnantPasses := 0
 	for b.pending.len() > 0 {
 		passIncluded := false
 		passEmitted := false
+		stop := false
 		// Drain the currently-ready transactions onto the block. Placing one may
 		// promote that sender's next transaction into the queue, which this same
 		// pass then picks up; transactions that don't fit are set aside in
@@ -493,9 +536,17 @@ func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 				continue
 			}
 			leftover = append(leftover, entry)
+			if stopAfterEmit && emitted != nil {
+				// One block emitted; leave the rest of pending for a later replay.
+				stop = true
+				break
+			}
 		}
 		for _, entry := range leftover {
 			b.pending.restore(entry)
+		}
+		if stop {
+			break
 		}
 		if passIncluded {
 			stagnantPasses = 0
@@ -521,7 +572,7 @@ func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 // Each loop iteration:
 // 1) asks the policy to ForceEmitCurrent (if non-empty),
 // 2) materializes that packed block via emitPackedBlock,
-// 3) replays pending entries via replayPendingFully.
+// 3) replays pending entries via replayPending.
 //
 // This is used at lookahead boundaries and Finish to aggressively flush work.
 // In contrast, the normal ProcessTx path replays pending without forcing a
@@ -532,11 +583,7 @@ func (b *TxnBatchBuilder) replayPendingFully() ([]*EmittedBlock, bool, error) {
 // input batches can continue filling it.
 func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
 	var out []*EmittedBlock
-	block, schedule, err := b.policy.ForceEmitCurrent()
-	if err != nil {
-		return nil, err
-	}
-	emitted, err := b.emitPackedBlock(block, schedule)
+	emitted, err := b.forceEmitCurrentBlock()
 	if err != nil {
 		return nil, err
 	}
@@ -544,7 +591,7 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		out = append(out, emitted)
 	}
 	for {
-		drained, drainedProgress, err := b.replayPendingFully()
+		drained, drainedProgress, err := b.replayPending(false)
 		if err != nil {
 			return nil, err
 		}
@@ -555,11 +602,7 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		if b.pending.len() == 0 && !flushTail {
 			break
 		}
-		block, schedule, err := b.policy.ForceEmitCurrent()
-		if err != nil {
-			return nil, err
-		}
-		emitted, err := b.emitPackedBlock(block, schedule)
+		emitted, err := b.forceEmitCurrentBlock()
 		if err != nil {
 			return nil, err
 		}
@@ -568,6 +611,16 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		}
 	}
 	return out, nil
+}
+
+// forceEmitCurrentBlock asks the policy to emit whatever it currently holds and
+// materializes it, returning (nil, nil) when the policy's current block is empty.
+func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
+	block, schedule, err := b.policy.ForceEmitCurrent()
+	if err != nil {
+		return nil, err
+	}
+	return b.emitPackedBlock(block, schedule)
 }
 
 // observeCandidate speculatively executes a transaction to obtain its
@@ -589,7 +642,7 @@ func (b *TxnBatchBuilder) observeCandidate(tx *types.Transaction, batchID uint64
 // pushCandidate offers an already-observed candidate to the policy and applies
 // the result: it materializes an emitted block (and reports the candidate was
 // not included), commits an included candidate, or reports a deferral. Per-
-// sender ordering is handled by the caller (ProcessTx / replayPendingFully) via
+// sender ordering is handled by the caller (ProcessTx / replayPending) via
 // the pending/blocked structures, so pushCandidate is only ever called on a
 // candidate that is allowed to be placed now.
 func (b *TxnBatchBuilder) pushCandidate(candidate Candidate) (*EmittedBlock, bool, error) {

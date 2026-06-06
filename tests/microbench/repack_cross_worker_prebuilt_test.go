@@ -214,7 +214,7 @@ func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBl
 		}
 		collect(emitted)
 	}
-	emitted, err := txnBatchBuilder.EndTxnBatch()
+	emitted, err := txnBatchBuilder.EndTxnBatch(0)
 	if err != nil {
 		t.Fatalf("EndTxnBatch: %v", err)
 	}

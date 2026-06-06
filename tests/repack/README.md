@@ -29,12 +29,12 @@ The next iteration can refine the speculative execution path and real historical
 
 `TxnBatchBuilder` uses two related helpers:
 
-- `replayPendingFully`: retries the entire pending queue in full passes. It
+- `replayPending`: retries the entire pending queue in full passes. It
   stops when a full pass makes no progress. Progress means either a pending tx
   gets included or replay causes a block emission. This helper does not force
   emission of a partial current block.
 - `drainCurrentAndPending`: force-emits policy current work, then runs
-  `replayPendingFully`, and repeats while replay still makes progress. This is
+  `replayPending`, and repeats while replay still makes progress. This is
   used for aggressive flushing at lookahead boundaries and `Finish()`.
 
 In normal `ProcessTx` flow, pending replay happens without forcing a partial

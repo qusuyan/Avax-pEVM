@@ -19,8 +19,12 @@ type scriptedPolicy struct {
 	emitOnSeq    map[uint64]bool
 	deferAlways  map[uint64]bool
 	reverseFlush bool
-	pushCalls    []uint64
-	forceEmit    int
+	// flushEvery, when > 0, makes the policy emit its current block once it holds
+	// that many transactions: the candidate that would exceed the limit triggers a
+	// flush and is itself deferred (mirroring sequential_fill's fill-then-emit).
+	flushEvery int
+	pushCalls  []uint64
+	forceEmit  int
 }
 
 func newScriptedPolicy() *scriptedPolicy {
@@ -55,6 +59,14 @@ func (p *scriptedPolicy) PushCandidate(candidate Candidate) (PushResult, error) 
 	}
 	if p.deferOnce[seq] && p.seen[seq] == 1 {
 		return PushResult{CandidateIncluded: false}, nil
+	}
+	if p.flushEvery > 0 && len(p.current) >= p.flushEvery {
+		// Block is "full": emit the current block and defer this candidate.
+		block := p.flush()
+		if block == nil {
+			return PushResult{}, nil
+		}
+		return PushResult{EmittedBlock: block, CandidateIncluded: false}, nil
 	}
 	p.current = append(p.current, candidate.Tx)
 	return PushResult{CandidateIncluded: true}, nil
@@ -95,6 +107,11 @@ type fakeAssembler struct {
 	emitted             [][]uint64
 	observeCount        map[uint64]int
 	currentLenAtObserve map[uint64][]int
+	// senderBySeq optionally overrides the per-sequence sender, so a test can route
+	// multiple sequences to the same sender and exercise same-sender (nonce-order /
+	// suffix) behavior end-to-end. When a sequence is absent, the default distinct-
+	// per-sequence sender is used.
+	senderBySeq map[uint64]common.Address
 }
 
 func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error) {
@@ -108,9 +125,14 @@ func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, 
 	a.currentLenAtObserve[sequence] = append(a.currentLenAtObserve[sequence], len(a.current))
 	// A distinct sender per candidate keeps the (now default-on) per-sender
 	// ordering guard inert for these builder-mechanics tests; sender-ordering
-	// behavior is covered by builder_sender_order_test.go.
+	// behavior is covered by builder_sender_order_test.go. Tests that need
+	// same-sender behavior set senderBySeq to override specific sequences.
 	var sender common.Address
-	binary.BigEndian.PutUint64(sender[:8], sequence+1)
+	if s, ok := a.senderBySeq[sequence]; ok {
+		sender = s
+	} else {
+		binary.BigEndian.PutUint64(sender[:8], sequence+1)
+	}
 	return Candidate{
 		Tx:       tx,
 		BatchID:  batchID,
@@ -179,7 +201,7 @@ func TestTxnBatchBuilderEndTxnBatchFlushesOnlyOnLookaheadBoundary(t *testing.T) 
 		t.Fatalf("expected no emitted blocks after first tx, got %d", len(out))
 	}
 
-	if out, err := builder.EndTxnBatch(); err != nil {
+	if out, err := builder.EndTxnBatch(1); err != nil {
 		t.Fatalf("end transaction batch 1: %v", err)
 	} else if len(out) != 0 {
 		t.Fatalf("expected no emitted blocks before boundary, got %d", len(out))
@@ -191,7 +213,7 @@ func TestTxnBatchBuilderEndTxnBatchFlushesOnlyOnLookaheadBoundary(t *testing.T) 
 		t.Fatalf("expected no emitted blocks before boundary flush, got %d", len(out))
 	}
 
-	out, err := builder.EndTxnBatch()
+	out, err := builder.EndTxnBatch(2)
 	if err != nil {
 		t.Fatalf("end transaction batch 2: %v", err)
 	}
@@ -288,7 +310,7 @@ func TestTxnBatchBuilderEmitsPolicyOrder(t *testing.T) {
 		t.Fatalf("process tx 1: %v", err)
 	}
 
-	out, err := builder.EndTxnBatch()
+	out, err := builder.EndTxnBatch(1)
 	if err != nil {
 		t.Fatalf("end transaction batch: %v", err)
 	}
@@ -364,7 +386,7 @@ func TestTxnBatchBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing
 	if _, err := builder.ProcessTx(newTestTx(1), 1, 1); err != nil {
 		t.Fatalf("process tx 1: %v", err)
 	}
-	if _, err := builder.EndTxnBatch(); err != nil {
+	if _, err := builder.EndTxnBatch(1); err != nil {
 		t.Fatalf("end transaction batch 1: %v", err)
 	}
 	if out, err := builder.ProcessTx(newTestTx(2), 2, 2); err != nil {
@@ -373,7 +395,7 @@ func TestTxnBatchBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing
 		t.Fatalf("expected no emission before boundary, got %d", len(out))
 	}
 
-	out, err := builder.EndTxnBatch()
+	out, err := builder.EndTxnBatch(2)
 	if err != nil {
 		t.Fatalf("end transaction batch 2: %v", err)
 	}

@@ -112,6 +112,39 @@ func (q *pendingQueue) restore(entry pendingEntry) {
 	q.ready = append(q.ready, entry)
 }
 
+// dropOlderThan evicts every sender whose earliest (ready) pending transaction
+// arrived in a batch <= cutoff, removing that sender's whole chain (its ready
+// entry plus all blocked siblings). onDrop, if non-nil, is invoked once per
+// evicted sender with that sender's lowest dropped nonce — equivalently, its next
+// valid nonce, the point a generator should regenerate from. The higher nonces in
+// the chain are dropped too, which the receiver infers from suffix semantics. It
+// returns the total number of transactions dropped.
+//
+// Testing only the ready (earliest) entry is exact because a sender's
+// transactions are enqueued in source order — i.e. nonce order, i.e.
+// nondecreasing arrival (batch) order — so the ready entry is always the sender's
+// oldest: if it is new enough to keep, every blocked sibling is too; if it is old
+// enough to drop, the whole chain is dead anyway (a dropped nonce strands its
+// successors, which can never execute). The ready entry is also the chain's lowest
+// nonce, so its tx nonce is the sender's next valid nonce after the drop.
+func (q *pendingQueue) dropOlderThan(cutoff uint64, onDrop func(common.Address, uint64)) int {
+	dropped := 0
+	kept := q.ready[:0]
+	for _, e := range q.ready {
+		if e.batchID <= cutoff {
+			dropped += 1 + len(q.blocked[e.sender])
+			delete(q.blocked, e.sender)
+			if onDrop != nil {
+				onDrop(e.sender, e.tx.Nonce())
+			}
+			continue
+		}
+		kept = append(kept, e)
+	}
+	q.ready = kept
+	return dropped
+}
+
 // len is the total number of deferred transactions (ready plus blocked).
 func (q *pendingQueue) len() int {
 	n := len(q.ready)

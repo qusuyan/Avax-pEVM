@@ -202,17 +202,22 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 	}
 
 	firstBatch := true
+	// curBatchHeight tracks the height of the batch currently being fed, so each
+	// EndTxnBatch (which closes the batch seen before the next header) carries its
+	// source height. The default lookahead strategy ignores this value.
+	var curBatchHeight uint64
 	for i := range events {
 		ev := events[i]
 		if ev.Batch != nil {
 			if !firstBatch {
-				emitted, err := builder.EndTxnBatch()
+				emitted, err := builder.EndTxnBatch(curBatchHeight)
 				if err != nil {
 					return Summary{}, nil, 0, err
 				}
 				observe(emitted)
 			}
 			firstBatch = false
+			curBatchHeight = ev.Batch.Height
 			summaryBuilder.ObserveSourceBlock(ev.Batch.SourceTxs, ev.Batch.SourceGas)
 			continue
 		}
@@ -225,7 +230,7 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 		observe(emitted)
 	}
 	if !firstBatch {
-		emitted, err := builder.EndTxnBatch()
+		emitted, err := builder.EndTxnBatch(curBatchHeight)
 		if err != nil {
 			return Summary{}, nil, 0, err
 		}

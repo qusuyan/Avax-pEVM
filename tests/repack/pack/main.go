@@ -198,7 +198,7 @@ func main() {
 				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
 			}
 		}
-		emittedBlocks, err := txnBatchBuilder.EndTxnBatch()
+		emittedBlocks, err := txnBatchBuilder.EndTxnBatch(result.Height)
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
 			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))

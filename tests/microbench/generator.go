@@ -56,11 +56,20 @@ type Setup struct {
 	// the emitted benchmark blocks, a property of the packing policy. AverageIBP
 	// is the per-block mean; AggregateIBP weights by tx count (total txs / total
 	// longest-chain); MaxLongestChain is the worst single-block critical path.
-	// Computed during packing; the full per-block distribution is streamed to
-	// ibp.csv when IBP_CSV_DIR is set (use it for percentiles/tails offline).
+	// Computed during packing over the emitted benchmark blocks; the full per-block
+	// distribution is streamed to ibp.csv when IBP_CSV_DIR is set (use it for
+	// percentiles/tails offline).
 	AverageIBP      float64
 	AggregateIBP    float64
 	MaxLongestChain int
+
+	// Transaction accounting for the steady-state (TTL-drop) feeder, reported as
+	// diagnostics. TxnsFed is the total generated/offered; TxnsEmitted is the total
+	// placed into the emitted benchmark blocks; TxnsDropped is the exact number of
+	// transactions evicted by TTL.
+	TxnsFed     int
+	TxnsEmitted int
+	TxnsDropped int
 }
 
 // NewSetup builds the genesis spec and pre-generates 1+NumBlocks blocks.

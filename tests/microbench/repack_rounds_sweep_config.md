@@ -1,0 +1,69 @@
+# repack_rounds_sweep.csv — experiment configuration
+
+Source: `BenchmarkRepackEndToEndMicrobench` in `tests/microbench/repack_e2e_test.go`
+— the single benchmark, which packs each sequence once and replays it under every
+executor (see the regex below to narrow). Data file: `repack_rounds_sweep.csv`.
+
+## Fixed workload
+| parameter | value | notes |
+|---|---|---|
+| Operation | `rhw` (ReadWrite / `hashSlots`) | SLOAD + KECCAK256×rounds + SSTORE per key |
+| NumContracts | 10,000 | deployer EOAs + contracts created in untimed deploy blocks (excluded from all metrics) |
+| NumKeys | 1 | 1 storage slot per contract → the contract is the conflict unit, so Zipf controls the conflict rate directly |
+| KeysPerTx | 20 | the *mean* of a per-tx geometric distribution of accesses to the single slot (warm after the first) |
+| Rounds | 50 | the *mean* of a per-tx geometric distribution of KECCAK rounds |
+| TxnStateType | delta | `parallel.TxnStateTypeDelta` |
+| StateScheme | firewood | |
+
+## Feeder (steady-state TTL-drop) knobs
+| parameter | value | notes |
+|---|---|---|
+| TargetBlocks | 20 | measured blocks per run |
+| TTL | 3 | pending lifetime in batches |
+| BatchSize | default = 1.5 × `maxTxnsPerBlock` | overload; `maxTxnsPerBlock` = gasLimit / `repackTxGasLimit(rhw, KeysPerTx, 1)` (mean keys, 1 round). NOT the `REPACK_OVERLOAD=3` run. |
+
+## Swept axes
+- **zipf** ∈ {0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0} — contract-selection skew (= conflict rate, given NumKeys=1).
+- **packing × executor** — sweep through packing first so we don't pack txns multiple times for evaluation:
+  - seqfill × {serial, sequential-validate, block-stm, deterministic}
+  - cw_fillsender × {serial, sequential-validate, block-stm, deterministic, deterministic-prebuilt}
+- **workers** ∈ {1, 2, 4, 6, 8} — number of workers for different parallel executor types 
+
+## Columns
+
+Identity (from the sub-benchmark name `zipf_{z}/{packing}/{executor}[/w{w}]`):
+`zipf, packing, executor, workers`
+
+Every other column is a `b.ReportMetric` value emitted by `runRepackExecution` (one
+row per cell). Grouped by what coreth reports:
+
+**Throughput / headline**
+- `txnsPerSecExec` — measured txns ÷ `execTime` (execution-engine throughput; execTime, not wall, per project focus on tx execution).
+- `MgasPerSecExec` — measured gas ÷ `execTime`, in Mgas/s.
+- `ns/op`, `allocs/op`, `B/op` — Go's built-in timing + the `b.ReportAllocs()` heap counters (hardware-resource proxy).
+
+**Stage times (whole-run, summed across workers; `…Ms`)**
+- `execTimeMs`, `validationTimeMs`, `commitTimeMs` — execution / validation / commit.
+- `reexecutionTimeMs` — aggregate re-execution time.
+- `firstExecFinishMs` — time at which all txns finished their first speculative execution.
+
+**Per-txn stage latencies (mean over all benchmark txns; `…Ms`)**
+- `firstExecTimeMs`, `readSetValidationTimeMs`, `writeSetCommitTimeMs`, `parallelReaderTimeMs`.
+
+**Re-execution**
+- `reexec` — total re-executions; `reexecdTxns` — distinct txns that re-executed.
+- `reexecdFirstExecMs` / `reexecdLastReexecMs` — mean first-exec / last-(committed)-reexec latency of re-executed txns.
+
+**Gas ratios (mean; how much of a txn's gas each stage charged)**
+- `firstExecutionGasRatio`, `readSetValidationGasRatio`, `writeSetCommitGasRatio`, `reexecutionGasRatio`.
+
+**Packing properties (constant across executors sharing a packing)**
+- `ibpAvg`, `ibpAgg`, `maxDepChain` — intra-block parallelism (tx count / longest RAW chain) and the longest chain.
+- `blocks`, `txsPerBlock`, `blockGasUtilPct` — emitted-block counts and gas fill vs the per-block budget.
+- `txnsFed`, `txnsDropped`, `dropRatePct` — TTL-drop feeder diagnostics.
+
+## Run conditions
+- `-benchtime 1x` (single iteration per cell — directional; expect a few % noise).
+- Runs executed solo (no concurrent benchmarks) so execTime/throughput is uncontended.
+- Each (zipf, packing, worker count) is packed **once** and replayed under every applicable executor, so `ibp*`/`blockGasUtil*`/`drop*` are shared across the executors of a packing.
+- Filter regex (full sweep): `BenchmarkRepackEndToEndMicrobench/`. Narrow by appending `zipf_1.00/`, a packing (`seqfill`/`cwfillsender`), an executor, or `/w8$`.

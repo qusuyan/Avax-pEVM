@@ -94,6 +94,32 @@ func sampleHashRounds(rng *rand.Rand, mean, keysPerTx int, op OperationType) int
 	return k
 }
 
+// sampleKeysPerTx draws a per-transaction key-access count from a geometric
+// distribution with the given mean (>=1): most transactions touch few slots and a
+// few touch many. mean<=1 returns 1. The result is capped so a single tx at 1 hash
+// round stays within ~90% of a worker-lane gas budget (rounds are capped further
+// against the sampled key count in sampleHashRounds).
+func sampleKeysPerTx(rng *rand.Rand, mean int, op OperationType) int {
+	if mean <= 1 {
+		return 1
+	}
+	p := 1.0 / float64(mean)
+	k := 1 + int(math.Floor(math.Log(1.0-rng.Float64())/math.Log(1.0-p)))
+	maxK := 1
+	budget := uint64(repackPerWorkerGasLimit) * 9 / 10
+	perKey := repackTxGasLimit(op, 2, 1) - repackTxGasLimit(op, 1, 1)
+	base := repackTxGasLimit(op, 1, 1) - perKey // gas with zero keys
+	if perKey > 0 && budget > base {
+		maxK = int((budget - base) / perKey)
+	}
+	if k < 1 {
+		k = 1
+	} else if k > maxK {
+		k = maxK
+	}
+	return k
+}
+
 // Packing policies recognized by newRepackE2EPolicy.
 const (
 	packingPolicySequentialFill = "sequential_fill"
@@ -110,7 +136,7 @@ var repackWorkerCounts = []int{1, 2, 4, 6, 8}
 
 // repackPerWorkerGasLimit is the per-worker gas budget held fixed across the
 // worker sweep. Each case's genesis/block gas limit is this value times the
-// worker count (repackExecutorCases), so the per-worker lane budget stays
+// worker count (set in BenchmarkRepackEndToEndMicrobench), so the per-worker lane budget stays
 // constant as workers scale instead of shrinking out of a fixed block total.
 // This makes the two packings emit blocks of identical total size at every
 // worker count: cross_worker gives each of its w lanes exactly this budget
@@ -159,150 +185,101 @@ func (c repackE2EConfig) gasLimit() uint64 {
 	return c.GasLimit
 }
 
-type repackExecutorCase struct {
-	name string
-	cfg  repackE2EConfig
-}
-
-// BenchmarkRepackEndToEndMicrobench packs a synthetic transaction stream into
-// blocks via the repack builder and re-executes the emitted chain under each
-// executor of interest. All parallel executors use DeltaTxnState. Two packing
-// policies are exercised:
+// BenchmarkRepackEndToEndMicrobench packs each block sequence once per
+// (Zipf, packing, worker count) and re-executes the shared blocks under every
+// applicable executor. Packing (deploy + speculative execution) dominates and is
+// executor-independent, so it is not repeated per executor.
 //
-//   - "seqfill": the single-worker sequential_fill baseline packing (no
-//     schedule).
-//   - "cwfillsender": the conflict-aware cw_fillsender cross-worker packing,
-//     which emits a per-block schedule.
+// Fixed workload (see repack_rounds_sweep_config.md): rhw (read-hash-write),
+// NumContracts=10000, NumKeys=1 (the contract is the conflict unit, so Zipf sets
+// the conflict rate), KeysPerTx mean 20 and HashRounds mean 50 — each drawn per-tx
+// from a geometric distribution — DeltaTxnState, Firewood, TargetBlocks=20, TTL=3,
+// default 1.5× overload.
 //
-// Executor × packing combinations:
+// Swept: Zipf; packing × executor (seqfill: serial/seq-validate/block-stm/
+// deterministic; cw_fillsender: those plus deterministic-prebuilt); and worker
+// count for the parallel executors (serial is single-threaded, one case/packing).
 //
-//   - serial (native sequential): seqfill only.
-//   - sequential-validation, block-stm: BOTH packings. The cwfillsender variants
-//     run the cw_fillsender-packed blocks but ignore the emitted schedule, so
-//     they baseline what a general executor does on the same blocks the
-//     prebuilt executor consumes.
-//   - deterministic-prebuilt: cwfillsender only; it installs and follows the
-//     emitted schedule.
-//
-// The parallel executors are swept across repackWorkerCounts; the cw_fillsender
-// packing depends on the worker count, so it is rebuilt per w.
-//
-// Sub-benchmark naming:
-//
-//	BenchmarkRepackEndToEndMicrobench/{executor}/op_{op}/rounds_{r}/keys_{kpt}/numkeys_{k}/zipf_{z}
-//
-// The workload axes mirror BenchmarkParallelEVM (benchmark_test.go): operation
-// (write = one SSTORE/key; rhw = read-hash-write, SLOAD+KECCAK256×rounds+SSTORE/key),
-// hash rounds (rhw only; tunes per-key CPU cost), keys per tx, key-space size
-// (NumKeys), and contract skew (ZipfS) — the latter two set the conflict rate.
-// txsPerBlock is not an axis here because the repack policy, not the config,
-// decides how transactions are packed into blocks.
+// Sub-benchmark naming: zipf_{z}/{packing}/{executor}[/w{w}].
 func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
-	zipfSVals := []float64{0.0, 1.0, 1.5, 1.8, 2.0, 2.2}
-	// 1 storage slot per contract: the contract is the conflict unit, so Zipf skew
-	// of contract selection controls the conflict rate directly.
-	numKeysVals := []int{1}
-	keysPerTxVals := []int{5, 20, 50, 100}
-	// hashRounds only matters for the rhw (hashSlots) op; write fixes it at 1.
-	opVariants := []struct {
-		name   string
-		op     OperationType
-		rounds []int
-	}{
-		{"write", WriteOnly, []int{1}},        // one cold SSTORE per key
-		{"rhw", ReadWrite, []int{1, 50, 200}}, // read-hash-write: SLOAD + KECCAK256×rounds + SSTORE per key
+	base := repackE2EConfig{
+		NumContracts: 10_000,
+		NumKeys:      1,
+		KeysPerTx:    20, // mean of a per-tx geometric distribution of slot accesses
+		HashRounds:   50, // mean of a per-tx geometric distribution of KECCAK rounds
+		Operation:    ReadWrite,
+		TargetBlocks: 20,
+		TTL:          3,
+		BatchSize:    0, // 0 => derive a 1.5× overload of one block
+		TxnStateType: parallel.TxnStateTypeDelta,
+		StateScheme:  customrawdb.FirewoodScheme,
+	}
+	zipfVals := []float64{0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0}
+
+	type execSpec struct{ name, typ string }
+	parallelExecutors := map[string][]execSpec{
+		packingPolicySequentialFill: {
+			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
+			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
+			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+		},
+		packingPolicyCrossWorkerFillSender: {
+			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
+			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
+			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
+		},
 	}
 
-	for _, opv := range opVariants {
-		for _, rounds := range opv.rounds {
-			for _, kpt := range keysPerTxVals {
-				for _, nk := range numKeysVals {
-					for _, zs := range zipfSVals {
-						workload := repackE2EConfig{
-							NumContracts: 10_000,
-							ZipfS:        zs,
-							NumKeys:      nk,
-							KeysPerTx:    kpt,
-							HashRounds:   rounds,
-							TargetBlocks: 20, // measured blocks
-							TTL:          3,  // pending lifetime, in batches
-							BatchSize:    0,  // 0 => derive an overload of one block
-							Operation:    opv.op,
-							TxnStateType: parallel.TxnStateTypeDelta,
-							StateScheme:  customrawdb.FirewoodScheme,
-							// GasLimit is set per case in repackExecutorCases as
-							// repackPerWorkerGasLimit × worker count.
-						}
-						workloadName := fmt.Sprintf("op_%s/rounds_%d/keys_%d/numkeys_%d/zipf_%.1f", opv.name, rounds, kpt, nk, zs)
+	for _, zs := range zipfVals {
+		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender} {
+			tag := packingTag(packing)
 
-						for _, exec := range repackExecutorCases(workload) {
-							exec := exec
-							b.Run(exec.name+"/"+workloadName, func(b *testing.B) {
-								runRepackE2EBenchmark(b, exec.cfg)
-							})
-						}
-					}
+			// serial baseline: native executor on the single-lane (1× per-worker) block.
+			serCfg := base
+			serCfg.ZipfS, serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit = zs, packing, 1, repackPerWorkerGasLimit
+			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(42, 0)))
+			serGas := serCfg.GasLimit
+			b.Run(fmt.Sprintf("zipf_%.2f/%s/serial", zs, tag), func(b *testing.B) {
+				runRepackExecution(b, serSetup, nil, "", 0, serGas)
+			})
+
+			// Parallel executors swept over worker counts; pack once per (packing, w),
+			// then replay the same blocks under each executor.
+			for _, w := range repackWorkerCounts {
+				packCfg := base
+				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit*uint64(w)
+				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(42, 0)))
+				gas := packCfg.GasLimit
+				for _, ex := range parallelExecutors[packing] {
+					setup, schedules, ex, w, gas := setup, schedules, ex, w, gas
+					b.Run(fmt.Sprintf("zipf_%.2f/%s/%s/w%d", zs, tag, ex.name, w), func(b *testing.B) {
+						runRepackExecution(b, setup, schedules, ex.typ, w, gas)
+					})
 				}
 			}
 		}
 	}
 }
 
-// repackExecutorCases expands a workload into the executor scenarios under
-// test: native serial plus the worker-swept parallel executors, each named with
-// its executor, DeltaTxnState, packing policy, and worker count.
-func repackExecutorCases(workload repackE2EConfig) []repackExecutorCase {
-	// Per worker count: sequential-validate and block-stm on both the
-	// sequential_fill and cw_fillsender packings, plus deterministic-prebuilt on
-	// cw_fillsender (the only packing here that emits a schedule for it).
-	execSpecs := []struct {
-		name    string
-		typ     string
-		packing string
-	}{
-		{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate, packingPolicySequentialFill},
-		{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate, packingPolicyCrossWorkerFillSender},
-		{"block-stm", blockexecutor.ExecutorTypeBlockSTM, packingPolicySequentialFill},
-		{"block-stm", blockexecutor.ExecutorTypeBlockSTM, packingPolicyCrossWorkerFillSender},
-		{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt, packingPolicyCrossWorkerFillSender},
-	}
-
-	cases := make([]repackExecutorCase, 0, 1+len(execSpecs)*len(repackWorkerCounts))
-
-	// serial: native sequential executor (vm.Config{}); no parallel txn state.
-	// Uses the single-worker sequential_fill packing, sized as a single lane
-	// (1× the per-worker gas budget) so it matches the w=1 block size.
-	serialCfg := workload
-	serialCfg.PackingPolicy = packingPolicySequentialFill
-	serialCfg.GasLimit = repackPerWorkerGasLimit
-	cases = append(cases, repackExecutorCase{"serial", serialCfg})
-
-	for _, w := range repackWorkerCounts {
-		for _, spec := range execSpecs {
-			cfg := workload
-			cfg.PackingPolicy = spec.packing
-			cfg.NumWorkers = w
-			cfg.ExecutorType = spec.typ
-			// Block gas limit = per-worker budget × workers. For cross_worker
-			// this gives each of the w lanes exactly repackPerWorkerGasLimit
-			// (newRepackE2EPolicy divides by w); for sequential_fill the single
-			// queue gets the full per_worker × w block.
-			cfg.GasLimit = repackPerWorkerGasLimit * uint64(w)
-			cases = append(cases, repackExecutorCase{
-				fmt.Sprintf("%s_delta_%s_w%d", spec.name, packingTag(spec.packing), w), cfg,
-			})
-		}
-	}
-
-	return cases
-}
-
-func runRepackE2EBenchmark(b *testing.B, cfg repackE2EConfig) {
+// runRepackExecution re-executes setup.BenchmarkBlocks under one executor and
+// reports the full coreth statistics. Packing (the expensive, executor-independent
+// step) is done once by the caller and passed in via setup/schedules, so the same
+// blocks are measured under several executors without re-packing. execType "" (with
+// numWorkers 0) selects the native serial executor; gasLimit is the per-block gas
+// budget the blocks were packed against (for the gas-utilization metric).
+func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.Schedule, execType string, numWorkers int, gasLimit uint64) {
 	b.Helper()
+	// Per-iteration heap allocations: a hardware-resource proxy reported alongside
+	// the timing metrics (ns/op + allocs/op + B/op).
+	b.ReportAllocs()
 
-	setup, schedules := newRepackE2ESetup(b, cfg, rand.New(rand.NewPCG(42, 0)))
-	vmCfg := buildRepackVMConfig(cfg)
-	prebuilt := cfg.ExecutorType == blockexecutor.ExecutorTypeDeterministicPrebuilt
+	vmCfg := buildRepackVMConfig(repackE2EConfig{
+		ExecutorType: execType,
+		NumWorkers:   numWorkers,
+		TxnStateType: parallel.TxnStateTypeDelta,
+	})
+	prebuilt := execType == blockexecutor.ExecutorTypeDeterministicPrebuilt
 
 	if prebuilt {
 		// The prebuilt executor consumes the schedule installed via the
@@ -361,17 +338,19 @@ func runRepackE2EBenchmark(b *testing.B, cfg repackE2EConfig) {
 		}
 
 		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, reexecdTxnCount, reexecdLastReexecTime := core.ReportStats()
-		_ = reexecutionTime          // superseded by the per-reexecuted-txn metrics below
-		_ = firstExecutionFinishTime // no longer reported
 		b.ReportMetric(float64(reexecdTxnCount), "reexecdTxns")
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
+		// Aggregate re-execution time (summed across workers) and the time at which
+		// every txn had finished its first speculative execution.
+		b.ReportMetric(float64(reexecutionTime)/1e6, "reexecutionTimeMs")
+		b.ReportMetric(float64(firstExecutionFinishTime)/1e6, "firstExecFinishMs")
 		b.ReportMetric(float64(reexec), "reexec")
 		if numBenchmarkBlocks > 0 {
 			b.ReportMetric(float64(numBenchmarkBlocks), "blocks")
 			b.ReportMetric(float64(totalBenchmarkTxs)/float64(numBenchmarkBlocks), "txsPerBlock")
-			b.ReportMetric(100*float64(totalBenchmarkGas)/(float64(numBenchmarkBlocks)*float64(cfg.gasLimit())), "blockGasUtilPct")
+			b.ReportMetric(100*float64(totalBenchmarkGas)/(float64(numBenchmarkBlocks)*float64(gasLimit)), "blockGasUtilPct")
 			// Headline throughput: work cleared per second of EXECUTION time. This
 			// project focuses on transaction execution, so the denominator is the
 			// executor's execTime (the full block-processing time would add
@@ -484,6 +463,8 @@ func buildRepackVMConfig(cfg repackE2EConfig) vm.Config {
 		factory = blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory)
 	case blockexecutor.ExecutorTypeBlockSTM:
 		factory = blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory)
+	case blockexecutor.ExecutorTypeDeterministic:
+		factory = blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicPrebuilt:
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicPrebuiltExecutorFactory)
 	default:
@@ -526,8 +507,8 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 
 	// BatchSize is the offered-load knob (txns per window): feeding more than one
 	// block holds leaves a remainder that ages out via TTL. Default to a 1.5×
-	// overload — enough to keep a droppable tail. The calibration sweep
-	// (TestRepackE2ECalibration) showed block fullness is governed by the
+	// overload — enough to keep a droppable tail. Calibration sweeps showed block
+	// fullness is governed by the
 	// workload's conflict structure (set by NumKeys), not by overload: genuinely
 	// serial cells (NumKeys=1, high Zipf, IBP~1.7) stay gas-underfull regardless (a
 	// serial chain pins one lane while the others idle), while low-conflict cells
@@ -730,12 +711,16 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		s := &genSenders[cursor]
 		cursor = (cursor + 1) % len(genSenders)
 		contractIdx := contractSampler.sample(rng)
-		keyIDs := sampleKeys(rng, cfg.NumKeys, cfg.KeysPerTx)
+		// Per-tx key-access count and KECCAK rounds are each drawn from a geometric
+		// distribution (means cfg.KeysPerTx and cfg.HashRounds): most txns are light
+		// and a few run long, giving realistic per-tx work variance. rounds is capped
+		// against the sampled key count so a single tx stays within a worker-lane gas
+		// budget.
+		kpt := sampleKeysPerTx(rng, cfg.KeysPerTx, cfg.Operation)
+		keyIDs := sampleKeys(rng, cfg.NumKeys, kpt)
 		rounds := cfg.HashRounds
 		if cfg.Operation == ReadWrite {
-			// Per-tx KECCAK rounds from a geometric distribution (mean HashRounds):
-			// most txns short, a few long — realistic execution-time variance.
-			rounds = sampleHashRounds(rng, cfg.HashRounds, cfg.KeysPerTx, cfg.Operation)
+			rounds = sampleHashRounds(rng, cfg.HashRounds, kpt, cfg.Operation)
 		}
 		callCfg.HashRounds = rounds
 		calldata, cdErr := packCalldata(parsedABI, callCfg, keyIDs)
@@ -747,7 +732,7 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		signed, signErr := types.SignTx(
 			types.NewTransaction(
 				nonce, contractAddrs[contractIdx], common.Big1,
-				repackTxGasLimit(cfg.Operation, cfg.KeysPerTx, rounds), gasPrice, calldata,
+				repackTxGasLimit(cfg.Operation, kpt, rounds), gasPrice, calldata,
 			),
 			signer, s.key,
 		)
@@ -1067,77 +1052,6 @@ func TestRepackE2ESetupCrossWorkerEmitsSchedulePerBlock(t *testing.T) {
 	for i, s := range schedules {
 		if s == nil {
 			t.Fatalf("block %d has a nil schedule", i)
-		}
-	}
-}
-
-// TestRepackE2ECalibration sweeps the BatchSize overload factor and TTL across a
-// few representative conflict levels, printing the feeder's operating point (drop
-// rate, gas utilization, txns/block, IBP, txns-fed/block). It calls only
-// newRepackE2ESetup — the operating point is a property of packing, not the
-// executor — so it stays tractable. Gated behind REPACK_CALIBRATE: it is a slow
-// analysis sweep, not an assertion test.
-//
-//	REPACK_CALIBRATE=1 go test -run TestRepackE2ECalibration -v -timeout 30m ./tests/microbench/
-func TestRepackE2ECalibration(t *testing.T) {
-	if os.Getenv("REPACK_CALIBRATE") == "" {
-		t.Skip("set REPACK_CALIBRATE=1 to run the BatchSize/TTL calibration sweep")
-	}
-	const (
-		workers      = 4
-		numContracts = 5000
-		targetBlocks = 8
-		keysPerTx    = 5
-		ttl          = 3
-	)
-	gasLimit := repackPerWorkerGasLimit * uint64(workers)
-	minGas := repackTxGasLimit(ReadWrite, keysPerTx, 1)
-	maxTxnsPerBlock := int(gasLimit / minGas)
-
-	// NumKeys (slots/contract) is the real conflict axis: with NumKeys=1 the
-	// contract IS the conflict unit and Zipf serializes its hot stream (low IBP);
-	// with NumKeys=1000 the slot space dilutes conflict and IBP stays high even at
-	// high Zipf. Sweep NumKeys × Zipf × overload.
-	numKeysVals := []int{1, 1000}
-	zipfs := []float64{0.0, 2.0}          // uniform vs heavy contract skew
-	overloads := []float64{1.0, 1.5, 2.5} // BatchSize as a multiple of one block
-
-	t.Logf("cw_fillsender w%d, rhw rounds=1 keys=%d, NumContracts=%d, TargetBlocks=%d, TTL=%d; maxTxnsPerBlock=%d",
-		workers, keysPerTx, numContracts, targetBlocks, ttl, maxTxnsPerBlock)
-	t.Logf("%-7s %-5s %-5s %-6s | %-7s %-7s %-8s %-6s %-8s",
-		"numkeys", "zipf", "ovld", "bs", "drop%", "util%", "txs/blk", "ibp", "fed/blk")
-	for _, nk := range numKeysVals {
-		for _, zs := range zipfs {
-			for _, ov := range overloads {
-				cfg := repackE2EConfig{
-					PackingPolicy: packingPolicyCrossWorkerFillSender,
-					NumContracts:  numContracts,
-					ZipfS:         zs,
-					NumKeys:       nk,
-					KeysPerTx:     keysPerTx,
-					HashRounds:    1,
-					Operation:     ReadWrite,
-					NumWorkers:    workers,
-					GasLimit:      gasLimit,
-					TargetBlocks:  targetBlocks,
-					TTL:           ttl,
-					BatchSize:     int(ov * float64(maxTxnsPerBlock)),
-				}
-				setup, _ := newRepackE2ESetup(t, cfg, rand.New(rand.NewPCG(42, 0)))
-				var gas uint64
-				for _, blk := range setup.BenchmarkBlocks {
-					gas += blk.GasUsed()
-				}
-				n := float64(len(setup.BenchmarkBlocks))
-				util := 100 * float64(gas) / (n * float64(gasLimit))
-				drop := 0.0
-				if setup.TxnsFed > 0 {
-					drop = 100 * float64(setup.TxnsDropped) / float64(setup.TxnsFed)
-				}
-				t.Logf("%-7d %-5.1f %-5.1f %-6d | %-7.1f %-7.1f %-8.0f %-6.1f %-8.0f",
-					nk, zs, ov, cfg.BatchSize, drop, util,
-					float64(setup.TxnsEmitted)/n, setup.AverageIBP, float64(setup.TxnsFed)/n)
-			}
 		}
 	}
 }

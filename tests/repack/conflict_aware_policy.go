@@ -90,13 +90,16 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	txGasLimit := candidate.Tx.Gas()
 	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
 
-	// Oversized-singleton widening: tracks txGasLimit only so it stays in
-	// lockstep with the block-level header.GasLimit widening builder.go applies
-	// against the same tx.Gas() value. The + validationGasPerTx term leaves room
-	// for V.
+	// Oversized-singleton widening: reserve room for BOTH the execution task
+	// (worst-case reservation txGasLimit) AND the validation task, which sits at
+	// eEnd+1 and spans validationGasPerTx. Reserving only txGasLimit+
+	// validationGasPerTx left no slot for V above an execution that ends near
+	// txGasLimit (vEnd > queueGasLimit below), so such a singleton failed its fit
+	// check on every queue and was deferred to pending forever. Stays in lockstep
+	// with builder.go's block-level header.GasLimit widening (same headroom).
 	queueGasLimit := p.constraints.GasLimit
-	if queueGasLimit < txGasLimit+validationGasPerTx {
-		queueGasLimit = txGasLimit + validationGasPerTx
+	if minSingletonGas := txGasLimit + 1 + validationGasPerTx; queueGasLimit < minSingletonGas {
+		queueGasLimit = minSingletonGas
 	}
 
 	queueIdx, hasConflict, ok := p.pickQueue(candidate)

@@ -173,10 +173,11 @@ func TestConflictAwarePolicyOversizedTxCanFitWithFillerInCurrentBlock(t *testing
 	if out == nil {
 		t.Fatalf("expected one emitted block, got nil")
 	}
-	// 150 (tx.Gas()) + validationGasPerTx (room for the singleton's V), matching
-	// the cross_worker widening — the schedule now emits a V slot per tx.
-	if out.GasLimit != 151 {
-		t.Fatalf("expected first block gas limit 151, got %d", out.GasLimit)
+	// 150 (tx.Gas()) + 1 (eEnd->validateFloor bump) + validationGasPerTx (the
+	// singleton's V slot), matching the cross_worker widening — without the full
+	// headroom the V slot would not fit above an execution ending near tx.Gas().
+	if out.GasLimit != 152 {
+		t.Fatalf("expected first block gas limit 152, got %d", out.GasLimit)
 	}
 	if len(out.Txs) != 2 {
 		t.Fatalf("expected first block to contain filler and oversized tx, got %d txs", len(out.Txs))

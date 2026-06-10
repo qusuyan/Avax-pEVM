@@ -190,16 +190,26 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		return p.deferred(candidate), nil
 	}
 
+	// minSingletonGas is the smallest per-worker budget that can host this
+	// candidate alone. It must fit BOTH the execution task (worst-case
+	// reservation txGasLimit) AND the validation task, which is placed at eEnd+1
+	// (the validateFloor, see below) and spans validationGasPerTx. The old value
+	// (txGasLimit+validationGasPerTx) left no slot for V above an execution that
+	// ends near txGasLimit, so chooseValWorker returned -1 on every worker and an
+	// oversized candidate was deferred to pending forever — never emitted. The
+	// extra +1 is the eEnd->validateFloor commit-boundary bump.
+	minSingletonGas := txGasLimit + 1 + validationGasPerTx
+
 	// Knob C2: defer an oversized singleton when the current block already holds
 	// work, so it gets its own block rather than inflating this block's
 	// capacity denominator across all workers.
-	if p.config.DeferOversizedSingleton && txGasLimit+validationGasPerTx > p.constraints.GasLimit && len(p.placed) > 0 {
+	if p.config.DeferOversizedSingleton && minSingletonGas > p.constraints.GasLimit && len(p.placed) > 0 {
 		return p.deferred(candidate), nil
 	}
 
 	queueGasLimit := p.constraints.GasLimit
-	if queueGasLimit < txGasLimit+validationGasPerTx {
-		queueGasLimit = txGasLimit + validationGasPerTx
+	if queueGasLimit < minSingletonGas {
+		queueGasLimit = minSingletonGas
 	}
 
 	eWorker, eStart, ePrevEnd := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)

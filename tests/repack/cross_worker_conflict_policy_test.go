@@ -1185,8 +1185,8 @@ func TestCrossWorkerIntervalCurrentGasLimitWidens(t *testing.T) {
 	if block == nil {
 		t.Fatalf("expected emitted block")
 	}
-	if block.GasLimit != 151 {
-		t.Fatalf("expected block.GasLimit=151 (widened for oversized singleton), got %d", block.GasLimit)
+	if block.GasLimit != 152 {
+		t.Fatalf("expected block.GasLimit=152 (widened for oversized singleton: 150 exec + eEnd+1 + validation slot), got %d", block.GasLimit)
 	}
 }
 

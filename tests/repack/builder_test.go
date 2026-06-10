@@ -585,7 +585,10 @@ func TestTxnBatchBuilderWidenCurrentBlockGasLimitForLargeTx(t *testing.T) {
 	if len(assembler.limits) == 0 {
 		t.Fatalf("expected gas-limit widening to be recorded")
 	}
-	want := largeGas * policy.workers
+	// The widened per-worker budget reserves room for the execution task plus the
+	// validation task (placed at eEnd+1, spanning validationGasPerTx); see
+	// pushCandidate's minSingletonGas.
+	want := (largeGas + 1 + validationGasPerTx) * policy.workers
 	if got := assembler.limits[len(assembler.limits)-1]; got != want {
 		t.Fatalf("unexpected widened gas limit: got %d, want %d", got, want)
 	}

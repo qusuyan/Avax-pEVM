@@ -161,19 +161,19 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 		}
 	}
 
-	// Mirror SequentialFillPolicy/ConflictAwarePolicy: widen the per-worker
-	// gas limit for oversized singletons so they can land on an empty queue
-	// instead of looping in pending replay. The widening tracks txGasLimit
-	// only so it stays in lockstep with the block-level header.GasLimit
-	// widening that builder.go performs against the same tx.Gas() value:
-	// widening past txGasLimit here would let the policy schedule a task at
-	// a worker-gas position the executor cannot satisfy, because
-	// perWorkerGasAdmission's initialGas (= header.GasLimit) is only widened
-	// by tx.Gas() * NumWorkers and the commit-time check
-	// "tx.Gas() > remainingGas" would then fail.
+	// Mirror SequentialFillPolicy/ConflictAwarePolicy: widen the per-worker gas
+	// limit for oversized singletons so they can land on an empty queue instead of
+	// looping in pending replay. The budget must cover BOTH the execution task
+	// (worst-case reservation txGasLimit) AND the validation task, which is placed
+	// at eEnd+1 (the validateFloor) and spans validationGasPerTx. Reserving only
+	// txGasLimit+validationGasPerTx (the old value) left no slot for V above an
+	// execution that ends near txGasLimit, so chooseValWorker failed on every
+	// worker and the candidate looped in pending forever. This stays in lockstep
+	// with builder.go's block-level header.GasLimit widening, which reserves the
+	// same per-worker headroom (tx.Gas()+1+validationGasPerTx) against tx.Gas().
 	queueGasLimit := p.constraints.GasLimit
-	if queueGasLimit < txGasLimit+validationGasPerTx {
-		queueGasLimit = txGasLimit + validationGasPerTx
+	if minSingletonGas := txGasLimit + 1 + validationGasPerTx; queueGasLimit < minSingletonGas {
+		queueGasLimit = minSingletonGas
 	}
 
 	// Step 1: choose the execution worker. findGap enforces both fit

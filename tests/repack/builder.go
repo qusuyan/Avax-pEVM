@@ -597,7 +597,29 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		}
 		out = append(out, drained...)
 		if !drainedProgress {
-			break
+			// Replay stalled with the current block left open (e.g. the emit-trigger
+			// probe defers a candidate that does not fit the partial block instead of
+			// sealing it). At a lookahead boundary (flushTail=false) we stop and keep
+			// that partial block open for future batches. At end-of-stream we must not
+			// strand pending entries: force-emit the current block to open a fresh one
+			// and retry — a fresh (widened) block always admits a singleton.
+			if !flushTail || b.pending.len() == 0 {
+				break
+			}
+			emitted, err := b.forceEmitCurrentBlock()
+			if err != nil {
+				return nil, err
+			}
+			if emitted == nil {
+				// Pending is non-empty, replay made no progress, and there is no open
+				// current block to flush: the remaining candidate cannot be placed even
+				// in a fresh block. Finish is best-effort, so leave it pending rather
+				// than spinning. (The oversized-singleton widening makes this path
+				// unreachable for size reasons; it remains only as a stall backstop.)
+				break
+			}
+			out = append(out, emitted)
+			continue
 		}
 		if b.pending.len() == 0 && !flushTail {
 			break
@@ -660,8 +682,14 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate) (*EmittedBlock, boo
 	if !result.CandidateIncluded {
 		return nil, false, nil
 	}
-	if b.builder.CurrentBlockGasLimit() < candidate.Tx.Gas() {
-		if err := b.builder.SetCurrentBlockGasLimit(candidate.Tx.Gas() * b.policy.NumWorkers()); err != nil {
+	// Reserve the same per-worker headroom the packing policy widens to for an
+	// oversized singleton (its execution task plus the validation task at eEnd+1);
+	// see the queueGasLimit widening in cross_worker_*_policy.go. Keeping the two
+	// in lockstep ensures the schedule's top validation position never exceeds the
+	// executor's per-worker admission budget (= header.GasLimit / NumWorkers).
+	minSingletonGas := candidate.Tx.Gas() + 1 + validationGasPerTx
+	if b.builder.CurrentBlockGasLimit() < minSingletonGas {
+		if err := b.builder.SetCurrentBlockGasLimit(minSingletonGas * b.policy.NumWorkers()); err != nil {
 			return nil, false, err
 		}
 	}

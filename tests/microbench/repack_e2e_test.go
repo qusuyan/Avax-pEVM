@@ -262,6 +262,71 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 	}
 }
 
+// blockTimingLogEnv is the env var coreth reads (graft/coreth/core/blockchain.go)
+// to write its per-block timing + resource log. Setting it makes coreth sample
+// CPU utilization and cache-disk I/O (via gopsutil, at device granularity) for each
+// inserted block; we point it at a per-cell file and read those numbers back rather
+// than measuring resources ourselves.
+const blockTimingLogEnv = "CORETH_PER_BLOCK_TIMING_LOG_FILE"
+
+// resourceMeans is the mean of coreth's per-block hardware samples over a set of
+// blocks. n==0 means no matching rows were found (file/columns absent), so the
+// caller skips the hardware metrics.
+type resourceMeans struct {
+	n                                      int
+	cpuUtilPct                             float64
+	readMBs, writeMBs, readIOPS, writeIOPS float64
+}
+
+// readBlockTimingLog parses coreth's per-block timing CSV at path and averages its
+// resource columns (cpu_utilization_percent, cache_disk_*_bytes_per_second,
+// cache_disk_*_iops) over the rows whose block_number is in want. A missing file or
+// missing columns yields n==0.
+func readBlockTimingLog(path string, want map[uint64]bool) resourceMeans {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return resourceMeans{}
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		return resourceMeans{}
+	}
+	idx := map[string]int{}
+	for i, name := range strings.Split(lines[0], ",") {
+		idx[name] = i
+	}
+	col := func(fields []string, name string) float64 {
+		i, ok := idx[name]
+		if !ok || i >= len(fields) {
+			return 0
+		}
+		v, _ := strconv.ParseFloat(fields[i], 64)
+		return v
+	}
+	var m resourceMeans
+	for _, line := range lines[1:] {
+		fields := strings.Split(line, ",")
+		if want != nil && !want[uint64(col(fields, "block_number"))] {
+			continue
+		}
+		m.cpuUtilPct += col(fields, "cpu_utilization_percent")
+		m.readMBs += col(fields, "cache_disk_read_bytes_per_second") / 1e6
+		m.writeMBs += col(fields, "cache_disk_write_bytes_per_second") / 1e6
+		m.readIOPS += col(fields, "cache_disk_read_iops")
+		m.writeIOPS += col(fields, "cache_disk_write_iops")
+		m.n++
+	}
+	if m.n > 0 {
+		f := float64(m.n)
+		m.cpuUtilPct /= f
+		m.readMBs /= f
+		m.writeMBs /= f
+		m.readIOPS /= f
+		m.writeIOPS /= f
+	}
+	return m
+}
+
 // runRepackExecution re-executes setup.BenchmarkBlocks under one executor and
 // reports the full coreth statistics. Packing (the expensive, executor-independent
 // step) is done once by the caller and passed in via setup/schedules, so the same
@@ -301,12 +366,33 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 	// fill blocks — e.g. conflicts forcing transactions onto separate blocks.
 	numBenchmarkBlocks := len(setup.BenchmarkBlocks)
 	var totalBenchmarkGas uint64
+	benchBlockNums := make(map[uint64]bool, len(setup.BenchmarkBlocks))
 	for _, blk := range setup.BenchmarkBlocks {
 		totalBenchmarkGas += blk.GasUsed()
+		benchBlockNums[blk.NumberU64()] = true
 	}
+
+	// Enable coreth's per-block timing/resource log for the duration of this run,
+	// restoring whatever was set before so other tests in the binary are unaffected.
+	prevEnv, hadEnv := os.LookupEnv(blockTimingLogEnv)
+	defer func() {
+		if hadEnv {
+			os.Setenv(blockTimingLogEnv, prevEnv)
+		} else {
+			os.Unsetenv(blockTimingLogEnv)
+		}
+	}()
 
 	for i := 0; i < b.N; i++ {
 		chainDataDir := setup.ChainDataDir(i)
+		// Fresh per-(executor,iteration) log file; coreth truncates it on open and
+		// flushes on chain.Stop(). execType "" is the native serial executor.
+		execTag := execType
+		if execTag == "" {
+			execTag = "serial"
+		}
+		timingLog := filepath.Join(setup.TempBase, fmt.Sprintf("blocktiming-%s-%d.csv", execTag, i))
+		os.Setenv(blockTimingLogEnv, timingLog)
 		chain, err := core.NewBlockChain(
 			rawdb.NewMemoryDatabase(), setup.NewCacheConfig(i), setup.Gspec,
 			dummy.NewCoinbaseFaker(), vmCfg, common.Hash{}, false,
@@ -400,6 +486,18 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 			b.ReportMetric(reexecutionGasRatio/float64(reexec), "reexecutionGasRatio")
 		}
 		chain.Stop()
+		// chain.Stop() flushes/closes coreth's per-block timing log. Average its
+		// gopsutil-sampled CPU and cache-disk numbers over the benchmark blocks (the
+		// deploy blocks share the file but are filtered out by block number). These
+		// are coreth's own resource numbers (blockchain.go), not measured here.
+		if res := readBlockTimingLog(timingLog, benchBlockNums); res.n > 0 {
+			b.ReportMetric(res.cpuUtilPct, "cpuUtilPct")
+			b.ReportMetric(res.readMBs, "diskReadMBs")
+			b.ReportMetric(res.writeMBs, "diskWriteMBs")
+			b.ReportMetric(res.readIOPS, "diskReadIOPS")
+			b.ReportMetric(res.writeIOPS, "diskWriteIOPS")
+		}
+		os.Remove(timingLog)
 		if chainDataDir != "" {
 			if err := os.RemoveAll(chainDataDir); err != nil {
 				b.Fatalf("RemoveAll chain data dir iter %d: %v", i, err)

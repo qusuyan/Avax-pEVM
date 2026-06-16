@@ -63,6 +63,18 @@ type Setup struct {
 	AggregateIBP    float64
 	MaxLongestChain int
 
+	// Gas- and time-weighted IBP: the same RAW dependency structure, but the
+	// "longest chain" maximizes summed scheduler gas / per-tx execution nanos
+	// instead of hop count (so the maximizing chain differs from the unweighted
+	// one). These expose detail the unweighted IBP hides — e.g. whether the
+	// parallelizable txns are the cheap ones. Average* is the per-block mean;
+	// Aggregate* weights by block totals (sum of block weights / sum of block
+	// critical-path weights).
+	AverageIBPGas    float64
+	AggregateIBPGas  float64
+	AverageIBPTime   float64
+	AggregateIBPTime float64
+
 	// Transaction accounting for the steady-state (TTL-drop) feeder, reported as
 	// diagnostics. TxnsFed is the total generated/offered; TxnsEmitted is the total
 	// placed into the emitted benchmark blocks; TxnsDropped is the exact number of

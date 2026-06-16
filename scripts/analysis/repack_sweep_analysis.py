@@ -2,7 +2,7 @@
 """Sweep-plot analysis for the repack microbenchmark CSV (repack_zipf_sweep.csv,
 produced by parse_repack_sweep.py from BenchmarkRepackEndToEndMicrobench output).
 
-It renders two sweeps x two comparison sets x six metrics = 24 plots:
+It renders two sweeps x two comparison sets x eight metrics = 32 plots:
 
 Sweeps
   workers_sweep_zipf1.5 : x = worker count {1,2,4,6,8}, zipf fixed at 1.5
@@ -17,7 +17,12 @@ Metrics (one plot each)
   txnsPerSecExec, MgasPerSecExec, cpuUtilPct,
   diskMBs   (= diskReadMBs   + diskWriteMBs,   aggregated read+write),
   diskIOPS  (= diskReadIOPS  + diskWriteIOPS,  aggregated read+write),
-  ibpAvg
+  ibpAvg, ibpGasAvg, ibpTimeAvg
+    ibpAvg     = tx count / longest RAW dependency chain (unweighted hops).
+    ibpGasAvg  = total block gas / gas along the max-gas dependency chain.
+    ibpTimeAvg = total block exec time / time along the max-time dependency chain.
+    The three "longest chains" differ because the per-node weight differs; the gas
+    and time variants reveal whether the parallelizable txns are the cheap ones.
 
 serial is single-threaded, so it ignores the worker axis: in the workers sweep it
 is drawn as a flat reference at its w=1 value; in the zipf sweep it is taken from
@@ -107,6 +112,8 @@ METRICS = [
     ("diskMBs", ("diskReadMBs", "diskWriteMBs"), "disk MB/s (read+write)"),
     ("diskIOPS", ("diskReadIOPS", "diskWriteIOPS"), "disk IOPS (read+write)"),
     ("ibpAvg", "ibpAvg", "intra-block parallelism (avg)"),
+    ("ibpGasAvg", "ibpGasAvg", "IBP weighted by consumed gas (avg)"),
+    ("ibpTimeAvg", "ibpTimeAvg", "IBP weighted by exec time (avg)"),
 ]
 HARDWARE_KEYS = {"cpuUtilPct", "diskMBs", "diskIOPS"}
 

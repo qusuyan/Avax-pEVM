@@ -2,6 +2,7 @@ package repack
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -53,7 +54,11 @@ func (e *Executor) ObserveCandidate(
 	}
 	txState := parallel.NewDeltaTxnState(blockState, tx.Hash(), int(sequence), 0, parallel.ERROR_VERSION)
 	preStipendCount := evm.ValueTransferCallStipendCount()
+	// Time the isolated execution: an executor-independent per-tx cost used as the
+	// weight for the time-weighted longest dependency chain.
+	execStart := time.Now()
 	receipt, err := e.execute(uint(txIndex), evm, header, txState, usedGas, tx, signer)
+	execNanos := time.Since(execStart).Nanoseconds()
 	if err != nil {
 		return Candidate{}, fmt.Errorf("execute tx %s for metadata: %w", tx.Hash(), err)
 	}
@@ -69,7 +74,7 @@ func (e *Executor) ObserveCandidate(
 	schedulerGas := receipt.GasUsed + ethparams.CallStipend*stipendCount
 	return Candidate{
 		Tx:       tx,
-		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet())},
+		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet()), ExecNanos: execNanos},
 		BatchID:  batchID,
 		Sequence: sequence,
 		Sender:   sender,

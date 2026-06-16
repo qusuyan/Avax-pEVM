@@ -454,6 +454,14 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 			b.ReportMetric(setup.AverageIBP, "ibpAvg")
 			b.ReportMetric(setup.AggregateIBP, "ibpAgg")
 			b.ReportMetric(float64(setup.MaxLongestChain), "maxDepChain")
+			// Gas- and time-weighted IBP: the same RAW chain weighted by consumed
+			// gas / per-tx execution time (longest chain maximizes summed weight, so
+			// it differs from the unweighted one). Reveals whether the parallel work
+			// is the cheap work. Also a packing property, constant across iterations.
+			b.ReportMetric(setup.AverageIBPGas, "ibpGasAvg")
+			b.ReportMetric(setup.AggregateIBPGas, "ibpGasAgg")
+			b.ReportMetric(setup.AverageIBPTime, "ibpTimeAvg")
+			b.ReportMetric(setup.AggregateIBPTime, "ibpTimeAgg")
 			// Feeder diagnostics (constant across iterations): txns dropped by TTL
 			// over txns fed, accumulated across the whole feed. The first few batches
 			// (before pending ages to TTL) have no drops, so this slightly
@@ -846,9 +854,14 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		benchmarkBlocks []*types.Block
 		schedules       []*blockexecutor.Schedule
 		// Per-emitted-block IBP inputs, kept so the reported aggregates can be
-		// computed after the overshoot trim.
-		blockTxCounts []int
-		blockChains   []int
+		// computed after the overshoot trim. The *Gas/*Time slices carry the
+		// weighted critical paths and block weight totals for the weighted IBPs.
+		blockTxCounts  []int
+		blockChains    []int
+		blockGasChains []uint64
+		blockTimeChain []int64
+		blockTotalGas  []uint64
+		blockTotalTime []int64
 	)
 	requireSchedule := cfg.PackingPolicy == packingPolicyCrossWorkerFillSender
 	collect := func(emitted []*repack.EmittedBlock) {
@@ -857,19 +870,39 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 				tb.Fatalf("policy %q emitted block %d without a schedule", cfg.PackingPolicy, eb.Block.NumberU64())
 			}
 			txCount, chain := 0, 0
+			var gasChain, totalGas uint64
+			var timeChain, totalTime int64
 			if eb.Packed != nil {
 				txCount = len(eb.Packed.Txs)
 				chain = eb.Packed.LongestChain
+				gasChain = eb.Packed.LongestGasChain
+				timeChain = eb.Packed.LongestTimeChain
+				// Block weight totals (numerators): summing is order-independent, so
+				// it is done here over the placed txs rather than in the policy.
+				for _, t := range eb.Packed.Txs {
+					totalGas += t.Candidate.Metadata.EffectiveGas(t.Candidate.Tx.Gas())
+					totalTime += t.Candidate.Metadata.ExecNanos
+				}
 			}
 			ibp := 0.0
 			if chain > 0 {
 				ibp = float64(txCount) / float64(chain)
+			}
+			ibpGas := 0.0
+			if gasChain > 0 {
+				ibpGas = float64(totalGas) / float64(gasChain)
+			}
+			ibpTime := 0.0
+			if timeChain > 0 {
+				ibpTime = float64(totalTime) / float64(timeChain)
 			}
 			// Stream every emitted block's IBP to CSV (the measured set, plus a
 			// possible one-block overshoot that the trim below discards).
 			if ibpCSV != nil {
 				rec := repack.IBPRecord{
 					Index: len(benchmarkBlocks), Height: eb.Block.NumberU64(), TxCount: txCount, LongestChain: chain, IBP: ibp,
+					TotalGas: totalGas, LongestGasChain: gasChain, IBPGas: ibpGas,
+					TotalTimeNanos: totalTime, LongestTimeChain: timeChain, IBPTime: ibpTime,
 				}
 				if err := ibpCSV.Write(rec); err != nil {
 					tb.Fatalf("write ibp csv row: %v", err)
@@ -879,6 +912,10 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 			schedules = append(schedules, eb.Schedule)
 			blockTxCounts = append(blockTxCounts, txCount)
 			blockChains = append(blockChains, chain)
+			blockGasChains = append(blockGasChains, gasChain)
+			blockTimeChain = append(blockTimeChain, timeChain)
+			blockTotalGas = append(blockTotalGas, totalGas)
+			blockTotalTime = append(blockTotalTime, totalTime)
 		}
 	}
 
@@ -917,12 +954,21 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		schedules = schedules[:target]
 		blockTxCounts = blockTxCounts[:target]
 		blockChains = blockChains[:target]
+		blockGasChains = blockGasChains[:target]
+		blockTimeChain = blockTimeChain[:target]
+		blockTotalGas = blockTotalGas[:target]
+		blockTotalTime = blockTotalTime[:target]
 	}
 
 	var (
 		ibpSum                 float64
 		ibpTotalTx, ibpChainSm int
 		ibpMaxChain            int
+		// Weighted IBP accumulators: per-block-mean sums and aggregate numerators/
+		// denominators (block weight totals over block critical-path weights).
+		ibpGasSum, ibpTimeSum    float64
+		gasTotalAll, gasChainAll uint64
+		timeTotalAll, timeChnAll int64
 	)
 	for i := range benchmarkBlocks {
 		txCount, chain := blockTxCounts[i], blockChains[i]
@@ -934,28 +980,55 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		if chain > ibpMaxChain {
 			ibpMaxChain = chain
 		}
+		if blockGasChains[i] > 0 {
+			ibpGasSum += float64(blockTotalGas[i]) / float64(blockGasChains[i])
+		}
+		if blockTimeChain[i] > 0 {
+			ibpTimeSum += float64(blockTotalTime[i]) / float64(blockTimeChain[i])
+		}
+		gasTotalAll += blockTotalGas[i]
+		gasChainAll += blockGasChains[i]
+		timeTotalAll += blockTotalTime[i]
+		timeChnAll += blockTimeChain[i]
 	}
+	nBlocks := float64(len(benchmarkBlocks))
 	averageIBP := 0.0
 	if len(benchmarkBlocks) > 0 {
-		averageIBP = ibpSum / float64(len(benchmarkBlocks))
+		averageIBP = ibpSum / nBlocks
 	}
 	aggregateIBP := 0.0
 	if ibpChainSm > 0 {
 		aggregateIBP = float64(ibpTotalTx) / float64(ibpChainSm)
 	}
+	averageIBPGas, averageIBPTime := 0.0, 0.0
+	if len(benchmarkBlocks) > 0 {
+		averageIBPGas = ibpGasSum / nBlocks
+		averageIBPTime = ibpTimeSum / nBlocks
+	}
+	aggregateIBPGas, aggregateIBPTime := 0.0, 0.0
+	if gasChainAll > 0 {
+		aggregateIBPGas = float64(gasTotalAll) / float64(gasChainAll)
+	}
+	if timeChnAll > 0 {
+		aggregateIBPTime = float64(timeTotalAll) / float64(timeChnAll)
+	}
 
 	return &Setup{
-		Gspec:           gspec,
-		StateScheme:     cfg.StateScheme,
-		TempBase:        tb.TempDir(),
-		DeployBlocks:    deployBlocks,
-		BenchmarkBlocks: benchmarkBlocks,
-		AverageIBP:      averageIBP,
-		AggregateIBP:    aggregateIBP,
-		MaxLongestChain: ibpMaxChain,
-		TxnsFed:         txnsFed,
-		TxnsEmitted:     countRepackE2ETransactions(benchmarkBlocks),
-		TxnsDropped:     txnsDropped,
+		Gspec:            gspec,
+		StateScheme:      cfg.StateScheme,
+		TempBase:         tb.TempDir(),
+		DeployBlocks:     deployBlocks,
+		BenchmarkBlocks:  benchmarkBlocks,
+		AverageIBP:       averageIBP,
+		AggregateIBP:     aggregateIBP,
+		MaxLongestChain:  ibpMaxChain,
+		AverageIBPGas:    averageIBPGas,
+		AggregateIBPGas:  aggregateIBPGas,
+		AverageIBPTime:   averageIBPTime,
+		AggregateIBPTime: aggregateIBPTime,
+		TxnsFed:          txnsFed,
+		TxnsEmitted:      countRepackE2ETransactions(benchmarkBlocks),
+		TxnsDropped:      txnsDropped,
 	}, schedules
 }
 

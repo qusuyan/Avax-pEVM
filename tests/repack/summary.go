@@ -45,6 +45,16 @@ type IBPRecord struct {
 	TxCount      int     `json:"tx_count"`
 	LongestChain int     `json:"longest_chain"`
 	IBP          float64 `json:"ibp"`
+	// Gas- and time-weighted variants of the same block: the RAW critical path
+	// weighted by consumed gas / per-tx execution nanos. The maximizing chain
+	// differs from LongestChain, so IBPGas/IBPTime expose whether the parallelizable
+	// txns are the cheap ones. Zero when the policy did not compute the weights.
+	TotalGas         uint64  `json:"total_gas"`
+	LongestGasChain  uint64  `json:"longest_gas_chain"`
+	IBPGas           float64 `json:"ibp_gas"`
+	TotalTimeNanos   int64   `json:"total_time_ns"`
+	LongestTimeChain int64   `json:"longest_time_chain"`
+	IBPTime          float64 `json:"ibp_time"`
 }
 
 // SummaryBuilder incrementally aggregates source-chain and packed-block metrics.
@@ -88,9 +98,11 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 // rule and would otherwise dominate the denominator).
 func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block) error {
 	var packedGasUsed uint64
+	var packedTimeNanos int64
 	for _, packedTx := range packed.Txs {
 		tx := packedTx.Candidate.Tx
 		packedGasUsed += packedTx.Candidate.Metadata.EffectiveGas(tx.Gas())
+		packedTimeNanos += packedTx.Candidate.Metadata.ExecNanos
 	}
 	paddingGas := packed.PaddingGas(b.summary.Constraints.GasLimit)
 	utilizationGasUsed := packedGasUsed
@@ -104,6 +116,14 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	ibp := 0.0
 	if longestChain > 0 {
 		ibp = float64(txCount) / float64(longestChain)
+	}
+	ibpGas := 0.0
+	if packed.LongestGasChain > 0 {
+		ibpGas = float64(packedGasUsed) / float64(packed.LongestGasChain)
+	}
+	ibpTime := 0.0
+	if packed.LongestTimeChain > 0 {
+		ibpTime = float64(packedTimeNanos) / float64(packed.LongestTimeChain)
 	}
 
 	// Index is the 0-based emission order; PackedBlockCount is the count after
@@ -128,11 +148,17 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	// Stream this block's IBP record out as it is emitted, rather than buffering.
 	if b.ibp != nil {
 		return b.ibp.Write(IBPRecord{
-			Index:        index,
-			Height:       packed.Height,
-			TxCount:      txCount,
-			LongestChain: longestChain,
-			IBP:          ibp,
+			Index:            index,
+			Height:           packed.Height,
+			TxCount:          txCount,
+			LongestChain:     longestChain,
+			IBP:              ibp,
+			TotalGas:         packedGasUsed,
+			LongestGasChain:  packed.LongestGasChain,
+			IBPGas:           ibpGas,
+			TotalTimeNanos:   packedTimeNanos,
+			LongestTimeChain: packed.LongestTimeChain,
+			IBPTime:          ibpTime,
 		})
 	}
 	return nil
@@ -167,7 +193,11 @@ func NewIBPCSVWriter(path string) (*IBPCSVWriter, error) {
 		return nil, fmt.Errorf("create ibp csv %q: %w", path, err)
 	}
 	w := csv.NewWriter(f)
-	if err := w.Write([]string{"block_index", "height", "tx_count", "longest_chain", "ibp"}); err != nil {
+	if err := w.Write([]string{
+		"block_index", "height", "tx_count", "longest_chain", "ibp",
+		"total_gas", "longest_gas_chain", "ibp_gas",
+		"total_time_ns", "longest_time_chain", "ibp_time",
+	}); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write ibp csv header: %w", err)
 	}
@@ -182,6 +212,12 @@ func (c *IBPCSVWriter) Write(r IBPRecord) error {
 		strconv.Itoa(r.TxCount),
 		strconv.Itoa(r.LongestChain),
 		strconv.FormatFloat(r.IBP, 'f', 4, 64),
+		strconv.FormatUint(r.TotalGas, 10),
+		strconv.FormatUint(r.LongestGasChain, 10),
+		strconv.FormatFloat(r.IBPGas, 'f', 4, 64),
+		strconv.FormatInt(r.TotalTimeNanos, 10),
+		strconv.FormatInt(r.LongestTimeChain, 10),
+		strconv.FormatFloat(r.IBPTime, 'f', 4, 64),
 	})
 }
 

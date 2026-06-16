@@ -64,6 +64,7 @@ row per cell). Grouped by what coreth reports:
 
 **Packing properties (constant across executors sharing a packing)**
 - `ibpAvg`, `ibpAgg`, `maxDepChain` — intra-block parallelism (tx count / longest RAW chain) and the longest chain.
+- `ibpGasAvg`/`ibpGasAgg`, `ibpTimeAvg`/`ibpTimeAgg` — IBP with the longest chain weighted by consumed gas (block gas / max-gas chain) and by per-tx execution time (block exec time / max-time chain). The three maximizing chains differ; the gas/time variants expose whether the parallelizable txns are the cheap ones. Per-tx exec time is the executor-independent isolated execution recorded at pack time (`TxMetadata.ExecNanos`).
 - `blocks`, `txsPerBlock`, `blockGasUtilPct` — emitted-block counts and gas fill vs the per-block budget.
 - `txnsFed`, `txnsDropped`, `dropRatePct` — TTL-drop feeder diagnostics.
 

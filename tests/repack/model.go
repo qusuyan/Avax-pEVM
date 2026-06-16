@@ -50,6 +50,11 @@ type TxMetadata struct {
 	GasUsed  uint64
 	ReadSet  AccessSet
 	WriteSet AccessSet
+	// ExecNanos is the wall time to execute this transaction once in isolation
+	// during metadata capture (Executor.ObserveCandidate). It is an executor-
+	// independent per-tx cost used to weight the time-weighted longest chain. 0
+	// when the candidate was not produced by executing the tx (e.g. offline replay).
+	ExecNanos int64
 }
 
 // EffectiveGas returns the gas value used for packing decisions.
@@ -104,6 +109,14 @@ type PackedBlock struct {
 	// lastWriterDepth map) rather than in a post-hoc pass. 0 means not computed
 	// (e.g. policies/harnesses that do not track it).
 	LongestChain int
+	// LongestGasChain / LongestTimeChain are the same RAW critical path weighted by
+	// per-tx scheduler gas (Metadata.EffectiveGas) and per-tx execution time
+	// (Metadata.ExecNanos): the maximum, over all dependency chains, of the summed
+	// weight along the chain. Because the weights differ, the maximizing chain
+	// differs from LongestChain and from each other. Computed by the policy in the
+	// same pass as LongestChain; 0 when not computed.
+	LongestGasChain  uint64
+	LongestTimeChain int64
 }
 
 // Transactions returns the ordered transaction list for replay or chain building.

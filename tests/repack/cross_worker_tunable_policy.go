@@ -125,6 +125,14 @@ type CrossWorkerTunablePolicy struct {
 	// RAW-depends on, so the latest writer seen is the predecessor — no sort.)
 	priorWriteDepth map[string]int
 	blockMaxDepth   int
+	// priorWriteGas / priorWriteTime mirror priorWriteDepth for the gas- and
+	// time-weighted critical paths: the summed scheduler gas / execution nanos of
+	// the latest writer of each key. blockMaxGasDepth / blockMaxTimeDepth are the
+	// running maxima, stamped onto PackedBlock.LongestGasChain/LongestTimeChain.
+	priorWriteGas     map[string]uint64
+	priorWriteTime    map[string]int64
+	blockMaxGasDepth  uint64
+	blockMaxTimeDepth int64
 	// deferredRead / deferredWrite accumulate the access sets of candidates the
 	// emit-trigger probe deferred to keep the current block open. Any later
 	// candidate conflicting with this union must also defer, so source order is
@@ -165,6 +173,8 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 
 	var execFloor, validateFloor uint64
 	depth := 1 // RAW dependency depth: 1 + max depth of the latest writer of any key read
+	var predGas uint64
+	var predTime int64
 	for k := range candidate.Metadata.ReadSet {
 		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
 			execFloor = v + 2
@@ -172,7 +182,17 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		if d := p.priorWriteDepth[k]; d+1 > depth {
 			depth = d + 1
 		}
+		// Gas/time chains follow the same RAW edges but sum weights; each picks its
+		// own max-weight predecessor independently of the hop-count depth.
+		if g := p.priorWriteGas[k]; g > predGas {
+			predGas = g
+		}
+		if t := p.priorWriteTime[k]; t > predTime {
+			predTime = t
+		}
 	}
+	gasDepth := predGas + txGasUsed
+	timeDepth := predTime + candidate.Metadata.ExecNanos
 	for k := range candidate.Metadata.WriteSet {
 		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
 			validateFloor = v + 2
@@ -247,7 +267,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		Validate:  Placement{WorkerID: vWorker, StartGas: vStart, EndGas: vEnd},
 	}
 	p.insertPlaced(packed)
-	p.indexPlaced(candidate.Metadata, vStart, depth)
+	p.indexPlaced(candidate.Metadata, vStart, depth, gasDepth, timeDepth)
 	if queueGasLimit > p.currentGasLimit {
 		p.currentGasLimit = queueGasLimit
 	}
@@ -365,11 +385,13 @@ func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLi
 	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
 }
 
-func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64, depth int) {
+func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64, depth int, gasDepth uint64, timeDepth int64) {
 	for k := range meta.WriteSet {
 		if cur, ok := p.priorWriteV[k]; !ok || valStart > cur {
 			p.priorWriteV[k] = valStart
 			p.priorWriteDepth[k] = depth // depth of the new latest writer of k
+			p.priorWriteGas[k] = gasDepth
+			p.priorWriteTime[k] = timeDepth
 		}
 	}
 	for k := range meta.ReadSet {
@@ -379,6 +401,12 @@ func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64,
 	}
 	if depth > p.blockMaxDepth {
 		p.blockMaxDepth = depth
+	}
+	if gasDepth > p.blockMaxGasDepth {
+		p.blockMaxGasDepth = gasDepth
+	}
+	if timeDepth > p.blockMaxTimeDepth {
+		p.blockMaxTimeDepth = timeDepth
 	}
 }
 
@@ -485,10 +513,12 @@ func (p *CrossWorkerTunablePolicy) flush() (*PackedBlock, *blockexecutor.Schedul
 		gasLimit = p.currentGasLimit
 	}
 	block := PackedBlock{
-		GasLimit:     gasLimit,
-		Txs:          make([]PackedTx, len(p.placed)),
-		QueueGasUsed: make([]uint64, p.constraints.Workers),
-		LongestChain: p.blockMaxDepth,
+		GasLimit:         gasLimit,
+		Txs:              make([]PackedTx, len(p.placed)),
+		QueueGasUsed:     make([]uint64, p.constraints.Workers),
+		LongestChain:     p.blockMaxDepth,
+		LongestGasChain:  p.blockMaxGasDepth,
+		LongestTimeChain: p.blockMaxTimeDepth,
 	}
 	copy(block.Txs, p.placed)
 	block.SortByValidatePosition()
@@ -511,6 +541,10 @@ func (p *CrossWorkerTunablePolicy) resetCurrent() {
 	p.priorReadV = make(map[string]uint64)
 	p.priorWriteDepth = make(map[string]int)
 	p.blockMaxDepth = 0
+	p.priorWriteGas = make(map[string]uint64)
+	p.priorWriteTime = make(map[string]int64)
+	p.blockMaxGasDepth = 0
+	p.blockMaxTimeDepth = 0
 	p.deferredRead = make(AccessSet)
 	p.deferredWrite = make(AccessSet)
 	p.deferredSenders = make(map[common.Address]struct{})

@@ -38,6 +38,18 @@ type RunResult struct {
 	ReadSetValidationGasRatios []float64
 	ReexecutionGasRatios       []float64
 	WriteSetCommitGasRatios    []float64
+	// TotalWorkerRunTime is the summed wall-clock lifetime of all worker
+	// goroutines for this block (sum over workers of goroutine exit - entry).
+	// Populated by every multi-worker executor; zero for the single-goroutine
+	// sequential executor.
+	TotalWorkerRunTime time.Duration
+	// TotalSpinWaitTime is the summed time workers spent in scheduler wait
+	// loops (the runtime.Gosched() busy-wait that blocks a worker until it is
+	// eligible to take the next task). Only populated by the deterministic and
+	// deterministic-prebuilt executors; zero elsewhere. By construction
+	// TotalSpinWaitTime <= TotalWorkerRunTime, so TotalWorkerRunTime -
+	// TotalSpinWaitTime is the time workers spent doing useful work.
+	TotalSpinWaitTime time.Duration
 }
 
 type Executor interface {

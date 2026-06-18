@@ -208,6 +208,33 @@ func TestPrebuiltScheduleMultiWorkerSmoke(t *testing.T) {
 	}
 }
 
+func TestPrebuiltScheduleRecordsWorkerRunAndSpinWaitMetrics(t *testing.T) {
+	recorder := newRuntimeRecorder(nil)
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
+	}}
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	res, err := ex.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.TotalWorkerRunTime <= 0 {
+		t.Fatalf("expected positive total worker run time, got %v", res.TotalWorkerRunTime)
+	}
+	if res.TotalSpinWaitTime < 0 {
+		t.Fatalf("spin-wait time must be non-negative, got %v", res.TotalSpinWaitTime)
+	}
+	// Spin-waiting happens inside the Rule 2 / Rule 3 wait loops, which run
+	// within each worker's lifetime, so it can never exceed total run time.
+	if res.TotalSpinWaitTime > res.TotalWorkerRunTime {
+		t.Fatalf("spin-wait %v exceeds total worker run time %v", res.TotalSpinWaitTime, res.TotalWorkerRunTime)
+	}
+}
+
 // ---------- Rule 3 tests ----------
 
 func TestPrebuiltScheduleRule3RuntimePredecessorFinishedLate(t *testing.T) {

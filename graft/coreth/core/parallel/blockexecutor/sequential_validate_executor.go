@@ -82,6 +82,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 		runErr               atomic.Pointer[error]
 		stop                 atomic.Bool
 		wg                   sync.WaitGroup
+		totalWorkerNanos     atomic.Int64
 	)
 
 	receipts := make(types.Receipts, txCount)
@@ -98,7 +99,9 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 	}
 
 	worker := func(workerID int) {
+		workerStart := time.Now()
 		defer wg.Done()
+		defer func() { totalWorkerNanos.Add(int64(time.Since(workerStart))) }()
 		workerCtx := WithWorkerID(ctx, workerID)
 		for {
 			if stop.Load() {
@@ -222,6 +225,7 @@ func (e *SequentialValidateExecutor) Run(ctx context.Context) (RunResult, error)
 		ReexecutionTimes:    reexecutionTimes,
 		ReexecCounts:        reexecCounts,
 		LastExecutionTimes:  lastExecTimes,
+		TotalWorkerRunTime:  time.Duration(totalWorkerNanos.Load()),
 	}, nil
 }
 

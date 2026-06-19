@@ -134,17 +134,40 @@ const (
 // worker counts used by BenchmarkParallelEVM in benchmark_test.go.
 var repackWorkerCounts = []int{1, 2, 4, 6, 8}
 
-// repackPerWorkerGasLimit is the per-worker gas budget held fixed across the
-// worker sweep. Each case's genesis/block gas limit is this value times the
-// worker count (set in BenchmarkRepackEndToEndMicrobench), so the per-worker lane budget stays
-// constant as workers scale instead of shrinking out of a fixed block total.
-// This makes the two packings emit blocks of identical total size at every
-// worker count: cross_worker gives each of its w lanes exactly this budget
-// (newRepackE2EPolicy divides the block total back down by w), and
-// sequential_fill gives its single queue w× this budget. Set to ~one realistic
-// block of gas per lane, so block totals are 20M×workers (20M at w1 up to 160M
-// at w8).
+// repackPerWorkerGasLimit is the per-worker (single-lane) gas budget, held fixed across
+// the worker sweep and stored directly in repackE2EConfig.GasLimit. The genesis/block
+// gas limit is this value times the worker count (blockGasLimit), so the per-worker lane
+// budget stays constant as workers scale instead of shrinking out of a fixed block
+// total. This makes the two packings emit blocks of identical total size at every worker
+// count: cross_worker gives each of its w lanes exactly this budget, and sequential_fill
+// gives its single queue w× this budget. Set to ~one realistic block of gas per lane, so
+// block totals are 20M×workers (20M at w1 up to 160M at w8). Because the mempool base is
+// derived from this per-worker budget (not the block total), the candidate-pool size is
+// independent of the worker count and controlled purely by MempoolScale.
 const repackPerWorkerGasLimit = 20_000_000
+
+// repackExecSpec names a parallel executor (legend label + executor type) replayed
+// over a packed block sequence.
+type repackExecSpec struct{ name, typ string }
+
+// repackParallelExecutors lists the parallel executors replayed per packing: every
+// executor on cross_worker (incl. the schedule-consuming deterministic-prebuilt) and
+// all but deterministic-prebuilt on sequential_fill (which emits no schedule).
+func repackParallelExecutors() map[string][]repackExecSpec {
+	return map[string][]repackExecSpec{
+		packingPolicySequentialFill: {
+			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
+			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
+			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+		},
+		packingPolicyCrossWorkerFillSender: {
+			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
+			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
+			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
+		},
+	}
+}
 
 type repackE2EConfig struct {
 	NumContracts int
@@ -160,17 +183,28 @@ type repackE2EConfig struct {
 	//
 	// TargetBlocks: number of measured blocks.
 	// TTL: pending lifetime in batches.
-	// BatchSize: transactions offered per window (the offered-load knob). When 0,
-	//   it is derived as an overload of one block's capacity so TTL bites.
+	// BatchSize: transactions offered per window (the offered-load knob), i.e. the
+	//   mempool / candidate pool a block is packed from. When 0, it is derived as
+	//   MempoolScale × one per-worker lane's capacity (so TTL bites and the pool
+	//   overloads). This base is independent of the worker count.
+	// MempoolScale: mempool size as a multiple of one per-worker lane's capacity
+	//   (gasLimit/minGasPerTx, with gasLimit the per-worker budget — NOT scaled by
+	//   workers). Only used when BatchSize == 0; 0 falls back to defaultMempoolScale.
 	TargetBlocks int
 	TTL          int
 	BatchSize    int
+	MempoolScale float64
 	Operation    OperationType
 	NumWorkers   int
 	ExecutorType string
 	TxnStateType string
 	StateScheme  string
-	GasLimit     uint64
+	// GasLimit is the PER-WORKER (single-lane) gas budget. The genesis/block gas limit
+	// is this times the worker count (blockGasLimit): sequential_fill's single queue
+	// gets the whole block (GasLimit × workers), and each cross_worker lane gets exactly
+	// GasLimit. 0 defaults to defaultGasLimit. Keeping the per-worker budget here (rather
+	// than the scaled block total) lets the mempool base stay worker-count-independent.
+	GasLimit uint64
 	// PackingPolicy selects the repack policy used to build the chain:
 	// "sequential_fill" (single-worker baseline packing, no schedule) or
 	// "cross_worker" (conflict-aware cross-worker packing that emits a
@@ -178,11 +212,46 @@ type repackE2EConfig struct {
 	PackingPolicy string
 }
 
+// gasLimit is the per-worker (single-lane) gas budget; see the GasLimit field.
 func (c repackE2EConfig) gasLimit() uint64 {
 	if c.GasLimit == 0 {
 		return defaultGasLimit
 	}
 	return c.GasLimit
+}
+
+// workerCount is NumWorkers clamped to >= 1 (serial / single-lane packing uses 1).
+func (c repackE2EConfig) workerCount() uint64 {
+	if c.NumWorkers <= 0 {
+		return 1
+	}
+	return uint64(c.NumWorkers)
+}
+
+// blockGasLimit is the whole block's gas budget = per-worker budget × worker count.
+func (c repackE2EConfig) blockGasLimit() uint64 {
+	return c.gasLimit() * c.workerCount()
+}
+
+// defaultMempoolScale is the mempool / candidate-pool size as a multiple of one
+// per-worker lane's capacity (per-worker gas budget / minGasPerTx — independent of the
+// worker count) when neither BatchSize nor MempoolScale is set. A larger pool gives the
+// packing policy more (mostly non-conflicting) candidates per block to choose from.
+const defaultMempoolScale = 8.0
+
+// mempoolScale returns the candidate-pool multiple used to derive BatchSize when it
+// is not set explicitly. Precedence: cfg.MempoolScale, then the REPACK_OVERLOAD env
+// override, then defaultMempoolScale.
+func (c repackE2EConfig) mempoolScale() float64 {
+	if c.MempoolScale > 0 {
+		return c.MempoolScale
+	}
+	if f := os.Getenv("REPACK_OVERLOAD"); f != "" {
+		if v, err := strconv.ParseFloat(f, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return defaultMempoolScale
 }
 
 // BenchmarkRepackEndToEndMicrobench packs each block sequence once per
@@ -194,7 +263,7 @@ func (c repackE2EConfig) gasLimit() uint64 {
 // NumContracts=10000, NumKeys=1 (the contract is the conflict unit, so Zipf sets
 // the conflict rate), KeysPerTx mean 20 and HashRounds mean 50 — each drawn per-tx
 // from a geometric distribution — DeltaTxnState, Firewood, TargetBlocks=20, TTL=3,
-// default 1.5× overload.
+// default 8× mempool (defaultMempoolScale).
 //
 // Swept: Zipf; packing × executor (seqfill: serial/seq-validate/block-stm/
 // deterministic; cw_fillsender: those plus deterministic-prebuilt); and worker
@@ -210,26 +279,13 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		Operation:    ReadWrite,
 		TargetBlocks: 20,
 		TTL:          3,
-		BatchSize:    0, // 0 => derive a 1.5× overload of one block
+		BatchSize:    0, // 0 => derive an 8× mempool (defaultMempoolScale) of one block
 		TxnStateType: parallel.TxnStateTypeDelta,
 		StateScheme:  customrawdb.FirewoodScheme,
 	}
 	zipfVals := []float64{0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0}
 
-	type execSpec struct{ name, typ string }
-	parallelExecutors := map[string][]execSpec{
-		packingPolicySequentialFill: {
-			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
-			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
-			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
-		},
-		packingPolicyCrossWorkerFillSender: {
-			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
-			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
-			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
-			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
-		},
-	}
+	parallelExecutors := repackParallelExecutors()
 
 	for _, zs := range zipfVals {
 		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender} {
@@ -239,24 +295,98 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 			serCfg := base
 			serCfg.ZipfS, serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit = zs, packing, 1, repackPerWorkerGasLimit
 			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(42, 0)))
-			serGas := serCfg.GasLimit
+			serGas := serCfg.blockGasLimit()
 			b.Run(fmt.Sprintf("zipf_%.2f/%s/serial", zs, tag), func(b *testing.B) {
 				runRepackExecution(b, serSetup, nil, "", 0, serGas)
 			})
 
 			// Parallel executors swept over worker counts; pack once per (packing, w),
-			// then replay the same blocks under each executor.
+			// then replay the same blocks under each executor. GasLimit holds the fixed
+			// per-worker budget; the block total is per-worker × w (blockGasLimit).
 			for _, w := range repackWorkerCounts {
 				packCfg := base
-				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit*uint64(w)
+				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit
 				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(42, 0)))
-				gas := packCfg.GasLimit
+				gas := packCfg.blockGasLimit()
 				for _, ex := range parallelExecutors[packing] {
 					setup, schedules, ex, w, gas := setup, schedules, ex, w, gas
 					b.Run(fmt.Sprintf("zipf_%.2f/%s/%s/w%d", zs, tag, ex.name, w), func(b *testing.B) {
 						runRepackExecution(b, setup, schedules, ex.typ, w, gas)
 					})
 				}
+			}
+		}
+	}
+}
+
+// repackMempoolScales is the mempool-size sweep: the candidate-pool (mempool) size as a
+// multiple of one per-worker lane's capacity (per-worker gas budget / minGasPerTx). A
+// larger pool gives the packing policy more (mostly non-conflicting) candidates per
+// block. The sweep brackets the fixed worker count (8): scale < 8 underfills the block,
+// scale = 8 ~fills it, scale > 8 overloads it.
+var repackMempoolScales = []float64{4, 8, 12, 16}
+
+// repackMempoolSweepZipf / repackMempoolSweepWorkers fix the conflict rate and worker
+// count for the mempool sweep, isolating mempool size as the only swept axis.
+const (
+	repackMempoolSweepZipf    = 1.5
+	repackMempoolSweepWorkers = 8
+)
+
+// BenchmarkRepackMempoolSweepMicrobench sweeps the mempool scaling factor at a fixed
+// Zipf 1.5 and 8 workers, packing each block sequence once per (mempool scale, packing)
+// and re-executing the shared blocks under every applicable executor — a mempool-axis
+// analogue of BenchmarkRepackEndToEndMicrobench. The fixed workload (NumContracts,
+// NumKeys, KeysPerTx, HashRounds, TargetBlocks, TTL, DeltaTxnState, Firewood) matches
+// the main benchmark; only the swept axis differs.
+//
+// Sub-benchmark naming: mempool_{scale}/{packing}/{executor}[/w{w}].
+func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
+	base := repackE2EConfig{
+		NumContracts: 10_000,
+		NumKeys:      1,
+		KeysPerTx:    20, // mean of a per-tx geometric distribution of slot accesses
+		HashRounds:   50, // mean of a per-tx geometric distribution of KECCAK rounds
+		Operation:    ReadWrite,
+		TargetBlocks: 20,
+		TTL:          3,
+		BatchSize:    0, // 0 => derive the mempool from MempoolScale × one block
+		TxnStateType: parallel.TxnStateTypeDelta,
+		StateScheme:  customrawdb.FirewoodScheme,
+		ZipfS:        repackMempoolSweepZipf,
+	}
+
+	parallelExecutors := repackParallelExecutors()
+
+	for _, scale := range repackMempoolScales {
+		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender} {
+			tag := packingTag(packing)
+			scaleTag := fmt.Sprintf("%g", scale)
+
+			// serial baseline: native executor on the single-lane (1× per-worker) block.
+			serCfg := base
+			serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit, serCfg.MempoolScale =
+				packing, 1, repackPerWorkerGasLimit, scale
+			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(42, 0)))
+			serGas := serCfg.blockGasLimit()
+			b.Run(fmt.Sprintf("mempool_%s/%s/serial", scaleTag, tag), func(b *testing.B) {
+				runRepackExecution(b, serSetup, nil, "", 0, serGas)
+			})
+
+			// Parallel executors at the fixed worker count; pack once per (packing,
+			// scale), then replay the same blocks under each executor. GasLimit holds the
+			// fixed per-worker budget; the block total is per-worker × w (blockGasLimit).
+			w := repackMempoolSweepWorkers
+			packCfg := base
+			packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit, packCfg.MempoolScale =
+				packing, w, repackPerWorkerGasLimit, scale
+			setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(42, 0)))
+			gas := packCfg.blockGasLimit()
+			for _, ex := range parallelExecutors[packing] {
+				setup, schedules, ex, gas := setup, schedules, ex, gas
+				b.Run(fmt.Sprintf("mempool_%s/%s/%s/w%d", scaleTag, tag, ex.name, w), func(b *testing.B) {
+					runRepackExecution(b, setup, schedules, ex.typ, w, gas)
+				})
 			}
 		}
 	}
@@ -360,8 +490,8 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 	totalBenchmarkTxs := countRepackE2ETransactions(setup.BenchmarkBlocks)
 
 	// Block utilization of the repacked blocks: how full each emitted block is
-	// relative to the policy's per-block gas budget (cfg.gasLimit()), plus the
-	// average transaction count per block. These are properties of the packing
+	// relative to the whole-block gas budget (gasLimit, = per-worker budget × workers),
+	// plus the average transaction count per block. These are properties of the packing
 	// (constant across iterations); low gas utilization means the policy could not
 	// fill blocks — e.g. conflicts forcing transactions onto separate blocks.
 	numBenchmarkBlocks := len(setup.BenchmarkBlocks)
@@ -602,48 +732,58 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		tb.Fatalf("TTL must be positive, got %d", cfg.TTL)
 	}
 
-	// One block's transaction capacity. Both packings emit the same total block
-	// gas (cfg.gasLimit() = per-worker budget × workers), so this bounds both.
+	// Per-worker (single-lane) transaction capacity = per-worker gas budget / minGas.
+	// This is the mempool base and the whole-block capacity below; keeping it per-worker
+	// makes the candidate pool depend only on MempoolScale, not the worker count.
 	minGasPerTx := repackTxGasLimit(cfg.Operation, cfg.KeysPerTx, 1)
 	if minGasPerTx == 0 {
 		minGasPerTx = 1
 	}
-	maxTxnsPerBlock := int(cfg.gasLimit() / minGasPerTx)
-	if maxTxnsPerBlock < 1 {
-		maxTxnsPerBlock = 1
+	perWorkerTxns := int(cfg.gasLimit() / minGasPerTx)
+	if perWorkerTxns < 1 {
+		perWorkerTxns = 1
 	}
+	// One whole block's capacity (all lanes) = per-worker capacity × workers. Used to
+	// size the sender pool so same-sender nonce chains stay rare at any worker count.
+	maxTxnsPerBlock := perWorkerTxns * int(cfg.workerCount())
 
-	// BatchSize is the offered-load knob (txns per window): feeding more than one
-	// block holds leaves a remainder that ages out via TTL. Default to a 1.5×
-	// overload — enough to keep a droppable tail. Calibration sweeps showed block
-	// fullness is governed by the
-	// workload's conflict structure (set by NumKeys), not by overload: genuinely
-	// serial cells (NumKeys=1, high Zipf, IBP~1.7) stay gas-underfull regardless (a
-	// serial chain pins one lane while the others idle), while low-conflict cells
-	// fill at ~1.5×. So overload only needs to create the tail, not chase fullness.
-	// REPACK_OVERLOAD overrides the factor (e.g. 3.0) for offered-load sweeps.
+	// BatchSize is the offered-load knob (txns per window): the mempool / candidate
+	// pool a block is packed from. Feeding more than one block holds leaves a
+	// remainder that ages out via TTL. When unset it is derived as MempoolScale ×
+	// one per-worker lane's capacity (default defaultMempoolScale) — worker-count
+	// independent, so MempoolScale alone controls the pool. Calibration sweeps showed
+	// block fullness is governed by the workload's conflict structure (set by
+	// NumKeys), not by overload: genuinely serial cells (NumKeys=1, high Zipf,
+	// IBP~1.7) stay gas-underfull regardless (a serial chain pins one lane while the
+	// others idle), while low-conflict cells fill readily. A larger pool mainly gives
+	// the packing policy more non-conflicting candidates to choose from.
+	// MempoolScale (or the REPACK_OVERLOAD env override) sets the factor.
 	batchSize := cfg.BatchSize
 	if batchSize <= 0 {
-		factor := 1.5
-		if f := os.Getenv("REPACK_OVERLOAD"); f != "" {
-			if v, err := strconv.ParseFloat(f, 64); err == nil && v > 0 {
-				factor = v
-			}
-		}
-		batchSize = int(factor * float64(maxTxnsPerBlock))
+		batchSize = int(cfg.mempoolScale() * float64(perWorkerTxns))
 		if batchSize < 1 {
 			batchSize = 1
 		}
 	}
 
-	// Sender pool: a bounded set reused round-robin (with per-sender nonces). Size
-	// it at 10× one block's capacity so same-sender chains are rare (usually length
-	// 1) and retiring the occasional dropped sender over a bounded run does not
-	// deplete the pool. Each tx's conflict footprint (read/write sets) depends only
-	// on the contract+slots, not the sender, so reuse does not change the conflict
-	// rate; it only introduces per-sender nonce ordering.
+	// Sender pool: a bounded set reused round-robin (with per-sender nonces). Size it
+	// at 10× the LARGER of one block's capacity and the per-window feed (batchSize), so
+	// same-sender chains stay rare (usually length 1) regardless of worker count or
+	// mempool scale. Sizing off batchSize matters because batchSize is worker-count
+	// independent while block capacity scales with workers: at low worker counts (and at
+	// high MempoolScale) the feed can exceed block capacity, and a pool sized only off
+	// block capacity would let one TTL window (TTL × batchSize txns in flight) reuse the
+	// same sender repeatedly, forging nonce-ordered sequential chains that deflate IBP.
+	// With the 10× headroom, per-sender reuse over a TTL window is ≤ TTL/10, so chains
+	// stay length 1. Each tx's conflict footprint (read/write sets) depends only on the
+	// contract+slots, not the sender, so reuse does not change the conflict rate; it only
+	// introduces per-sender nonce ordering.
 	const senderPoolScale = 10
-	senderPoolSize := senderPoolScale * maxTxnsPerBlock
+	poolBasis := maxTxnsPerBlock
+	if batchSize > poolBasis {
+		poolBasis = batchSize
+	}
+	senderPoolSize := senderPoolScale * poolBasis
 	if senderPoolSize < 1 {
 		senderPoolSize = 1
 	}
@@ -677,7 +817,7 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 	gspec := &core.Genesis{
 		Config:   cparams.TestChainConfig,
 		Alloc:    alloc,
-		GasLimit: cfg.gasLimit(),
+		GasLimit: cfg.blockGasLimit(),
 		BaseFee:  big.NewInt(ap3.InitialBaseFee),
 	}
 	parsedABI, err := abi.JSON(strings.NewReader(contracts.BenchmarkStorageMetaData.ABI))
@@ -1049,24 +1189,18 @@ func packingTag(policy string) string {
 func newRepackE2EPolicy(cfg repackE2EConfig) (repack.Policy, error) {
 	switch cfg.PackingPolicy {
 	case packingPolicySequentialFill:
-		// Sequential fill is single-worker: the whole block gas limit is the
-		// one queue's budget.
+		// Sequential fill is single-worker: its one queue gets the whole block budget
+		// (per-worker budget × workers).
 		return repack.NewSequentialFillPolicy(repack.Constraints{
-			GasLimit:         cfg.gasLimit(),
+			GasLimit:         cfg.blockGasLimit(),
 			LookaheadBatches: 1,
 		})
 	case packingPolicyCrossWorkerFillSender:
-		workers := uint64(cfg.NumWorkers)
-		if workers == 0 {
-			workers = 1
-		}
-		perWorkerGasLimit := cfg.gasLimit() / workers
-		if perWorkerGasLimit == 0 {
-			perWorkerGasLimit = cfg.gasLimit()
-		}
+		// Cross-worker gives each of its workers lanes exactly the per-worker budget;
+		// the block total is therefore per-worker × workers (= blockGasLimit).
 		return repack.NewPolicyByName(packingPolicyCrossWorkerFillSender, repack.Constraints{
-			Workers:          workers,
-			GasLimit:         perWorkerGasLimit,
+			Workers:          cfg.workerCount(),
+			GasLimit:         cfg.gasLimit(),
 			LookaheadBatches: 1,
 		})
 	default:

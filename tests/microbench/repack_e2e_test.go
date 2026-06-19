@@ -423,8 +423,10 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 			b.Fatalf("benchmark iter %d: %v", i, err)
 		}
 
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, reexecdTxnCount, reexecdLastReexecTime := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, reexecdTxnCount, reexecdLastReexecTime, workerRunTime, workerSpinWaitTime := core.ReportStats()
 		b.ReportMetric(float64(reexecdTxnCount), "reexecdTxns")
+		b.ReportMetric(float64(workerRunTime)/1e6, "workerRunTimeMs")
+		b.ReportMetric(float64(workerSpinWaitTime)/1e6, "workerSpinWaitTimeMs")
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")

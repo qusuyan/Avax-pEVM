@@ -172,6 +172,8 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 		allLogs = append(allLogs, receipt.Logs...)
 	}
 	txFistExecFinishTimer.Inc(result.FirstExecFinish.Nanoseconds())
+	workerRunTimer.Inc(result.TotalWorkerRunTime.Nanoseconds())
+	workerSpinWaitTimer.Inc(result.TotalSpinWaitTime.Nanoseconds())
 	for i := range result.FirstExecutionTimes {
 		txFirstExecutionTimer.Inc(result.FirstExecutionTimes[i].Nanoseconds())
 		txReexecutionTimer.Inc(result.ReexecutionTimes[i].Nanoseconds())

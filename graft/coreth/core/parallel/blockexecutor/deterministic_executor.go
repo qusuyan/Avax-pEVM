@@ -90,11 +90,13 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	}
 
 	var (
-		nextExecToIssue atomic.Uint64
-		runErr          atomic.Pointer[error]
-		stop            atomic.Bool
-		wg              sync.WaitGroup
-		workerDone      = make([]atomic.Bool, workers)
+		nextExecToIssue  atomic.Uint64
+		runErr           atomic.Pointer[error]
+		stop             atomic.Bool
+		wg               sync.WaitGroup
+		workerDone       = make([]atomic.Bool, workers)
+		totalWorkerNanos atomic.Int64
+		totalSpinNanos   atomic.Int64
 	)
 
 	receipts := make(types.Receipts, txCount)
@@ -115,8 +117,12 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	}
 
 	worker := func(workerID int) {
+		workerStart := time.Now()
+		var spinNanos int64
 		defer wg.Done()
 		defer func() {
+			totalWorkerNanos.Add(int64(time.Since(workerStart)))
+			totalSpinNanos.Add(spinNanos)
 			workerDone[workerID].Store(true)
 		}()
 		workerCtx := WithWorkerID(ctx, workerID)
@@ -124,7 +130,12 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		previousTx := -1
 
 		for {
+			// acquireNextTask does no tx work: its whole duration is the worker
+			// waiting for / racing to claim its next task (the runtime.Gosched()
+			// busy-wait plus the scheduling probes around it), i.e. spin-wait.
+			spinStart := time.Now()
 			claim, err := e.acquireNextTask(ctx, workerID, previousTask, previousTx, &stop, &nextExecToIssue, workerDone)
+			spinNanos += int64(time.Since(spinStart))
 			if err != nil {
 				storeErr(err)
 				return
@@ -212,6 +223,8 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		ReadSetValidationGasRatios: readSetValidationGasRatios,
 		ReexecutionGasRatios:       reexecutionGasRatios,
 		WriteSetCommitGasRatios:    writeSetCommitGasRatios,
+		TotalWorkerRunTime:         time.Duration(totalWorkerNanos.Load()),
+		TotalSpinWaitTime:          time.Duration(totalSpinNanos.Load()),
 	}, nil
 }
 

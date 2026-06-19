@@ -60,6 +60,29 @@ func TestDeterministicExecutorSamplesVersionsFromWorkerGas(t *testing.T) {
 	}
 }
 
+func TestDeterministicExecutorRecordsWorkerRunAndSpinWaitMetrics(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{})
+	ex, err := newDeterministicTestExecutor(Config{Workers: 2}, newTestRuntime(4, recorder))
+	if err != nil {
+		t.Fatalf("new executor failed: %v", err)
+	}
+	res, err := ex.Run(context.Background())
+	if err != nil {
+		t.Fatalf("executor run failed: %v", err)
+	}
+	if res.TotalWorkerRunTime <= 0 {
+		t.Fatalf("expected positive total worker run time, got %v", res.TotalWorkerRunTime)
+	}
+	if res.TotalSpinWaitTime < 0 {
+		t.Fatalf("spin-wait time must be non-negative, got %v", res.TotalSpinWaitTime)
+	}
+	// Spin-waiting happens inside acquireNextTask, which is part of each
+	// worker's lifetime, so it can never exceed the summed worker run time.
+	if res.TotalSpinWaitTime > res.TotalWorkerRunTime {
+		t.Fatalf("spin-wait %v exceeds total worker run time %v", res.TotalSpinWaitTime, res.TotalWorkerRunTime)
+	}
+}
+
 func TestDeterministicExecutorCommitVersionUsesPrechargedCommitGas(t *testing.T) {
 	const commitGas = uint64(77)
 	recorder := newRuntimeRecorder(map[int]bool{})

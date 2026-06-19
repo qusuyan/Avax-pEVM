@@ -253,10 +253,12 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 	}
 
 	var (
-		runErr     atomic.Pointer[error]
-		stop       atomic.Bool
-		wg         sync.WaitGroup
-		workerDone = make([]atomic.Bool, workers)
+		runErr           atomic.Pointer[error]
+		stop             atomic.Bool
+		wg               sync.WaitGroup
+		workerDone       = make([]atomic.Bool, workers)
+		totalWorkerNanos atomic.Int64
+		totalSpinNanos   atomic.Int64
 	)
 
 	receipts := make(types.Receipts, txCount)
@@ -273,8 +275,14 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 	}
 
 	worker := func(workerID int) {
+		workerStart := time.Now()
+		var spinNanos int64
 		defer wg.Done()
-		defer func() { workerDone[workerID].Store(true) }()
+		defer func() {
+			totalWorkerNanos.Add(int64(time.Since(workerStart)))
+			totalSpinNanos.Add(spinNanos)
+			workerDone[workerID].Store(true)
+		}()
 		workerCtx := WithWorkerID(ctx, workerID)
 		queue := e.workerQueues[workerID]
 
@@ -298,8 +306,12 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 
 			switch task.Kind {
 			case TaskKindExecute:
-				// Rule 2: wait until least-gas worker.
-				if err := e.waitUntilLeastGasWorker(ctx, workerID, liveGas, &stop, workerDone); err != nil {
+				// Rule 2: wait until least-gas worker. The busy-wait does no tx
+				// work, so its whole duration counts as spin-wait.
+				spinStart := time.Now()
+				err := e.waitUntilLeastGasWorker(ctx, workerID, liveGas, &stop, workerDone)
+				spinNanos += int64(time.Since(spinStart))
+				if err != nil {
 					storeErr(err)
 					return
 				}
@@ -315,8 +327,12 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 				}
 			case TaskKindValidate:
 				// Rule 3 runtime check: wait for predecessors to complete at a
-				// strictly lower packed position.
-				if err := e.waitForValidationPredecessors(ctx, workerID, task, liveGas, &stop); err != nil {
+				// strictly lower packed position. The busy-wait does no tx work,
+				// so its whole duration counts as spin-wait.
+				spinStart := time.Now()
+				err := e.waitForValidationPredecessors(ctx, workerID, task, liveGas, &stop)
+				spinNanos += int64(time.Since(spinStart))
+				if err != nil {
 					storeErr(err)
 					return
 				}
@@ -352,10 +368,10 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 	if err := e.core.writeBack(); err != nil {
 		return RunResult{}, err
 	}
-	return buildRunResult(receipts, durations, txCount), nil
+	return buildRunResult(receipts, durations, txCount, time.Duration(totalWorkerNanos.Load()), time.Duration(totalSpinNanos.Load())), nil
 }
 
-func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount int) RunResult {
+func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount int, totalWorkerRunTime, totalSpinWaitTime time.Duration) RunResult {
 	firstExecutionTimes := make([]time.Duration, txCount)
 	readSetValidationTimes := make([]time.Duration, txCount)
 	writeSetCommitTimes := make([]time.Duration, txCount)
@@ -395,6 +411,8 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 		ReadSetValidationGasRatios: readSetValidationGasRatios,
 		ReexecutionGasRatios:       reexecutionGasRatios,
 		WriteSetCommitGasRatios:    writeSetCommitGasRatios,
+		TotalWorkerRunTime:         totalWorkerRunTime,
+		TotalSpinWaitTime:          totalSpinWaitTime,
 	}
 }
 

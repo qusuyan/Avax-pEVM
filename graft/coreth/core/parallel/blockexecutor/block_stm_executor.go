@@ -376,9 +376,10 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 	durations := make([]slotDurations, txCount)
 	blockStart := time.Now()
 	var (
-		runErr atomic.Pointer[error]
-		stop   atomic.Bool
-		wg     sync.WaitGroup
+		runErr           atomic.Pointer[error]
+		stop             atomic.Bool
+		wg               sync.WaitGroup
+		totalWorkerNanos atomic.Int64
 	)
 	storeErr := func(err error) {
 		if err == nil {
@@ -396,6 +397,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 		// forever waiting for the counter to reach zero. The defer ensures
 		// that even an unanticipated panic does not strand the scheduler.
 		var inFlight bool
+		workerStart := time.Now()
 		defer func() {
 			if inFlight {
 				e.scheduler.numActiveTasks.Add(-1)
@@ -403,6 +405,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 			if r := recover(); r != nil {
 				storeErr(fmt.Errorf("block-stm: worker %d panicked: %v", workerID, r))
 			}
+			totalWorkerNanos.Add(int64(time.Since(workerStart)))
 			wg.Done()
 		}()
 		workerCtx := WithWorkerID(ctx, workerID)
@@ -514,6 +517,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 		ReexecutionTimes:    reexecutionTimes,
 		ReexecCounts:        reexecCounts,
 		LastExecutionTimes:  lastExecTimes,
+		TotalWorkerRunTime:  time.Duration(totalWorkerNanos.Load()),
 	}, nil
 }
 

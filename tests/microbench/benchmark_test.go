@@ -139,7 +139,7 @@ func BenchmarkParallelEVM(b *testing.B) {
 		}
 	}()
 
-	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_us", "validate_time_us", "commit_time_us", "reexec", "first_execution_time_us", "readset_validation_time_us", "reexecution_time_us", "write_set_commit_time_us", "reexecution_first_exec_time_us", "first_execution_finish_time_us", "parallel_reader_time_us", "first_execution_gas_ratio", "readset_validation_gas_ratio", "reexecution_gas_ratio", "write_set_commit_gas_ratio"}
+	header := []string{"num_keys", "txs_per_block", "zipf", "op", "executor_type", "num_workers", "txn_state_type", "latency_ns_per_op", "exec_time_us", "validate_time_us", "commit_time_us", "reexec", "first_execution_time_us", "readset_validation_time_us", "reexecution_time_us", "write_set_commit_time_us", "reexecution_first_exec_time_us", "first_execution_finish_time_us", "parallel_reader_time_us", "first_execution_gas_ratio", "readset_validation_gas_ratio", "reexecution_gas_ratio", "write_set_commit_gas_ratio", "worker_run_time_us", "worker_spin_wait_time_us"}
 	if err := writer.Write(header); err != nil {
 		b.Fatalf("failed to write CSV header: %v", err)
 	}
@@ -426,6 +426,8 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	var cumulativeReadSetValidationGasRatio float64
 	var cumulativeReexecutionGasRatio float64
 	var cumulativeWriteSetCommitGasRatio float64
+	var cumulativeWorkerRunTime int64
+	var cumulativeWorkerSpinWaitTime int64
 
 	for i := 0; i < b.N; i++ {
 		chainDataDir := setup.ChainDataDir(i)
@@ -465,12 +467,16 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		}
 
 		b.StopTimer()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, _, _ := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, _, _, workerRunTime, workerSpinWaitTime := core.ReportStats()
 		b.ReportMetric(float64(execTime)/1e6, "execTimeMs")
 		b.ReportMetric(float64(validationTime)/1e6, "validationTimeMs")
 		b.ReportMetric(float64(commitTime)/1e6, "commitTimeMs")
 		b.ReportMetric(float64(reexec), "reexec")
 		b.ReportMetric(float64(parallelReaderTime)/1e6, "parallelReaderTimeMs")
+		b.ReportMetric(float64(workerRunTime)/1e6, "workerRunTimeMs")
+		b.ReportMetric(float64(workerSpinWaitTime)/1e6, "workerSpinWaitTimeMs")
+		cumulativeWorkerRunTime += workerRunTime
+		cumulativeWorkerSpinWaitTime += workerSpinWaitTime
 		cumulativeExecTime += execTime
 		cumulativeValidationTime += validationTime
 		cumulativeCommitTime += commitTime
@@ -510,10 +516,14 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 	readSetValidationGasRatio := float64(0)
 	reexecutionGasRatio := float64(0)
 	writeSetCommitGasRatio := float64(0)
+	workerRunTime := float64(0)
+	workerSpinWaitTime := float64(0)
 	if b.N > 0 {
 		latencyPerOp = b.Elapsed().Nanoseconds() / int64(b.N)
 		totalBlocks := b.N * cfg.NumBlocks
 		execTime = float64(cumulativeExecTime) / float64(totalBlocks)
+		workerRunTime = float64(cumulativeWorkerRunTime) / float64(totalBlocks)
+		workerSpinWaitTime = float64(cumulativeWorkerSpinWaitTime) / float64(totalBlocks)
 		validationTime = float64(cumulativeValidationTime) / float64(totalBlocks)
 		commitTime = float64(cumulativeCommitTime) / float64(totalBlocks)
 		reexecute = float64(cumulativeReexec) / float64(totalBlocks)
@@ -557,6 +567,8 @@ func runBenchmark(b *testing.B, cfg Config, opName string, writer *csv.Writer) {
 		strconv.FormatFloat(readSetValidationGasRatio, 'f', 12, 64),
 		strconv.FormatFloat(reexecutionGasRatio, 'f', 12, 64),
 		strconv.FormatFloat(writeSetCommitGasRatio, 'f', 12, 64),
+		strconv.FormatFloat(workerRunTime/1e3, 'f', 3, 64),
+		strconv.FormatFloat(workerSpinWaitTime/1e3, 'f', 3, 64),
 	}); err != nil {
 		b.Fatalf("failed to write CSV row: %v", err)
 	}
@@ -677,7 +689,7 @@ func profileBenchmark(b *testing.B, setup *Setup, vmCfg vm.Config, profName stri
 
 		b.StopTimer()
 		pprof.StopCPUProfile()
-		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, _, _ := core.ReportStats()
+		execTime, validationTime, commitTime, reexec, firstExecutionTime, reexecutionTime, reexecutionFirstExecTime, firstExecutionFinishTime, parallelReaderTime, readSetValidationTime, writeSetCommitTime, firstExecutionGasRatio, readSetValidationGasRatio, reexecutionGasRatio, writeSetCommitGasRatio, _, _, _, _ := core.ReportStats()
 		b.ReportMetric(float64(execTime)/float64(numBlocks)/1e3, "execTimeUs")
 		b.ReportMetric(float64(validationTime)/float64(numBlocks)/1e3, "validationTimeUs")
 		b.ReportMetric(float64(commitTime)/float64(numBlocks)/1e3, "commitTimeUs")

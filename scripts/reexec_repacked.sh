@@ -11,16 +11,16 @@ TEST_CONFIGS=(
   "firewood+parallel-deterministic-prebuilt-delta"
 )
 WORKERS=("1" "2" "4" "6" "8")
-OUTPUT_DIR="output/"
+OUTPUT_DIR="output/performance/"
 
 # block_subdir_for_config selects the repacked-block subdirectory for a config
-# and worker count: the prebuilt-schedule executor replays the cross-worker
+# and worker count: the prebuilt-schedule executor replays the cw-fill21k
 # repacked blocks, every other config replays the sequential-fill blocks.
 block_subdir_for_config() {
   local config="$1"
   local workers="$2"
   case "$config" in
-    *deterministic-prebuilt*) echo "cross-worker-$workers" ;;
+    *deterministic-prebuilt*) echo "cw-fill21k-$workers" ;;
     *)                        echo "sequential-fill-$workers" ;;
   esac
 }
@@ -49,7 +49,7 @@ echo off | sudo tee /sys/devices/system/cpu/smt/control
 sudo cpupower frequency-set -g performance
 
 # BLOCK_DIR is a parent directory holding the per-layout repacked block
-# directories (e.g. sequential-fill-<workers>/ and cross-worker-<workers>/).
+# directories (e.g. sequential-fill-<workers>/ and cw-fill21k-<workers>/).
 if [[ -z "$BLOCK_DIR" ]]; then
     echo "Error: Missing block directory"
     exit 1

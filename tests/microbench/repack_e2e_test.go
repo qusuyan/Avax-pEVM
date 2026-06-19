@@ -127,6 +127,11 @@ const (
 	// order) fill probe, resolved via repack.NewPolicyByName. Emits a per-block
 	// schedule consumed by the deterministic-prebuilt executor.
 	packingPolicyCrossWorkerFillSender = "cw_fillsender"
+	// very_bad: the deliberately-bad single-lane policy that prefers RAW-conflicting
+	// content (long dependency chains, low IBP) while still filling blocks. Like
+	// sequential_fill it is single-worker and emits no schedule, so its one queue
+	// gets the whole block budget and it runs under the schedule-free executors.
+	packingPolicyVeryBad = "very_bad"
 )
 
 // repackWorkerCounts is the worker sweep for the parallel executors
@@ -158,13 +163,18 @@ func repackParallelExecutors() map[string][]repackExecSpec {
 		packingPolicySequentialFill: {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
-			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 		},
 		packingPolicyCrossWorkerFillSender: {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
 			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
+		},
+		// very_bad emits no schedule; replay it under the two schedule-free parallel
+		// executors to see how a low-IBP packing fares as workers scale.
+		packingPolicyVeryBad: {
+			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
+			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
 		},
 	}
 }
@@ -277,18 +287,64 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		KeysPerTx:    20, // mean of a per-tx geometric distribution of slot accesses
 		HashRounds:   50, // mean of a per-tx geometric distribution of KECCAK rounds
 		Operation:    ReadWrite,
-		TargetBlocks: 20,
+		TargetBlocks: 5,
 		TTL:          3,
 		BatchSize:    0, // 0 => derive an 8× mempool (defaultMempoolScale) of one block
 		TxnStateType: parallel.TxnStateTypeDelta,
 		StateScheme:  customrawdb.FirewoodScheme,
 	}
+	// REPACK_TARGET_BLOCKS overrides the number of measured blocks per cell. Fewer
+	// blocks shortens the packing feed (one window per block) at the cost of more
+	// per-cell noise — handy for quick directional sweeps.
+	if v := os.Getenv("REPACK_TARGET_BLOCKS"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			b.Fatalf("REPACK_TARGET_BLOCKS: parse %q: %v", v, err)
+		}
+		base.TargetBlocks = n
+	}
 	zipfVals := []float64{0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0}
+	// REPACK_ZIPF (comma-separated floats) restricts the swept Zipf values. The
+	// worker sweep (x = worker count) fixes Zipf at a single value, so setting e.g.
+	// REPACK_ZIPF=1.5 runs only that slice instead of building the full Zipf matrix
+	// (whose setups are constructed unconditionally, before the -bench filter).
+	if v := os.Getenv("REPACK_ZIPF"); v != "" {
+		zipfVals = zipfVals[:0]
+		for _, f := range strings.Split(v, ",") {
+			z, err := strconv.ParseFloat(strings.TrimSpace(f), 64)
+			if err != nil {
+				b.Fatalf("REPACK_ZIPF: parse %q: %v", f, err)
+			}
+			zipfVals = append(zipfVals, z)
+		}
+	}
 
 	parallelExecutors := repackParallelExecutors()
 
+	// REPACK_PACKINGS (comma-separated policy names) restricts which packings are
+	// built and run, e.g. REPACK_PACKINGS=cw_fillsender. Setups are constructed
+	// unconditionally per packing (before the -bench filter), so this avoids paying
+	// the packing cost of policies a focused run does not need.
+	packings := []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender, packingPolicyVeryBad}
+	if v := os.Getenv("REPACK_PACKINGS"); v != "" {
+		want := make(map[string]bool)
+		for _, p := range strings.Split(v, ",") {
+			want[strings.TrimSpace(p)] = true
+		}
+		var filtered []string
+		for _, p := range packings {
+			if want[p] {
+				filtered = append(filtered, p)
+			}
+		}
+		if len(filtered) == 0 {
+			b.Fatalf("REPACK_PACKINGS=%q matched none of %v", v, packings)
+		}
+		packings = filtered
+	}
+
 	for _, zs := range zipfVals {
-		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender} {
+		for _, packing := range packings {
 			tag := packingTag(packing)
 
 			// serial baseline: native executor on the single-lane (1× per-worker) block.
@@ -732,10 +788,15 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		tb.Fatalf("TTL must be positive, got %d", cfg.TTL)
 	}
 
-	// Per-worker (single-lane) transaction capacity = per-worker gas budget / minGas.
-	// This is the mempool base and the whole-block capacity below; keeping it per-worker
-	// makes the candidate pool depend only on MempoolScale, not the worker count.
-	minGasPerTx := repackTxGasLimit(cfg.Operation, cfg.KeysPerTx, 1)
+	// Per-worker (single-lane) transaction capacity = per-worker gas budget / minGas,
+	// where minGas is the gas of the SMALLEST possible transaction: no state access at
+	// all (0 keys), i.e. intrinsic + calldata/dispatch framing only (operation- and
+	// round-independent). Using the true floor — not a mean-key tx — makes perWorkerTxns
+	// an upper bound on txns per lane, so MempoolScale × this genuinely overloads the
+	// block: real txns are far heavier (mean 20 keys, 50 rounds), so the candidate pool
+	// holds many more txns than a block can fit, giving the policy room to be selective.
+	// Keeping it per-worker makes the pool depend only on MempoolScale, not worker count.
+	minGasPerTx := repackTxGasLimit(cfg.Operation, 0, 1)
 	if minGasPerTx == 0 {
 		minGasPerTx = 1
 	}
@@ -1181,6 +1242,8 @@ func packingTag(policy string) string {
 		return "seqfill"
 	case packingPolicyCrossWorkerFillSender:
 		return "cwfillsender"
+	case packingPolicyVeryBad:
+		return "verybad"
 	default:
 		return policy
 	}
@@ -1201,6 +1264,13 @@ func newRepackE2EPolicy(cfg repackE2EConfig) (repack.Policy, error) {
 		return repack.NewPolicyByName(packingPolicyCrossWorkerFillSender, repack.Constraints{
 			Workers:          cfg.workerCount(),
 			GasLimit:         cfg.gasLimit(),
+			LookaheadBatches: 1,
+		})
+	case packingPolicyVeryBad:
+		// very_bad is single-worker like sequential_fill: its one queue gets the whole
+		// block budget (per-worker budget × workers).
+		return repack.NewPolicyByName(packingPolicyVeryBad, repack.Constraints{
+			GasLimit:         cfg.blockGasLimit(),
 			LookaheadBatches: 1,
 		})
 	default:
@@ -1288,6 +1358,74 @@ func TestSequentialFillPolicyChainReplaysSerially(t *testing.T) {
 	// InsertChain already revalidates each block's state and receipts roots
 	// against re-execution, so reaching here proves the chain replays. As an
 	// extra guard, confirm every repacked tx re-executed successfully.
+	var replayed int
+	for _, block := range setup.BenchmarkBlocks {
+		receipts := chain.GetReceiptsByHash(block.Hash())
+		if len(receipts) != block.Transactions().Len() {
+			t.Fatalf("block %d: expected %d receipts, got %d", block.NumberU64(), block.Transactions().Len(), len(receipts))
+		}
+		for _, receipt := range receipts {
+			if receipt.Status != types.ReceiptStatusSuccessful {
+				t.Fatalf("block %d tx %s: expected success, got status %d", block.NumberU64(), receipt.TxHash, receipt.Status)
+			}
+			replayed++
+		}
+	}
+	if replayed != setup.TxnsEmitted {
+		t.Fatalf("expected %d replayed receipts, got %d", setup.TxnsEmitted, replayed)
+	}
+}
+
+// TestVeryBadPolicyChainReplaysSerially builds a chain of repacked blocks with the
+// single-worker very_bad policy (which deliberately prefers RAW-conflicting
+// content and emits no schedule) and re-inserts the emitted blocks into a fresh
+// chain under the default serial executor. A failure here means the microbench
+// wiring of very_bad produced a block sequence that does not replay.
+func TestVeryBadPolicyChainReplaysSerially(t *testing.T) {
+	cfg := repackE2EConfig{
+		PackingPolicy: packingPolicyVeryBad,
+		NumContracts:  4,
+		ZipfS:         0,
+		NumKeys:       16,
+		KeysPerTx:     2,
+		TargetBlocks:  4,
+		TTL:           2,
+		Operation:     WriteOnly,
+		NumWorkers:    1,
+		GasLimit:      2_000_000,
+	}
+	setup, schedules := newRepackE2ESetup(t, cfg, rand.New(rand.NewPCG(7, 8)))
+	// very_bad emits no schedule: every per-block schedule entry must be nil.
+	for i, s := range schedules {
+		if s != nil {
+			t.Fatalf("very_bad must emit no schedule, block %d has one", i)
+		}
+	}
+	if got := countRepackE2ETransactions(setup.BenchmarkBlocks); got != setup.TxnsEmitted {
+		t.Fatalf("benchmark tx count %d disagrees with TxnsEmitted %d", got, setup.TxnsEmitted)
+	}
+
+	chain, err := core.NewBlockChain(
+		rawdb.NewMemoryDatabase(),
+		core.DefaultCacheConfig,
+		setup.Gspec,
+		dummy.NewCoinbaseFaker(),
+		vm.Config{}, // default serial executor
+		common.Hash{},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+
+	if _, err := chain.InsertChain(setup.DeployBlocks); err != nil {
+		t.Fatalf("insert deploy blocks: %v", err)
+	}
+	if _, err := chain.InsertChain(setup.BenchmarkBlocks); err != nil {
+		t.Fatalf("insert repacked benchmark blocks: %v", err)
+	}
+
 	var replayed int
 	for _, block := range setup.BenchmarkBlocks {
 		receipts := chain.GetReceiptsByHash(block.Hash())

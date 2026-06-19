@@ -112,6 +112,10 @@ type fakeAssembler struct {
 	// suffix) behavior end-to-end. When a sequence is absent, the default distinct-
 	// per-sequence sender is used.
 	senderBySeq map[uint64]common.Address
+	// metadataBySeq optionally supplies per-sequence read/write sets (and gas), so a
+	// test can shape RAW conflicts for conflict-aware policies end-to-end. Absent
+	// sequences get zero-valued metadata (no conflicts).
+	metadataBySeq map[uint64]TxMetadata
 }
 
 func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error) {
@@ -135,6 +139,7 @@ func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, 
 	}
 	return Candidate{
 		Tx:       tx,
+		Metadata: a.metadataBySeq[sequence],
 		BatchID:  batchID,
 		Sequence: sequence,
 		Sender:   sender,

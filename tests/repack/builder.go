@@ -403,7 +403,7 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 	}
 
 	var out []*EmittedBlock
-	emitted, included, err := b.pushCandidate(candidate)
+	emitted, included, err := b.pushCandidate(candidate, false)
 	if err != nil {
 		return nil, err
 	}
@@ -413,10 +413,13 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 	if emitted != nil {
 		out = append(out, emitted)
 		b.emission.notePolicyEmit()
-		// Replay pending into the current block, unless the strategy just closed
-		// the window (service cap) — then survivors wait for the next boundary.
+		// Replay pending into the freshly opened block, unless the strategy just
+		// closed the window (service cap) — then survivors wait for the next
+		// boundary. retry=false: this is a fresh block that will keep receiving
+		// stream transactions, so the policy's first-pass admission still applies
+		// (very_bad re-defers RAW-clean candidates rather than packing them here).
 		if !b.emission.deferToPending() {
-			refilled, _, err := b.replayPending(false)
+			refilled, _, err := b.replayPending(false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -492,11 +495,19 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 // unbounded form (stopAfterEmit=false) is used by the lookahead/Finish drains,
 // which intentionally flush as many blocks as pending allows.
 //
+// retry selects the policy entry point for each re-offered candidate (see
+// pushCandidate): retry=true uses RetryPushCandidate and is reserved for the
+// end-of-block top-off of the *current* block that already deferred these
+// candidates (the PendingBeforeEmitFiller pre-emit fill). Replay that seeds a
+// *fresh* block — which will keep receiving stream transactions — passes
+// retry=false so the policy's first-pass admission still applies. retry is only
+// ever true when the policy implements PendingBeforeEmitFiller.
+//
 // It returns:
 // - emitted blocks produced during replay,
 // - whether any replay progress occurred,
 // - an error if replay failed.
-func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool) ([]*EmittedBlock, bool, error) {
+func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool, retry bool) ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
 	progressed := false
 	stagnantPasses := 0
@@ -520,7 +531,7 @@ func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool) ([]*EmittedBlock, bo
 			if err != nil {
 				return nil, false, err
 			}
-			emitted, included, err := b.pushCandidate(candidate)
+			emitted, included, err := b.pushCandidate(candidate, retry)
 			if err != nil {
 				return nil, false, err
 			}
@@ -582,6 +593,9 @@ func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool) ([]*EmittedBlock, bo
 // underfilled current block open once pending replay is exhausted so future
 // input batches can continue filling it.
 func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
+	if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
+		return b.drainFiller(flushTail)
+	}
 	var out []*EmittedBlock
 	emitted, err := b.forceEmitCurrentBlock()
 	if err != nil {
@@ -591,7 +605,7 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		out = append(out, emitted)
 	}
 	for {
-		drained, drainedProgress, err := b.replayPending(false)
+		drained, drainedProgress, err := b.replayPending(false, false)
 		if err != nil {
 			return nil, err
 		}
@@ -635,6 +649,38 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 	return out, nil
 }
 
+// drainFiller is the boundary/Finish drain for a PendingBeforeEmitFiller policy.
+// It implements the "fill remaining space at the end of a block" trade-off:
+// before sealing the current block it tops it off from pending regardless of
+// conflict (retry=true), so a partial block is not emitted while pending could
+// still fill it.
+//
+// At a lookahead boundary (flushTail=false) only the current block is topped off
+// and emitted; any pending overflow is left for a future batch (it will top off
+// the next block at its boundary). The top-off uses stopAfterEmit so it never
+// cascades into fresh blocks — replay into a fresh block would seed it with
+// RAW-clean content, which belongs to the conflict-only first-pass path.
+//
+// At end-of-stream (flushTail=true) there is no further stream to build fresh
+// blocks from, so the remaining pending is packed into full blocks via an
+// unbounded top-off (retry=true) rather than stranded or dribbled out as
+// singletons.
+func (b *TxnBatchBuilder) drainFiller(flushTail bool) ([]*EmittedBlock, error) {
+	stopAfterEmit := !flushTail
+	out, _, err := b.replayPending(stopAfterEmit, true)
+	if err != nil {
+		return nil, err
+	}
+	emitted, err := b.forceEmitCurrentBlock()
+	if err != nil {
+		return nil, err
+	}
+	if emitted != nil {
+		out = append(out, emitted)
+	}
+	return out, nil
+}
+
 // forceEmitCurrentBlock asks the policy to emit whatever it currently holds and
 // materializes it, returning (nil, nil) when the policy's current block is empty.
 func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
@@ -667,8 +713,20 @@ func (b *TxnBatchBuilder) observeCandidate(tx *types.Transaction, batchID uint64
 // sender ordering is handled by the caller (ProcessTx / replayPending) via
 // the pending/blocked structures, so pushCandidate is only ever called on a
 // candidate that is allowed to be placed now.
-func (b *TxnBatchBuilder) pushCandidate(candidate Candidate) (*EmittedBlock, bool, error) {
-	result, err := b.policy.PushCandidate(candidate)
+//
+// retry selects the policy entry point: fresh stream observations use
+// PushCandidate, while re-offers of an already-deferred (pending) candidate use
+// RetryPushCandidate for policies that implement PendingBeforeEmitFiller. retry
+// is only ever true when that interface is satisfied (see replayPending), so the
+// assertion below is guaranteed.
+func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*EmittedBlock, bool, error) {
+	var result PushResult
+	var err error
+	if retry {
+		result, err = b.policy.(PendingBeforeEmitFiller).RetryPushCandidate(candidate)
+	} else {
+		result, err = b.policy.PushCandidate(candidate)
+	}
 	if err != nil {
 		return nil, false, err
 	}

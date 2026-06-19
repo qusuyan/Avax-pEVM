@@ -20,7 +20,7 @@ executor (see the regex below to narrow). Data file: `repack_rounds_sweep.csv`.
 |---|---|---|
 | TargetBlocks | 20 | measured blocks per run |
 | TTL | 3 | pending lifetime in batches |
-| BatchSize | default = 1.5 × `maxTxnsPerBlock` | overload; `maxTxnsPerBlock` = gasLimit / `repackTxGasLimit(rhw, KeysPerTx, 1)` (mean keys, 1 round). NOT the `REPACK_OVERLOAD=3` run. |
+| BatchSize | default = `MempoolScale` × `perWorkerTxns` (`MempoolScale` default 8) | overload; `perWorkerTxns` = per-worker gasLimit / `repackTxGasLimit(rhw, 0, 1)` — the *smallest possible* tx: **no state access (0 keys)**, i.e. intrinsic + calldata/dispatch framing only (operation- and round-independent). Using the true floor (not a mean-key tx) makes `perWorkerTxns` an upper bound on txns per lane, so real txns (mean 20 keys, 50 rounds) being ~10–20× heavier means the pool holds far more candidates than a block can fit. Worker-count-independent; `MempoolScale` (or the `REPACK_OVERLOAD` env) sets the factor. |
 
 ## Swept axes
 - **zipf** ∈ {0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0} — contract-selection skew (= conflict rate, given NumKeys=1).

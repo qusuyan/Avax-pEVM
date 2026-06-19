@@ -2,6 +2,13 @@ package repack
 
 import "fmt"
 
+// basePolicyNames lists the non-tunable policies NewPolicyByName constructs
+// directly; the cw_*/cross_worker tunables live in tunableConfigs. Keep it in
+// sync with the switch below — it is the single source of truth tests enumerate
+// (together with tunableConfigs) to assert interface conformance across every
+// registered policy.
+var basePolicyNames = []string{"sequential_fill", "conflict_aware", "cross_worker_conflict", "very_bad"}
+
 // NewPolicyByName constructs a packing policy by its registered name. Shared by
 // the pack CLI and the offline replay harness so both resolve names the same way.
 func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
@@ -10,6 +17,8 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 		return NewSequentialFillPolicy(constraints)
 	case "conflict_aware":
 		return NewConflictAwarePolicy(constraints)
+	case "very_bad":
+		return NewVeryBadPolicy(constraints)
 	case "cross_worker_conflict":
 		return NewCrossWorkerConflictPolicy(constraints)
 	default:

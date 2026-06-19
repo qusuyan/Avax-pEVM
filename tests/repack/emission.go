@@ -85,6 +85,23 @@ func (p *perBatchEmission) endBatch(b *TxnBatchBuilder, batchID uint64) ([]*Emit
 	var out []*EmittedBlock
 	// 1) Emit this window's block, unless the policy already emitted it mid-window.
 	if !p.windowEmitted {
+		// PendingBeforeEmitFiller policies first top off the open block from
+		// pending (through RetryPushCandidate) so it is not sealed under-filled.
+		// stopAfterEmit caps the fill at the window's single block: if the fill
+		// overflows and emits, that block is this window's emission and the
+		// overflow stays pending for the next window.
+		if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
+			prefill, _, err := b.replayPending(true, true)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, prefill...)
+			if len(prefill) > 0 {
+				p.windowEmitted = true
+			}
+		}
+	}
+	if !p.windowEmitted {
 		emitted, err := b.forceEmitCurrentBlock()
 		if err != nil {
 			return nil, err
@@ -100,10 +117,12 @@ func (p *perBatchEmission) endBatch(b *TxnBatchBuilder, batchID uint64) ([]*Emit
 		b.pending.dropOlderThan(batchID-p.ttl, b.onDrop)
 	}
 	// 3) Open the next window and give surviving pending transactions first dibs on
-	// the fresh block. If replay fills and emits a block, that consumes the next
-	// window's single slot, so windowEmitted is set again for the next boundary.
+	// the fresh block. retry=false: this is a fresh block that will keep receiving
+	// stream transactions, so first-pass admission applies (a filler policy
+	// re-defers RAW-clean candidates here). If replay fills and emits a block, that
+	// consumes the next window's single slot, so windowEmitted is set again.
 	p.windowEmitted = false
-	replayEmitted, _, err := b.replayPending(true)
+	replayEmitted, _, err := b.replayPending(true, false)
 	if err != nil {
 		return nil, err
 	}

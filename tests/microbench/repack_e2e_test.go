@@ -170,8 +170,6 @@ func repackParallelExecutors() map[string][]repackExecSpec {
 			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
 		},
-		// very_bad emits no schedule; replay it under the two schedule-free parallel
-		// executors to see how a low-IBP packing fares as workers scale.
 		packingPolicyVeryBad: {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
@@ -343,6 +341,22 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		packings = filtered
 	}
 
+	// REPACK_WORKERS (comma-separated ints) restricts the swept worker counts.
+	// The zipfian sweep (x = Zipf) fixes the worker count, so setting e.g.
+	// REPACK_WORKERS=8 builds only the w8 setups per (zipf, packing) instead of the
+	// whole worker matrix (constructed unconditionally, before the -bench filter).
+	workerCounts := repackWorkerCounts
+	if v := os.Getenv("REPACK_WORKERS"); v != "" {
+		workerCounts = nil
+		for _, s := range strings.Split(v, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(s))
+			if err != nil || n < 1 {
+				b.Fatalf("REPACK_WORKERS: parse %q: %v", s, err)
+			}
+			workerCounts = append(workerCounts, n)
+		}
+	}
+
 	for _, zs := range zipfVals {
 		for _, packing := range packings {
 			tag := packingTag(packing)
@@ -359,7 +373,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 			// Parallel executors swept over worker counts; pack once per (packing, w),
 			// then replay the same blocks under each executor. GasLimit holds the fixed
 			// per-worker budget; the block total is per-worker × w (blockGasLimit).
-			for _, w := range repackWorkerCounts {
+			for _, w := range workerCounts {
 				packCfg := base
 				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit
 				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(42, 0)))

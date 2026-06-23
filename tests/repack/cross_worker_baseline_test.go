@@ -7,20 +7,24 @@ import (
 	"github.com/ava-labs/avalanchego/tests/reexecute"
 )
 
-func newCrossWorkerPolicy(t *testing.T, workers uint64, gasLimit uint64) *CrossWorkerConflictPolicy {
+// newCrossWorkerPolicy builds the cross-worker baseline (ExecMinGap + ValMinGap)
+// via the tunable policy. The standalone CrossWorkerConflictPolicy was removed
+// once it became an exact special case of CrossWorkerTunablePolicy; this config
+// reproduces its placement, so the assertions in this file are unchanged.
+func newCrossWorkerPolicy(t *testing.T, workers uint64, gasLimit uint64) *CrossWorkerTunablePolicy {
 	t.Helper()
-	policy, err := NewCrossWorkerConflictPolicy(Constraints{
+	policy, err := NewCrossWorkerTunablePolicy(Constraints{
 		Workers:          workers,
 		GasLimit:         gasLimit,
 		LookaheadBatches: 1,
-	})
+	}, CrossWorkerTunableConfig{PolicyName: "cw_baseline", Exec: ExecMinGap, Val: ValMinGap})
 	if err != nil {
 		t.Fatalf("new cross-worker policy: %v", err)
 	}
 	return policy
 }
 
-func pushIncluded(t *testing.T, policy *CrossWorkerConflictPolicy, cand Candidate, label string) PushResult {
+func pushIncluded(t *testing.T, policy *CrossWorkerTunablePolicy, cand Candidate, label string) PushResult {
 	t.Helper()
 	result, err := policy.PushCandidate(cand)
 	if err != nil {

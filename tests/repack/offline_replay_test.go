@@ -57,14 +57,8 @@ func TestReplayCaptureCrossWorkerPacksConflictFreeStream(t *testing.T) {
 		return summary
 	}
 
-	// The tunable baseline must reproduce the production cross-worker policy
-	// exactly, validating the offline harness.
-	base := run("cross_worker_conflict")
-	tunBase := run("cw_baseline")
-	if base.AveragePackedUtilization != tunBase.AveragePackedUtilization {
-		t.Fatalf("tunable baseline diverged from production: %.6f vs %.6f",
-			tunBase.AveragePackedUtilization, base.AveragePackedUtilization)
-	}
+	// cw_baseline is the cross-worker baseline (ExecMinGap + ValMinGap).
+	base := run("cw_baseline")
 
 	// The baseline's cross-worker validation scatter caps utilization well below
 	// the workload ceiling even with zero conflicts; same-worker validation

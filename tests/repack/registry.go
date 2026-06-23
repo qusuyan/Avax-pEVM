@@ -7,7 +7,7 @@ import "fmt"
 // sync with the switch below — it is the single source of truth tests enumerate
 // (together with tunableConfigs) to assert interface conformance across every
 // registered policy.
-var basePolicyNames = []string{"sequential_fill", "conflict_aware", "cross_worker_conflict", "very_bad"}
+var basePolicyNames = []string{"sequential_fill", "conflict_aware", "very_bad"}
 
 // NewPolicyByName constructs a packing policy by its registered name. Shared by
 // the pack CLI and the offline replay harness so both resolve names the same way.
@@ -19,8 +19,6 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 		return NewConflictAwarePolicy(constraints)
 	case "very_bad":
 		return NewVeryBadPolicy(constraints)
-	case "cross_worker_conflict":
-		return NewCrossWorkerConflictPolicy(constraints)
 	default:
 		if config, ok := tunableConfigs[name]; ok {
 			return NewCrossWorkerTunablePolicy(constraints, config)
@@ -33,8 +31,10 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 // in the utilization investigation. Each isolates one or more knobs from the
 // brief so they can be measured against the baseline.
 var tunableConfigs = map[string]CrossWorkerTunableConfig{
-	// Baseline reproduction (ExecMinGap + ValMinGap): must match
-	// cross_worker_conflict exactly. Used to validate the tunable harness.
+	// cw_baseline is the cross-worker baseline placement (ExecMinGap + ValMinGap) —
+	// the former standalone CrossWorkerConflictPolicy, now a tunable config. The
+	// tunable reproduces its placement exactly and additionally computes the
+	// IBP/critical-chain metrics the old policy omitted.
 	"cw_baseline": {PolicyName: "cw_baseline", Exec: ExecMinGap, Val: ValMinGap},
 
 	// Knob B — validation worker selection.

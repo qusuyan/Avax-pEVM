@@ -313,8 +313,8 @@ func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock, schedule *blockexe
 
 // applyPackedOrder reorders the live builder's tx list and receipts to match
 // the order the policy chose for the emitted block, recomputing
-// CumulativeGasUsed and TransactionIndex from that order. For
-// CrossWorkerConflictPolicy the policy's order is "block tx list == V-position
+// CumulativeGasUsed and TransactionIndex from that order. For the cross-worker
+// policy the policy's order is "block tx list == V-position
 // (commit) order", so the resulting CumulativeGasUsed is summed in V-position
 // order — not in the order txs were actually executed by the deterministic
 // scheduler. The consensus contract only requires that receipts and txs share

@@ -14,7 +14,7 @@ import (
 // run the block under the plan the policy chose.
 //
 // Placement is deliberately simple — this is what distinguishes it from
-// CrossWorkerConflictPolicy. Each worker is a single scalar watermark
+// CrossWorkerTunablePolicy. Each worker is a single scalar watermark
 // (`gasUsed`). For each candidate:
 //
 //   - pickQueue funnels the candidate onto the busiest queue that already holds

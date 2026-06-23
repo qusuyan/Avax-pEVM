@@ -40,7 +40,7 @@ import (
 //
 // Keeping the limit within a couple percent of the real cost matters because
 // admission gates on the gas *limit*, not the gas used (executorCore.commitTx
-// in runtime_state.go, findGap in cross_worker_conflict_policy.go): slack in
+// in runtime_state.go, findGap in cross_worker_tunable_helpers.go): slack in
 // the limit is dead space in every per-worker gas budget.
 func repackTxGasLimit(op OperationType, keysPerTx int, hashRounds int) uint64 {
 	const baseGas = 22_500 // intrinsic tx (21_000) + calldata/dispatch framing

@@ -43,7 +43,9 @@ type crossWorkerCase struct {
 
 func newCrossWorkerCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
 	t.Helper()
-	policy, err := repack.NewCrossWorkerConflictPolicy(repack.Constraints{
+	// cw_baseline is the cross-worker baseline config (the standalone
+	// CrossWorkerConflictPolicy was removed as an exact special case).
+	policy, err := repack.NewPolicyByName("cw_baseline", repack.Constraints{
 		Workers:          workers,
 		GasLimit:         perWorkerGas,
 		LookaheadBatches: 1,

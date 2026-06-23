@@ -7,14 +7,14 @@ import (
 	"github.com/ava-labs/libevm/common"
 )
 
-// CrossWorkerTunablePolicy is a configurable generalization of
-// CrossWorkerConflictPolicy used to explore the packing knobs catalogued in
-// `doc/done/utilization_investigation.md`. The baseline configuration (ExecMinGap +
-// ValMinGap, no deferral) reproduces CrossWorkerConflictPolicy exactly; the
-// other configurations toggle one knob at a time so each lever can be measured
-// in isolation. The original policy file is left untouched per the
-// investigation brief; this sibling reuses the package-level helpers
-// (findGap, findValGap, resolveValCollisions, crossQueueState, rankBetter).
+// CrossWorkerTunablePolicy is the single cross-worker packing policy, exposing
+// the placement knobs catalogued in `doc/done/utilization_investigation.md` via
+// CrossWorkerTunableConfig. Its baseline configuration (ExecMinGap + ValMinGap,
+// no deferral) is the original interval-based cross-worker placement — registered
+// as "cw_baseline"; other configurations toggle one knob at a time so each lever
+// can be measured in isolation. (The standalone
+// CrossWorkerConflictPolicy this generalized was removed once it became an exact
+// special case; the shared interval primitives live in cross_worker_common.go.)
 //
 // The dominant finding the investigation surfaced: the baseline scatters
 // validation tasks across workers at the gas positions dictated by each E's
@@ -457,8 +457,8 @@ func (p *CrossWorkerTunablePolicy) valMinGap(validateFloor, queueGasLimit uint64
 	return best, bestStart
 }
 
-// findValGap mirrors CrossWorkerConflictPolicy.findValGap but reads this
-// policy's placed slice for Rule 3 collision resolution.
+// findValGap runs the shared validation-gap search (cross_worker_common.go)
+// against this policy's placed slice for Rule 3 collision resolution.
 func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLimit uint64, workerID int) (uint64, uint64, bool) {
 	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
 }

@@ -90,4 +90,9 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 
 	// Both design choices together.
 	"cw_lltie_localearly": {PolicyName: "cw_lltie_localearly", Exec: ExecMinGapLoadTie, Val: ValLocalElseEarliest},
+
+	// --- delta-aware round (2026-06): combine the two knobs that flipped to wins
+	// once the spurious coinbase WAW was removed (load-balanced exec + earliest V).
+	"cw_ll_early":      {PolicyName: "cw_ll_early", Exec: ExecLeastLoaded, Val: ValEarliest},
+	"cw_ll_localearly": {PolicyName: "cw_ll_localearly", Exec: ExecLeastLoaded, Val: ValLocalElseEarliest},
 }

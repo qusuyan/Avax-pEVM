@@ -214,6 +214,56 @@ conflict gating in `cross_worker_conflict_policy.go`,
 `cross_worker_tunable_policy.go`, `conflict_aware_policy.go`. Regression:
 `commutative_delta_test.go`.
 
+## 8. Heuristic re-sweep under the delta-aware model — load-balancing flips to a big win
+
+Removing the coinbase WAW (§7) changed the conflict landscape enough that the
+placement heuristics had to be re-measured. Round 1 (§4, before the delta fix)
+found every knob *hurt*. Round 2 (delta-aware, on the `cap8k_delta` capture)
+finds the opposite for execution placement:
+
+**Exec placement (all with V-local-preferred), aggregate achieved speedup:**
+
+| W | cross_worker (ExecMinGap) | **cw_exec_ll (ExecLeastLoaded)** | ceiling (aggIBPg) |
+|---|---|---|---|
+| 4 | 3.54 | **3.72** | ~7.3 |
+| 6 | 4.54 | **5.22** | ~8.0 |
+| 8 | 4.91 | **6.39** | ~8.3 |
+| 12 | 5.10 | **7.60** | ~8.7 |
+| 16 | 5.29 | **7.99** (91% of ceiling) | ~8.8 |
+
+`ExecMinGap` plateaus at ~5×; **`ExecLeastLoaded` scales to ~8×, the workload's
+RAW gas-parallelism ceiling.** The mechanism is in the forced-emission split: at
+W=8 load-balancing drops forced (under-filled) blocks from **40.8% to 8.6%** —
+spreading work evenly lets every worker fill, so blocks complete naturally
+instead of being flushed under-filled at the lookahead boundary.
+
+**Causal proof (same capture, `-fold-commutative` toggles only the coinbase
+treatment), W=8:**
+
+| | cross_worker | cw_exec_ll |
+|---|---|---|
+| folded (coinbase = conflict, old) | 3.92 | **3.25** (loses) |
+| delta-aware (new) | 4.91 | **6.39** (wins) |
+
+So `ExecLeastLoaded` is counter-productive *with* the spurious coinbase WAW (it
+spreads conflicting txns onto empty workers, idling them below the forced floor)
+and a large win *without* it. The two changes compound: delta-aware conflicts +
+load-balanced exec roughly **double** achievable parallelism (~4× → ~8×) versus
+the original `cross_worker`.
+
+**Validation placement.** `ValEarliest` helps at W=8 *only* paired with
+`ExecMinGap` (5.05 vs 4.91); paired with `ExecLeastLoaded` it *hurts*
+(`cw_ll_early` 5.93 < `cw_exec_ll` 6.39) — load-balancing already balances, and
+global-earliest V breaks V-locality. `cw_bestfit` consolidates and craters at
+high W (forced 66% @W8); `cw_worstfit`/`cw_lltie` ≈ baseline.
+
+**Winner: `cw_exec_ll` = ExecLeastLoaded + ValSameWorkerPreferred.** Flat util
+~0.74–0.78 through W=8 and speedup tracking the ceiling. Measured on
+`cap8k_delta` (8k blocks / 110k txs); large and monotone across W=2–16 with a
+clean mechanism, but worth confirming on a larger delta-tagged capture before
+production. The residual gap to the ceiling is genuine hot-storage RAW
+contention, only reachable by reordering (relaxed semantics).
+
 ## Recommendations
 
 1. **Stop using `cw_fill21k` as the strict baseline.** `cross_worker`

@@ -195,20 +195,20 @@ func main() {
 			r.NoError(err)
 			nextSequence++
 			for _, emitted := range emittedBlocks {
-				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
+				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 			}
 		}
 		emittedBlocks, err := txnBatchBuilder.EndTxnBatch(result.Height)
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
-			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
+			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 		}
 	}
 
 	emittedBlocks, err := txnBatchBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
-		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
+		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 	}
 
 	summary := summaryBuilder.Summary()

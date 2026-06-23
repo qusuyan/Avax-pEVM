@@ -68,6 +68,9 @@ type CrossWorkerConflictPolicy struct {
 	// rebuilt per block in resetCurrent.
 	priorWriteV map[string]uint64
 	priorReadV  map[string]uint64
+	// priorCommWriteV indexes commutative balance-delta writes separately so a
+	// candidate's own delta writes do not gate on prior deltas (they commute).
+	priorCommWriteV map[string]uint64
 }
 
 func (CrossWorkerConflictPolicy) Name() string { return "cross_worker_conflict" }
@@ -148,11 +151,28 @@ func (p *CrossWorkerConflictPolicy) PushCandidate(candidate Candidate) (PushResu
 	//     `V(i-1).commitCompletionPos <= V(i).Pos` holds across all V pairs.
 	var execFloor, validateFloor uint64
 	for k := range candidate.Metadata.ReadSet {
+		// RAW: reader depends on the latest writer of the key (absolute or delta).
 		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
+			execFloor = v + 2
+		}
+		if v, ok := p.priorCommWriteV[k]; ok && v+2 > execFloor {
 			execFloor = v + 2
 		}
 	}
 	for k := range candidate.Metadata.WriteSet {
+		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+		if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+	}
+	// Commutative balance-delta writes conflict with prior absolute writes and
+	// prior reads, but not with other deltas (mergeBalanceWrites commutes them).
+	for k := range candidate.Metadata.CommWriteSet {
 		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
 			validateFloor = v + 2
 		}
@@ -452,6 +472,11 @@ func (p *CrossWorkerConflictPolicy) indexPlaced(meta TxMetadata, valStart uint64
 			p.priorWriteV[k] = valStart
 		}
 	}
+	for k := range meta.CommWriteSet {
+		if cur, ok := p.priorCommWriteV[k]; !ok || valStart > cur {
+			p.priorCommWriteV[k] = valStart
+		}
+	}
 	for k := range meta.ReadSet {
 		if cur, ok := p.priorReadV[k]; !ok || valStart > cur {
 			p.priorReadV[k] = valStart
@@ -663,6 +688,7 @@ func (p *CrossWorkerConflictPolicy) resetCurrent() {
 	p.placed = p.placed[:0]
 	p.priorWriteV = make(map[string]uint64)
 	p.priorReadV = make(map[string]uint64)
+	p.priorCommWriteV = make(map[string]uint64)
 	p.currentGasLimit = p.constraints.GasLimit
 }
 

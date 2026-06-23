@@ -70,4 +70,24 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// targets (-policy cross_worker). Currently Knob B (validation-local); the
 	// emit-trigger probe (cw_fill*) is evaluated before being folded in here.
 	"cross_worker": {PolicyName: "cross_worker", Exec: ExecMinGap, Val: ValSameWorkerPreferred},
+
+	// --- IBP / scheduling-slack investigation (2026-06) ---
+	// All layered on the V-local base (cross_worker). They isolate the two
+	// design choices: exec-worker selection (Knob A revisited) and validation
+	// placement (Knob B revisited).
+
+	// Design choice 2 — exec placement. ExecLeastLoaded spreads aggressively;
+	// ExecMinGapLoadTie keeps the idle-minimizing backfill but breaks ties toward
+	// the emptier worker.
+	"cw_exec_ll":    {PolicyName: "cw_exec_ll", Exec: ExecLeastLoaded, Val: ValSameWorkerPreferred},
+	"cw_exec_lltie": {PolicyName: "cw_exec_lltie", Exec: ExecMinGapLoadTie, Val: ValSameWorkerPreferred},
+
+	// Design choice 1 — validation placement. ValEarliest always commits as early
+	// as possible (minimize downstream WAR/WAW floors); ValLocalElseEarliest keeps
+	// V local but, when it must spill, spills to the earliest slot not the min-gap.
+	"cw_val_early":      {PolicyName: "cw_val_early", Exec: ExecMinGap, Val: ValEarliest},
+	"cw_val_localearly": {PolicyName: "cw_val_localearly", Exec: ExecMinGap, Val: ValLocalElseEarliest},
+
+	// Both design choices together.
+	"cw_lltie_localearly": {PolicyName: "cw_lltie_localearly", Exec: ExecMinGapLoadTie, Val: ValLocalElseEarliest},
 }

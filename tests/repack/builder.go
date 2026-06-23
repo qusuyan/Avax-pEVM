@@ -31,6 +31,13 @@ type EmittedBlock struct {
 	Packed   *PackedBlock
 	Schedule *blockexecutor.Schedule
 	Block    *types.Block
+	// Forced is false when the policy itself emitted this block during candidate
+	// processing (PushCandidate — the block filled up: a "natural" emission), and
+	// true when the builder flushed the still-open current block via
+	// ForceEmitCurrent at a lookahead-batch boundary or at Finish. Forced blocks
+	// are the under-filled tail blocks; natural blocks are the ones the policy
+	// sealed because it ran out of room.
+	Forced bool
 }
 
 // TxnBatchAssembler is the execution/materialization adapter used by
@@ -447,7 +454,7 @@ func (b *TxnBatchBuilder) Finish() ([]*EmittedBlock, error) {
 	return b.emission.finish(b)
 }
 
-func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockexecutor.Schedule) (*EmittedBlock, error) {
+func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockexecutor.Schedule, forced bool) (*EmittedBlock, error) {
 	if packed == nil {
 		return nil, nil
 	}
@@ -476,6 +483,7 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 		Packed:   packed,
 		Schedule: schedule,
 		Block:    block,
+		Forced:   forced,
 	}, nil
 }
 
@@ -688,7 +696,7 @@ func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.emitPackedBlock(block, schedule)
+	return b.emitPackedBlock(block, schedule, true /*forced*/)
 }
 
 // observeCandidate speculatively executes a transaction to obtain its
@@ -734,7 +742,7 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*Emitt
 		if result.CandidateIncluded {
 			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", candidate.Tx.Hash())
 		}
-		emitted, err := b.emitPackedBlock(result.EmittedBlock, result.EmittedSchedule)
+		emitted, err := b.emitPackedBlock(result.EmittedBlock, result.EmittedSchedule, false /*natural: policy filled the block*/)
 		return emitted, false, err
 	}
 	if !result.CandidateIncluded {

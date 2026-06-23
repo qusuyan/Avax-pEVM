@@ -11,18 +11,23 @@ import (
 )
 
 type Summary struct {
-	Policy                   string      `json:"policy"`
-	Constraints              Constraints `json:"constraints"`
-	SourceBlockCount         int         `json:"source_block_count"`
-	SourceTxCount            int         `json:"source_tx_count"`
-	SourceTotalGas           uint64      `json:"source_total_gas"`
-	PackedBlockCount         int         `json:"packed_block_count"`
-	PackedTxCount            int         `json:"packed_tx_count"`
-	PackedTotalGas           uint64      `json:"packed_total_gas"`
-	PaddingGas               uint64      `json:"padding_gas"`
-	AveragePackedBlockGas    float64     `json:"average_packed_block_gas"`
-	AveragePackedUtilization float64     `json:"average_packed_utilization"`
-	MaxPackedBlockGas        uint64      `json:"max_packed_block_gas"`
+	Policy           string      `json:"policy"`
+	Constraints      Constraints `json:"constraints"`
+	SourceBlockCount int         `json:"source_block_count"`
+	SourceTxCount    int         `json:"source_tx_count"`
+	SourceTotalGas   uint64      `json:"source_total_gas"`
+	PackedBlockCount int         `json:"packed_block_count"`
+	// ForcedBlockCount is how many emitted blocks were flushed by the builder at a
+	// lookahead-batch boundary or at Finish (ForceEmitCurrent), as opposed to
+	// sealed naturally by the policy when they filled up. Forced blocks are the
+	// under-filled tail; a high ratio explains low average utilization/IBP.
+	ForcedBlockCount         int     `json:"forced_block_count"`
+	PackedTxCount            int     `json:"packed_tx_count"`
+	PackedTotalGas           uint64  `json:"packed_total_gas"`
+	PaddingGas               uint64  `json:"padding_gas"`
+	AveragePackedBlockGas    float64 `json:"average_packed_block_gas"`
+	AveragePackedUtilization float64 `json:"average_packed_utilization"`
+	MaxPackedBlockGas        uint64  `json:"max_packed_block_gas"`
 	// Intra-block parallelism (IBP) = block tx count / longest dependency chain.
 	// AverageIBP is the mean over emitted blocks; AggregateIBP weights by tx
 	// count (total txs / total longest-chain length); MaxLongestChain is the
@@ -55,6 +60,10 @@ type IBPRecord struct {
 	TotalTimeNanos   int64   `json:"total_time_ns"`
 	LongestTimeChain int64   `json:"longest_time_chain"`
 	IBPTime          float64 `json:"ibp_time"`
+	// Forced is true when the builder flushed this block at a lookahead boundary /
+	// Finish (an under-filled "forced" emission) rather than the policy sealing it
+	// naturally when it filled. Lets the IBP distribution separate the two.
+	Forced bool `json:"forced"`
 }
 
 // SummaryBuilder incrementally aggregates source-chain and packed-block metrics.
@@ -96,7 +105,7 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 // computed against the configured per-worker gas limit times the worker count,
 // not the emitted block header's gas limit (which is set by Coreth's ACP-176
 // rule and would otherwise dominate the denominator).
-func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block) error {
+func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block, forced bool) error {
 	var packedGasUsed uint64
 	var packedTimeNanos int64
 	for _, packedTx := range packed.Txs {
@@ -130,6 +139,9 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	// this block, so the index is its pre-increment value.
 	index := b.summary.PackedBlockCount
 	b.summary.PackedBlockCount++
+	if forced {
+		b.summary.ForcedBlockCount++
+	}
 	b.summary.PackedTxCount += txCount
 	b.summary.PackedTotalGas += packedGasUsed
 	b.summary.PaddingGas += paddingGas
@@ -159,6 +171,7 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 			TotalTimeNanos:   packedTimeNanos,
 			LongestTimeChain: packed.LongestTimeChain,
 			IBPTime:          ibpTime,
+			Forced:           forced,
 		})
 	}
 	return nil
@@ -196,7 +209,7 @@ func NewIBPCSVWriter(path string) (*IBPCSVWriter, error) {
 	if err := w.Write([]string{
 		"block_index", "height", "tx_count", "longest_chain", "ibp",
 		"total_gas", "longest_gas_chain", "ibp_gas",
-		"total_time_ns", "longest_time_chain", "ibp_time",
+		"total_time_ns", "longest_time_chain", "ibp_time", "forced",
 	}); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write ibp csv header: %w", err)
@@ -218,6 +231,7 @@ func (c *IBPCSVWriter) Write(r IBPRecord) error {
 		strconv.FormatInt(r.TotalTimeNanos, 10),
 		strconv.FormatInt(r.LongestTimeChain, 10),
 		strconv.FormatFloat(r.IBPTime, 'f', 4, 64),
+		boolToInt(r.Forced),
 	})
 }
 
@@ -229,6 +243,13 @@ func (c *IBPCSVWriter) Close() error {
 		return fmt.Errorf("flush ibp csv: %w", err)
 	}
 	return c.f.Close()
+}
+
+func boolToInt(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
 }
 
 // WriteSummary writes a JSON summary to disk.

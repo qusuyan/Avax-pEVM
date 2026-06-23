@@ -54,20 +54,24 @@ func (ConflictAwarePolicy) Name() string { return "conflict_aware" }
 // readSet are an O(K) pre-check that lets pickQueue skip the O(P) scan of placed
 // when the candidate conflicts with nothing.
 type conflictAwareQueueState struct {
-	workerID int
-	gasUsed  uint64
-	isFull   bool
-	writeSet AccessSet
-	readSet  AccessSet
+	workerID     int
+	gasUsed      uint64
+	isFull       bool
+	writeSet     AccessSet // non-commutative writes placed on this queue
+	readSet      AccessSet
+	commWriteSet AccessSet // commutative balance-delta writes placed on this queue
 }
 
 // conflicts reports whether the candidate overlaps the queue's access unions
-// under any of the three conflict directions. The unions are exact (no false
-// positives): an overlap means some placed tx on the queue genuinely conflicts.
+// under any real conflict direction. Commutative balance-delta writes (commWrite)
+// do NOT conflict with each other — only with absolute writes and reads — so two
+// txs that merely increment the same balance (e.g. the coinbase reward) are not
+// forced onto the same queue.
 func (q *conflictAwareQueueState) conflicts(cand Candidate) bool {
-	return Overlaps(cand.Metadata.ReadSet, q.writeSet) || // R-vs-W
-		Overlaps(cand.Metadata.WriteSet, q.writeSet) || // W-vs-W
-		Overlaps(cand.Metadata.WriteSet, q.readSet) // W-vs-R
+	m := cand.Metadata
+	return Overlaps(m.ReadSet, q.writeSet) || Overlaps(m.ReadSet, q.commWriteSet) || // R-vs-W (reader depends on any writer)
+		Overlaps(m.WriteSet, q.writeSet) || Overlaps(m.WriteSet, q.commWriteSet) || Overlaps(m.WriteSet, q.readSet) || // absolute write vs any write / read
+		Overlaps(m.CommWriteSet, q.writeSet) || Overlaps(m.CommWriteSet, q.readSet) // delta write vs absolute write / read (NOT vs delta)
 }
 
 func NewConflictAwarePolicy(constraints Constraints) (*ConflictAwarePolicy, error) {
@@ -169,6 +173,7 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	q.gasUsed = vEnd + 1
 	q.writeSet.AddAll(candidate.Metadata.WriteSet)
 	q.readSet.AddAll(candidate.Metadata.ReadSet)
+	q.commWriteSet.AddAll(candidate.Metadata.CommWriteSet)
 	return PushResult{CandidateIncluded: true}, nil
 }
 
@@ -283,9 +288,10 @@ func (p *ConflictAwarePolicy) resetCurrent() {
 	p.queues = make([]conflictAwareQueueState, p.constraints.Workers)
 	for i := range p.queues {
 		p.queues[i] = conflictAwareQueueState{
-			workerID: i,
-			writeSet: make(AccessSet),
-			readSet:  make(AccessSet),
+			workerID:     i,
+			writeSet:     make(AccessSet),
+			readSet:      make(AccessSet),
+			commWriteSet: make(AccessSet),
 		}
 	}
 	// Clear contents before truncating: placed[:0] keeps the backing array,

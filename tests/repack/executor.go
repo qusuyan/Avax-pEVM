@@ -72,9 +72,10 @@ func (e *Executor) ObserveCandidate(
 	// stipend gas is later refunded into perWorkerGasAdmission at commit.
 	stipendCount := evm.ValueTransferCallStipendCount() - preStipendCount
 	schedulerGas := receipt.GasUsed + ethparams.CallStipend*stipendCount
+	writes, commWrites := accessSetsFromWriteSet(txState.WriteSet())
 	return Candidate{
 		Tx:       tx,
-		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: accessSetFromWriteSet(txState.WriteSet()), ExecNanos: execNanos},
+		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: writes, CommWriteSet: commWrites, ExecNanos: execNanos},
 		BatchID:  batchID,
 		Sequence: sequence,
 		Sender:   sender,
@@ -164,21 +165,35 @@ func accessSetFromReadSet(readSet *parallel.TxReadSet) AccessSet {
 	return out
 }
 
-func accessSetFromWriteSet(writeSet *parallel.TxWriteSet) AccessSet {
-	out := make(AccessSet)
+// accessSetsFromWriteSet splits a tx's writes into non-commutative writes and
+// commutative balance-delta writes. A balance field written via BalanceWriteDelta
+// (the increment/decrement reward and value-transfer path) commutes with other
+// deltas to the same balance, so it must not generate a WAW conflict against
+// them; it goes into commWrites. Everything else — absolute balance sets, nonce,
+// code, storage, and the exists/lifecycle marker — goes into writes.
+func accessSetsFromWriteSet(writeSet *parallel.TxWriteSet) (writes, commWrites AccessSet) {
+	writes = make(AccessSet)
+	commWrites = make(AccessSet)
 	if writeSet == nil {
-		return out
+		return writes, commWrites
 	}
-	writeSet.Range(func(addr common.Address, writes *parallel.AccountWriteSet) {
+	writeSet.Range(func(addr common.Address, ws *parallel.AccountWriteSet) {
 		if _, ok := writeSet.Lifecycle(addr); ok {
-			out[existsAccessKey(addr)] = struct{}{}
+			writes[existsAccessKey(addr)] = struct{}{}
 		}
-		writes.Range(func(key parallel.AccountFieldKey, _ *parallel.StateObjectValue) bool {
-			out[objectAccessKey(addr, key)] = struct{}{}
+		ws.Range(func(key parallel.AccountFieldKey, value *parallel.StateObjectValue) bool {
+			k := objectAccessKey(addr, key)
+			if key.Kind == parallel.StateObjectBalance {
+				if bw, ok := value.BalanceWrite(); ok && bw.Kind == parallel.BalanceWriteDelta {
+					commWrites[k] = struct{}{}
+					return true
+				}
+			}
+			writes[k] = struct{}{}
 			return true
 		})
 	})
-	return out
+	return writes, commWrites
 }
 
 func existsAccessKey(addr common.Address) string {

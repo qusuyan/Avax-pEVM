@@ -398,6 +398,25 @@ func (b *StateDBBlockSTMBlockState) Read(addr common.Address, key AccountFieldKe
 		return b.readBalance(addr, txIndex, workerID)
 	}
 	if account := b.loadAccount(addr); account != nil {
+		// EIP-6780 / destruct visibility: if the newest lifecycle entry before
+		// this snapshot is a self-destruct (exists=false), the account is gone for
+		// this and later txs (until a re-creation, which would publish exists=true
+		// and be the newer entry). All non-balance fields therefore read empty,
+		// even though the per-field history may still hold the pre-destruct value.
+		// This mirrors the canonical StateDB (Finalise deletes the object so later
+		// txs read nothing) and WriteBack's shouldApplyField rule. Balance is
+		// resolved by readBalance above (a destruct emits a zeroing Set entry).
+		if existEntry, ok := account.existence.newestBefore(txIndex); ok {
+			if existEntry.isEstimate {
+				return nil, &ErrEstimateDependency{BlockingTx: existEntry.txIndex}
+			}
+			if !existEntry.exists {
+				return &VersionedValue{
+					Value:   StateObjectValue{},
+					Version: BlockSTMVersion(existEntry.txIndex, existEntry.incarnation),
+				}, nil
+			}
+		}
 		if history := account.objectHistory(key); history != nil {
 			entry, ok := history.newestBefore(txIndex)
 			if ok {

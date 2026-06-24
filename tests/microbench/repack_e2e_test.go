@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
@@ -362,6 +363,16 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		}
 	}
 
+	seed := uint64(time.Now().UnixNano())
+	if v := os.Getenv("REPACK_SEED"); v != "" {
+		s, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			b.Fatalf("REPACK_SEED: parse %q: %v", v, err)
+		}
+		seed = s
+	}
+	b.Logf("Using random seed %d\n", seed)
+
 	for _, zs := range zipfVals {
 		for _, packing := range packings {
 			tag := packingTag(packing)
@@ -381,7 +392,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 			for _, w := range workerCounts {
 				packCfg := base
 				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit
-				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(42, 0)))
+				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(seed, 0)))
 				gas := packCfg.blockGasLimit()
 				for _, ex := range parallelExecutors[packing] {
 					setup, schedules, ex, w, gas := setup, schedules, ex, w, gas
@@ -433,6 +444,16 @@ func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
 
 	parallelExecutors := repackParallelExecutors()
 
+	seed := uint64(time.Now().UnixNano())
+	if v := os.Getenv("REPACK_SEED"); v != "" {
+		s, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			b.Fatalf("REPACK_SEED: parse %q: %v", v, err)
+		}
+		seed = s
+	}
+	b.Logf("Using random seed %d\n", seed)
+
 	for _, scale := range repackMempoolScales {
 		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorker} {
 			tag := packingTag(packing)
@@ -442,7 +463,7 @@ func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
 			serCfg := base
 			serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit, serCfg.MempoolScale =
 				packing, 1, repackPerWorkerGasLimit, scale
-			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(42, 0)))
+			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(seed, 0)))
 			serGas := serCfg.blockGasLimit()
 			b.Run(fmt.Sprintf("mempool_%s/%s/serial", scaleTag, tag), func(b *testing.B) {
 				runRepackExecution(b, serSetup, nil, "", 0, serGas)
@@ -1085,7 +1106,7 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		blockTotalGas  []uint64
 		blockTotalTime []int64
 	)
-	requireSchedule := cfg.PackingPolicy == packingPolicyCrossWorker
+	requireSchedule := cfg.ExecutorType == blockexecutor.ExecutorTypeDeterministicPrebuilt
 	collect := func(emitted []*repack.EmittedBlock) {
 		for _, eb := range emitted {
 			if requireSchedule && eb.Schedule == nil {

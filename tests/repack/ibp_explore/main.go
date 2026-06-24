@@ -36,6 +36,7 @@ func main() {
 		matchCap      bool
 		dropWriteOnly float64
 		foldComm      bool
+		orderCheck    bool
 	)
 	flag.StringVar(&captureArg, "capture", "", "path to captured candidate stream (required)")
 	flag.StringVar(&policiesArg, "policies", "sequential_fill,cross_worker,cw_fill21k", "comma-separated policy names")
@@ -48,6 +49,7 @@ func main() {
 	flag.BoolVar(&matchCap, "match-capacity", true, "scale single-worker policies' gas by W so total block capacity matches")
 	flag.Float64Var(&dropWriteOnly, "drop-write-only", 0, "model commutative balance deltas: drop write-only keys with write-coverage >= this fraction (0=off, 0.99=coinbase only, 0.0001=all write-only)")
 	flag.BoolVar(&foldComm, "fold-commutative", false, "OLD behavior: treat commutative balance deltas as conflicting writes (fold CommWriteSet into WriteSet)")
+	flag.BoolVar(&orderCheck, "order-check", false, "report execution-vs-commit order analysis (V-monotone sanity + inversion frequency) instead of the IBP table")
 	flag.Parse()
 
 	if captureArg == "" {
@@ -84,8 +86,16 @@ func main() {
 	aggRows = append(aggRows, []string{"policy", "workers", "total_cap", "blocks", "ptxs", "util",
 		"avg_ibp", "agg_ibp", "avg_ibp_gas", "agg_ibp_gas", "avg_speedup", "ibp_q1", "ibp_q5", "ibp_slope_per_kblk"})
 
-	fmt.Printf("%-22s %3s %9s %8s %8s %9s %7s %16s %16s\n",
-		"policy", "W", "blocks", "util", "aggIBPg", "aggSpdup", "fwd%", "util(nat/fwd)", "ibpG(nat/fwd)")
+	if orderCheck {
+		// vMonoBad = blocks NOT in commit order (should be 0). invFrac = mean
+		// fraction of tx pairs whose execution order is reversed vs commit order.
+		// adjInvFrac = mean fraction of adjacent commit pairs that execute reversed.
+		fmt.Printf("%-22s %3s %9s %10s %10s %12s %10s\n",
+			"policy", "W", "blocks", "vMono_bad", "avgInv%", "avgAdjInv%", "maxInv%")
+	} else {
+		fmt.Printf("%-22s %3s %9s %8s %8s %9s %7s %16s %16s\n",
+			"policy", "W", "blocks", "util", "aggIBPg", "aggSpdup", "fwd%", "util(nat/fwd)", "ibpG(nat/fwd)")
+	}
 
 	for _, pname := range policies {
 		for _, ws := range workers {
@@ -120,9 +130,15 @@ func main() {
 			}
 			a := aggregate(mets)
 			totalCap := gas * effWorkers
-			fmt.Printf("%-22s %3s %9d %8.4f %8.2f %9.3f %6.1f%% %7.2f/%-7.2f %7.2f/%-7.2f\n",
-				pname, ws, summary.PackedBlockCount, summary.AveragePackedUtilization,
-				a.aggIBPGas, a.aggSpeedup, 100*a.forcedFrac, a.natUtil, a.fwdUtil, a.natIBPGas, a.fwdIBPGas)
+			if orderCheck {
+				fmt.Printf("%-22s %3s %9d %10d %9.2f%% %11.2f%% %9.2f%%\n",
+					pname, ws, summary.PackedBlockCount, a.vMonoBad,
+					100*a.avgInvFrac, 100*a.avgAdjInvFrac, 100*a.maxInv)
+			} else {
+				fmt.Printf("%-22s %3s %9d %8.4f %8.2f %9.3f %6.1f%% %7.2f/%-7.2f %7.2f/%-7.2f\n",
+					pname, ws, summary.PackedBlockCount, summary.AveragePackedUtilization,
+					a.aggIBPGas, a.aggSpeedup, 100*a.forcedFrac, a.natUtil, a.fwdUtil, a.natIBPGas, a.fwdIBPGas)
+			}
 			aggRows = append(aggRows, []string{
 				pname, ws, strconv.FormatUint(totalCap, 10),
 				strconv.Itoa(summary.PackedBlockCount), strconv.Itoa(summary.PackedTxCount),
@@ -151,6 +167,9 @@ type agg struct {
 	// under-fill of forced blocks is visible directly.
 	forcedFrac                             float64
 	natUtil, fwdUtil, natIBPGas, fwdIBPGas float64
+	// execution-vs-commit order analysis
+	vMonoBad                          int     // blocks not in commit order (should be 0)
+	avgInvFrac, avgAdjInvFrac, maxInv float64 // mean / max inversion fractions
 }
 
 func aggregate(mets []repack.BlockMetric) agg {
@@ -210,6 +229,30 @@ func aggregate(mets []repack.BlockMetric) agg {
 	if nFwd > 0 {
 		a.fwdUtil = fwdUtilSum / float64(nFwd)
 		a.fwdIBPGas = fwdIBPgSum / float64(nFwd)
+	}
+	// execution-vs-commit order: only blocks with >=2 txs contribute a fraction.
+	var invSum, adjSum float64
+	var nOrder float64
+	for _, m := range mets {
+		if !m.VMonotone {
+			a.vMonoBad++
+		}
+		if m.TxCount < 2 {
+			continue
+		}
+		pairs := float64(m.TxCount) * float64(m.TxCount-1) / 2
+		invFrac := float64(m.ExecCommitInversions) / pairs
+		adjFrac := float64(m.AdjExecCommitInversions) / float64(m.TxCount-1)
+		invSum += invFrac
+		adjSum += adjFrac
+		if invFrac > a.maxInv {
+			a.maxInv = invFrac
+		}
+		nOrder++
+	}
+	if nOrder > 0 {
+		a.avgInvFrac = invSum / nOrder
+		a.avgAdjInvFrac = adjSum / nOrder
 	}
 	if sumChain > 0 {
 		a.aggIBP = float64(sumTx) / float64(sumChain)

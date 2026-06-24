@@ -1,6 +1,9 @@
 package repack
 
-import "strconv"
+import (
+	"sort"
+	"strconv"
+)
 
 // offlineKeyString formats a hashed access key the same way newOfflineCandidate
 // (accessSetFromHashes) does, so exclusion sets match the candidates' keys.
@@ -42,6 +45,21 @@ type BlockMetric struct {
 	// Forced is true when the builder flushed this block at a lookahead boundary /
 	// Finish, false when the policy sealed it naturally on fill.
 	Forced bool
+	// --- execution-vs-commit order analysis ---
+	// VMonotone is true when block.Txs is in non-decreasing validation (commit)
+	// packed order — i.e. the block is ordered by commit order (txIndex == commit
+	// order), which the deterministic executor's validation chain relies on. Should
+	// always be true (SortByValidatePosition); false flags a packing bug.
+	VMonotone bool
+	// ExecCommitInversions is the number of tx pairs (i<j in commit order) whose
+	// EXECUTION order under the packed (gas, workerID) total order is reversed
+	// (i executes after j). These are the "executed in the opposite order of
+	// commit" cases — a tx that commits earlier but executes later, the shape that
+	// risks a stale read and re-execution when the pair is RAW-dependent.
+	ExecCommitInversions int
+	// AdjExecCommitInversions is the same restricted to adjacent commit-order pairs
+	// (i, i+1): how often the next-to-commit tx actually executes first.
+	AdjExecCommitInversions int
 }
 
 // ReplayCaptureBlockMetrics runs the given policy over a captured stream and
@@ -216,5 +234,60 @@ func blockMetric(index int, eb *EmittedBlock, constraints Constraints) BlockMetr
 	} else {
 		m.Speedup = 1
 	}
+	m.VMonotone, m.ExecCommitInversions, m.AdjExecCommitInversions = orderStats(packed.Txs)
 	return m
+}
+
+// orderStats analyses a block whose Txs are in commit (validation) order. It
+// returns whether that order is actually monotone in validation packed position
+// (a sanity check on SortByValidatePosition), plus the number of total and
+// adjacent inversions between EXECUTION packed order and commit order — the
+// "executed before a tx that commits earlier" cases that the deterministic
+// executor's optimistic validation turns into re-executions when the inverted
+// pair is RAW-dependent.
+func orderStats(txs []PackedTx) (vMonotone bool, inversions, adjInversions int) {
+	n := len(txs)
+	vMonotone = true
+	if n < 2 {
+		return vMonotone, 0, 0
+	}
+	// Commit order is the slice order; verify V positions are non-decreasing.
+	for i := 1; i < n; i++ {
+		if packedAfter(txs[i-1].Validate, txs[i].Validate) {
+			vMonotone = false
+			break
+		}
+	}
+	// execRank[commitIdx] = rank of the tx in EXECUTION packed order.
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		return packedAfter(txs[order[b]].Execute, txs[order[a]].Execute)
+	})
+	execRank := make([]int, n)
+	for r, commitIdx := range order {
+		execRank[commitIdx] = r
+	}
+	for i := 0; i < n; i++ {
+		if i+1 < n && execRank[i] > execRank[i+1] {
+			adjInversions++
+		}
+		for j := i + 1; j < n; j++ {
+			if execRank[i] > execRank[j] {
+				inversions++
+			}
+		}
+	}
+	return vMonotone, inversions, adjInversions
+}
+
+// packedAfter reports whether placement a is strictly after b under the executor's
+// packed (gas, workerID) total order.
+func packedAfter(a, b Placement) bool {
+	if a.StartGas != b.StartGas {
+		return a.StartGas > b.StartGas
+	}
+	return a.WorkerID > b.WorkerID
 }

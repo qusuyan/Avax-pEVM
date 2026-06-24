@@ -132,6 +132,13 @@ type CrossWorkerTunableConfig struct {
 	// fits anywhere. This trades a little large-tx latency for much denser
 	// blocks. Set to roughly the minimum transaction gas (e.g. 21000).
 	MarkFullProbeGas uint64
+
+	// FoldCommutative reverts the delta-aware relaxation: when true, commutative
+	// balance-delta writes (CommWriteSet) are treated as ordinary conflicting
+	// writes (WAW-gated), reproducing the pre-fix "respect-WAW" schedule. Used to
+	// A/B the deterministic executor on skip-WAW vs respect-WAW blocks. Default
+	// false (skip WAW, the production behavior).
+	FoldCommutative bool
 }
 
 type CrossWorkerTunablePolicy struct {
@@ -251,6 +258,11 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		}
 		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
 			validateFloor = v + 2
+		}
+		if p.config.FoldCommutative {
+			if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
+				validateFloor = v + 2
+			}
 		}
 	}
 	// Emit-trigger correctness gate: if the probe has deferred an earlier

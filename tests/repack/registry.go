@@ -64,6 +64,10 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// cross-sender state conflicts reorder. Recovers most of the fill gain that
 	// the conflict-safe probe loses to hot-contract cascades.
 	"cw_fillsender":     {PolicyName: "cw_fillsender", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender},
+	// cw_fillsender_foldwaw is cw_fillsender but WAW-respecting (commutative deltas
+	// gated as ordinary writes), for A/B-ing the deterministic executor on
+	// skip-WAW vs respect-WAW blocks in the e2e benchmark.
+	"cw_fillsender_foldwaw": {PolicyName: "cw_fillsender_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender, FoldCommutative: true},
 	"cw_fillsender100k": {PolicyName: "cw_fillsender100k", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 100_000, ProbeTaint: ProbeTaintSender},
 
 	// cross_worker is the recommended improved configuration the goal command
@@ -95,4 +99,9 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// once the spurious coinbase WAW was removed (load-balanced exec + earliest V).
 	"cw_ll_early":      {PolicyName: "cw_ll_early", Exec: ExecLeastLoaded, Val: ValEarliest},
 	"cw_ll_localearly": {PolicyName: "cw_ll_localearly", Exec: ExecLeastLoaded, Val: ValLocalElseEarliest},
+
+	// cross_worker_foldwaw = cross_worker but WAW-respecting (commutative deltas
+	// gated as ordinary writes). Used to A/B the deterministic executor on
+	// skip-WAW (cross_worker) vs respect-WAW (this) blocks.
+	"cross_worker_foldwaw": {PolicyName: "cross_worker_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, FoldCommutative: true},
 }

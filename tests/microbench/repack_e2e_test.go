@@ -251,7 +251,7 @@ func (c repackE2EConfig) blockGasLimit() uint64 {
 // per-worker lane's capacity (per-worker gas budget / minGasPerTx — independent of the
 // worker count) when neither BatchSize nor MempoolScale is set. A larger pool gives the
 // packing policy more (mostly non-conflicting) candidates per block to choose from.
-const defaultMempoolScale = 8.0
+const defaultMempoolScale = 12
 
 // mempoolScale returns the candidate-pool multiple used to derive BatchSize when it
 // is not set explicitly. Precedence: cfg.MempoolScale, then the REPACK_OVERLOAD env

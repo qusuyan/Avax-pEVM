@@ -659,25 +659,38 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 
 // drainFiller is the boundary/Finish drain for a PendingBeforeEmitFiller policy.
 // It implements the "fill remaining space at the end of a block" trade-off:
-// before sealing the current block it tops it off from pending regardless of
-// conflict (retry=true), so a partial block is not emitted while pending could
-// still fill it.
+// before sealing a block it tops it off from pending regardless of conflict
+// (retry=true), so a partial block is not emitted while pending could still fill
+// it.
 //
-// At a lookahead boundary (flushTail=false) only the current block is topped off
-// and emitted; any pending overflow is left for a future batch (it will top off
-// the next block at its boundary). The top-off uses stopAfterEmit so it never
-// cascades into fresh blocks — replay into a fresh block would seed it with
-// RAW-clean content, which belongs to the conflict-only first-pass path.
+// The top-off is unbounded (stopAfterEmit=false): it packs the WHOLE pending pool
+// into full blocks via the gas-fit retry path, cascading into a fresh block each
+// time the current one fills. So a drain exhausts the window's deferred
+// transactions across as many blocks as they need, rather than emitting one block
+// and stranding the overflow for a future batch. (This is what the lookahead/pack
+// path wants; the per-batch one-block-per-window service cap is enforced
+// separately in perBatchEmission.endBatch, which drives the builder directly
+// rather than through here — only its end-of-stream finish reaches drainFiller,
+// where no cap applies.)
 //
-// At end-of-stream (flushTail=true) there is no further stream to build fresh
-// blocks from, so the remaining pending is packed into full blocks via an
-// unbounded top-off (retry=true) rather than stranded or dribbled out as
-// singletons.
+// Seeding a fresh block via first-pass admission instead of the gas-fit top-off
+// would degenerate: at a boundary the pending pool is the deferred RAW-clean
+// leftovers, so first-pass admission would take one seed tx per block and
+// re-defer the rest — an endless stream of singletons.
+//
+// replayPending is non-forcing, so once pending is exhausted the final
+// under-filled block is left open. flushTail decides its fate, mirroring
+// drainCurrentAndPending: at a lookahead boundary (flushTail=false) the stream
+// continues, so the open tail block is kept to keep filling from the next batch's
+// transactions; at end-of-stream (flushTail=true) there is no further stream, so
+// the tail is force-emitted.
 func (b *TxnBatchBuilder) drainFiller(flushTail bool) ([]*EmittedBlock, error) {
-	stopAfterEmit := !flushTail
-	out, _, err := b.replayPending(stopAfterEmit, true)
+	out, _, err := b.replayPending(false /*stopAfterEmit*/, true /*retry*/)
 	if err != nil {
 		return nil, err
+	}
+	if !flushTail {
+		return out, nil
 	}
 	emitted, err := b.forceEmitCurrentBlock()
 	if err != nil {

@@ -14,12 +14,13 @@ func veryBadTx(nonce uint64) *types.Transaction {
 	return types.NewTransaction(nonce, common.HexToAddress("0x1"), nil, 21_000, nil, nil)
 }
 
-// TestVeryBadBuilderPreEmitFillTopsOffAndEmitsAtBoundary drives very_bad through
+// TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary drives very_bad through
 // the builder. Every tx after the first is RAW-clean and deferred on first pass;
 // at the lookahead boundary the pre-emit top-off pulls them into the open block
-// (so it is not sealed under-filled) and emits the topped-off block in source
-// order. With ample gas all of them fit one block, so pending drains fully.
-func TestVeryBadBuilderPreEmitFillTopsOffAndEmitsAtBoundary(t *testing.T) {
+// (so it is not sealed under-filled), draining pending. With ample gas all of them
+// fit one block, which — being under-filled — is kept OPEN for the next batch to
+// keep filling (mirroring the non-filler boundary drain), so nothing is emitted.
+func TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary(t *testing.T) {
 	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 1_000_000})
 	if err != nil {
 		t.Fatalf("new very_bad policy: %v", err)
@@ -49,34 +50,36 @@ func TestVeryBadBuilderPreEmitFillTopsOffAndEmitsAtBoundary(t *testing.T) {
 	}
 
 	// Lookahead boundary: top off the open block from pending (all 4 * 21k fit one
-	// 1M-gas block) and emit it in source order. No singleton, pending drained.
+	// 1M-gas block), draining pending. The block is under-filled, so it is left open
+	// for the next batch rather than sealed — no emission at the boundary.
 	out, err := builder.EndTxnBatch(2)
 	if err != nil {
 		t.Fatalf("end batch 2: %v", err)
 	}
-	if len(out) != 1 {
-		t.Fatalf("expected exactly one topped-off block at boundary, got %d", len(out))
-	}
-	txs := out[0].Block.Transactions()
-	if txs.Len() != 4 {
-		t.Fatalf("expected 4 txs in the emitted block, got %d", txs.Len())
-	}
-	for i := 0; i < txs.Len(); i++ {
-		if txs[i].Nonce() != uint64(i) {
-			t.Fatalf("expected source order at index %d, got nonce %d", i, txs[i].Nonce())
-		}
+	if len(out) != 0 {
+		t.Fatalf("expected no emission at boundary (under-filled tail kept open), got %d", len(out))
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending drained by the top-off, got %d", got)
 	}
+	cur := types.Transactions(assembler.current)
+	if cur.Len() != 4 {
+		t.Fatalf("expected all 4 txs topped off into the open block, got %d", cur.Len())
+	}
+	for i := 0; i < cur.Len(); i++ {
+		if cur[i].Nonce() != uint64(i) {
+			t.Fatalf("expected source order at index %d, got nonce %d", i, cur[i].Nonce())
+		}
+	}
 }
 
-// TestVeryBadBuilderPreEmitFillEmitsFullBlockAndLeavesOverflowPending checks the
-// overflow path at a lookahead boundary: the top-off fills the current block to
-// capacity and emits it, while the overflow tx is left in pending for a future
-// batch — the top-off does not cascade into a fresh block (that would seed it
-// with RAW-clean content, which belongs to the conflict-only first-pass path).
-func TestVeryBadBuilderPreEmitFillEmitsFullBlockAndLeavesOverflowPending(t *testing.T) {
+// TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary checks the overflow path
+// at a lookahead boundary: the top-off fills the current block to capacity and
+// emits it, then cascades the overflow into a fresh block. The whole window's
+// pending is exhausted (across as many blocks as it needs) rather than one block
+// being emitted and the overflow stranded in pending. The final under-filled block
+// is left open for the next batch (it is not sealed at the boundary).
+func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 	// Exactly two 21k txs fit per block.
 	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000})
 	if err != nil {
@@ -96,23 +99,24 @@ func TestVeryBadBuilderPreEmitFillEmitsFullBlockAndLeavesOverflowPending(t *test
 	}
 
 	// Lookahead boundary (lookahead=1): top off tx1 (block full at tx0+tx1), then
-	// tx2 overflows -> emit [tx0,tx1] and leave tx2 pending for a future batch.
+	// tx2 overflows -> emit [tx0,tx1] and cascade tx2 into a fresh block. That tail
+	// block is under-filled, so it is left open for the next batch, not sealed.
 	out, err := builder.EndTxnBatch(1)
 	if err != nil {
 		t.Fatalf("end batch 1: %v", err)
 	}
 	if len(out) != 1 {
-		t.Fatalf("expected exactly one full block emitted at boundary, got %d", len(out))
+		t.Fatalf("expected one full block emitted as the window drains, got %d", len(out))
 	}
-	txs := out[0].Block.Transactions()
-	if txs.Len() != 2 || txs[0].Nonce() != 0 || txs[1].Nonce() != 1 {
-		t.Fatalf("expected emitted full block [0 1], got %v", nonces(txs))
+	first := out[0].Block.Transactions()
+	if first.Len() != 2 || first[0].Nonce() != 0 || first[1].Nonce() != 1 {
+		t.Fatalf("expected emitted full block [0 1], got %v", nonces(first))
 	}
-	if got := builder.pending.len(); got != 1 {
-		t.Fatalf("expected overflow tx2 left pending, got %d", got)
+	if got := builder.pending.len(); got != 0 {
+		t.Fatalf("expected pending exhausted at boundary, got %d", got)
 	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected no fresh block started at boundary, got %d txs in current", got)
+	if got := len(assembler.current); got != 1 || assembler.current[0].Nonce() != 2 {
+		t.Fatalf("expected overflow tx2 cascaded into the open tail block, got %v", nonces(types.Transactions(assembler.current)))
 	}
 }
 

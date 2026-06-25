@@ -20,8 +20,12 @@ func veryBadTx(nonce uint64) *types.Transaction {
 // (so it is not sealed under-filled), draining pending. With ample gas all of them
 // fit one block, which — being under-filled — is kept OPEN for the next batch to
 // keep filling (mirroring the non-filler boundary drain), so nothing is emitted.
+//
+// GasLimit 200k keeps the 5% warm-up (10k) below a single 21k tx, so only the first
+// tx is admitted blindly and tx1+ defer on conflict — isolating the top-off logic
+// from the warm-up (which has its own tests).
 func TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary(t *testing.T) {
-	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 1_000_000})
+	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 200_000})
 	if err != nil {
 		t.Fatalf("new very_bad policy: %v", err)
 	}
@@ -120,6 +124,206 @@ func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 	}
 }
 
+// TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow pins that EVERY block
+// produced during the drain is bad-packed — including the one opened right after a
+// bad-pack pass overflows and seals a block. The deferred pool is a c-chain
+// [tx2,tx3,tx4] that overflows the first drain block, followed by a non-adjacent
+// d-conflict pair [tx4 writes d, tx5 independent, tx6 reads d]. After [tx2,tx3] seals
+// (tx4 overflows), the next block must again bad-pack: seed tx4, skip independent tx5,
+// pull in conflicting tx6 -> [tx4,tx6] (RAW depth 2). Falling through to a sequential
+// fill after the overflow would instead pack the adjacent [tx4,tx5] and split the
+// tx4->tx6 chain, so this test fails if the bad-pack-overflow path stops re-packing.
+func TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow(t *testing.T) {
+	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000}) // two 21k txs per block
+	if err != nil {
+		t.Fatalf("new very_bad policy: %v", err)
+	}
+	assembler := &fakeAssembler{
+		metadataBySeq: map[uint64]TxMetadata{
+			0: {WriteSet: AccessSet{"a": {}}},                              // seeds streaming block
+			1: {ReadSet: AccessSet{"a": {}}},                              // conflicts tx0 -> [tx0,tx1] full
+			2: {WriteSet: AccessSet{"c": {}}},                             // clean vs a -> deferred; c-chain head
+			3: {ReadSet: AccessSet{"c": {}}, WriteSet: AccessSet{"c": {}}}, // chains on tx2 -> [tx2,tx3] full
+			4: {ReadSet: AccessSet{"c": {}}, WriteSet: AccessSet{"d": {}}}, // reads c (overflows [tx2,tx3]); writes d
+			5: {WriteSet: AccessSet{"e": {}}},                             // independent -> deferred
+			6: {ReadSet: AccessSet{"d": {}}},                             // reads d -> conflicts tx4 (non-adjacent)
+		},
+	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 1)
+
+	for seq := uint64(0); seq < 7; seq++ {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+			t.Fatalf("process tx %d: %v", seq, err)
+		}
+	}
+	if got := builder.pending.len(); got != 5 {
+		t.Fatalf("expected tx2..tx6 pending, got %d", got)
+	}
+
+	out, err := builder.EndTxnBatch(1)
+	if err != nil {
+		t.Fatalf("end batch 1: %v", err)
+	}
+	// Three blocks seal during the drain: [tx0,tx1] (streaming), [tx2,tx3] (c-chain
+	// overflow), [tx4,tx6] (bad-packed after the overflow). tx5 is left in the open tail.
+	if len(out) != 3 {
+		t.Fatalf("expected three blocks sealed during the drain, got %d", len(out))
+	}
+	if b0 := out[0].Block.Transactions(); b0.Len() != 2 || b0[0].Nonce() != 0 || b0[1].Nonce() != 1 {
+		t.Fatalf("expected streaming block [0 1], got %v", nonces(b0))
+	}
+	if b1 := out[1].Block.Transactions(); b1.Len() != 2 || b1[0].Nonce() != 2 || b1[1].Nonce() != 3 {
+		t.Fatalf("expected c-chain block [2 3], got %v", nonces(b1))
+	}
+	b2 := out[2].Block.Transactions()
+	if b2.Len() != 2 || b2[0].Nonce() != 4 || b2[1].Nonce() != 6 {
+		t.Fatalf("expected bad-packed post-overflow block [4 6] (not sequential [4 5]), got %v", nonces(b2))
+	}
+	if out[2].Packed == nil {
+		t.Fatalf("expected packed block metadata on the post-overflow block")
+	} else if out[2].Packed.LongestChain != 2 {
+		t.Fatalf("expected post-overflow block RAW depth 2 (tx4->tx6), got %d", out[2].Packed.LongestChain)
+	}
+	if got := builder.pending.len(); got != 0 {
+		t.Fatalf("expected pending exhausted at boundary, got %d", got)
+	}
+	if got := len(assembler.current); got != 1 || assembler.current[0].Nonce() != 5 {
+		t.Fatalf("expected independent tx5 in the open tail block, got %v", nonces(types.Transactions(assembler.current)))
+	}
+}
+
+// TestVeryBadBuilderBoundaryDrainBadPacksBeforeSequentialFill is the decisive check
+// that the boundary drain re-packs the deferred pool "in a bad way" (RAW-preferring)
+// before topping it off sequentially, rather than packing it in pure source order.
+//
+// At the boundary the pending pool is [tx2 writes C, tx3 independent, tx4 reads C].
+// tx2 and tx4 conflict but are NOT adjacent in source order. A pure sequential fill
+// would pack the adjacent pair [tx2,tx3] and split the tx2->tx4 RAW chain across two
+// blocks. Bad-packing instead seeds a fresh block with tx2, skips the independent
+// tx3, and pulls in the conflicting tx4 — grouping [tx2,tx4] into one block (RAW
+// depth 2) and deferring tx3.
+func TestVeryBadBuilderBoundaryDrainBadPacksBeforeSequentialFill(t *testing.T) {
+	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000}) // two 21k txs per block
+	if err != nil {
+		t.Fatalf("new very_bad policy: %v", err)
+	}
+	assembler := &fakeAssembler{
+		metadataBySeq: map[uint64]TxMetadata{
+			0: {WriteSet: AccessSet{"a": {}}}, // seeds the streaming block, writes a
+			1: {ReadSet: AccessSet{"a": {}}},  // RAW conflict with tx0 -> fills [tx0,tx1]
+			2: {WriteSet: AccessSet{"c": {}}}, // RAW-clean vs a -> deferred; writes c
+			3: {WriteSet: AccessSet{"d": {}}}, // RAW-clean, independent -> deferred
+			4: {ReadSet: AccessSet{"c": {}}},  // RAW-clean vs a -> deferred; reads c (conflicts tx2)
+		},
+	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 1)
+
+	// Streaming: tx0 seeds the block, tx1 conflicts and fills [tx0,tx1], and tx2..tx4
+	// are all RAW-clean against {a} so they defer to pending.
+	for seq := uint64(0); seq < 5; seq++ {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+			t.Fatalf("process tx %d: %v", seq, err)
+		}
+	}
+	if got := builder.pending.len(); got != 3 {
+		t.Fatalf("expected tx2, tx3, tx4 pending, got %d", got)
+	}
+
+	out, err := builder.EndTxnBatch(1)
+	if err != nil {
+		t.Fatalf("end batch 1: %v", err)
+	}
+	// Two blocks seal during the drain: the streaming [tx0,tx1], then the bad-packed
+	// [tx2,tx4]; the independent tx3 is left in the open tail block.
+	if len(out) != 2 {
+		t.Fatalf("expected two blocks sealed during the drain, got %d", len(out))
+	}
+	if first := out[0].Block.Transactions(); first.Len() != 2 || first[0].Nonce() != 0 || first[1].Nonce() != 1 {
+		t.Fatalf("expected streaming block [0 1], got %v", nonces(first))
+	}
+	second := out[1].Block.Transactions()
+	if second.Len() != 2 || second[0].Nonce() != 2 || second[1].Nonce() != 4 {
+		t.Fatalf("expected bad-packed block [2 4] (conflict grouped, tx3 skipped), got %v", nonces(second))
+	}
+	// The grouped block carries the reconstructed RAW chain tx2->tx4 (depth 2), which a
+	// sequential [tx2,tx3] fill would not.
+	if out[1].Packed == nil {
+		t.Fatalf("expected packed block metadata on the bad-packed block")
+	} else if out[1].Packed.LongestChain != 2 {
+		t.Fatalf("expected bad-packed block to have RAW depth 2, got %d", out[1].Packed.LongestChain)
+	}
+	if got := builder.pending.len(); got != 0 {
+		t.Fatalf("expected pending exhausted at boundary, got %d", got)
+	}
+	if got := len(assembler.current); got != 1 || assembler.current[0].Nonce() != 3 {
+		t.Fatalf("expected independent tx3 in the open tail block, got %v", nonces(types.Transactions(assembler.current)))
+	}
+}
+
+// TestVeryBadBuilderFinishBadPacksOverflowAndForceEmitsTail covers the end-of-stream
+// (flushTail=true) drain, exercising both the bad-pack overflow cascade and the tail
+// force-emit. The deferred pool is a RAW chain on key c [tx2,tx3,tx4] (each reads and
+// writes c) that is clean against the full streaming block [tx0,tx1] (on key a).
+// Finish: (1) tops off and seals the full streaming block [tx0,tx1]; (2) bad-packs the
+// chain into [tx2,tx3] until tx4 overflows the block, reseeding a fresh one; (3)
+// force-emits the under-filled tail [tx4]. Every deferred tx is emitted — the final
+// block is not stranded at end-of-stream.
+func TestVeryBadBuilderFinishBadPacksOverflowAndForceEmitsTail(t *testing.T) {
+	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000}) // two 21k txs per block
+	if err != nil {
+		t.Fatalf("new very_bad policy: %v", err)
+	}
+	assembler := &fakeAssembler{
+		metadataBySeq: map[uint64]TxMetadata{
+			0: {WriteSet: AccessSet{"a": {}}},                              // seeds streaming block
+			1: {ReadSet: AccessSet{"a": {}}},                              // conflicts tx0 -> [tx0,tx1] full
+			2: {ReadSet: AccessSet{"c": {}}, WriteSet: AccessSet{"c": {}}}, // clean vs a -> deferred; c-chain head
+			3: {ReadSet: AccessSet{"c": {}}, WriteSet: AccessSet{"c": {}}}, // reads/writes c -> chains on tx2
+			4: {ReadSet: AccessSet{"c": {}}, WriteSet: AccessSet{"c": {}}}, // reads/writes c -> chains on tx3
+		},
+	}
+	builder := newTestTxnBatchBuilder(policy, assembler, 100) // large lookahead: drain only at Finish
+
+	for seq := uint64(0); seq < 5; seq++ {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+			t.Fatalf("process tx %d: %v", seq, err)
+		}
+	}
+	if got := builder.pending.len(); got != 3 {
+		t.Fatalf("expected the c-chain tx2,tx3,tx4 pending, got %d", got)
+	}
+
+	out, err := builder.Finish()
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	if len(out) != 3 {
+		t.Fatalf("expected three blocks at end-of-stream, got %d", len(out))
+	}
+	if b0 := out[0].Block.Transactions(); b0.Len() != 2 || b0[0].Nonce() != 0 || b0[1].Nonce() != 1 {
+		t.Fatalf("expected streaming block [0 1], got %v", nonces(b0))
+	}
+	b1 := out[1].Block.Transactions()
+	if b1.Len() != 2 || b1[0].Nonce() != 2 || b1[1].Nonce() != 3 {
+		t.Fatalf("expected bad-packed chain block [2 3], got %v", nonces(b1))
+	}
+	if out[1].Packed == nil {
+		t.Fatalf("expected packed block metadata on the bad-packed chain block")
+	} else if out[1].Packed.LongestChain != 2 {
+		t.Fatalf("expected bad-packed chain block RAW depth 2, got %d", out[1].Packed.LongestChain)
+	}
+	b2 := out[2].Block.Transactions()
+	if b2.Len() != 1 || b2[0].Nonce() != 4 {
+		t.Fatalf("expected force-emitted tail [4], got %v", nonces(b2))
+	}
+	if got := builder.pending.len(); got != 0 {
+		t.Fatalf("expected pending fully drained at end-of-stream, got %d", got)
+	}
+	if got := len(assembler.current); got != 0 {
+		t.Fatalf("expected no open block after Finish, got %d", got)
+	}
+}
+
 // TestVeryBadBuilderPostEmitReplayUsesFirstPassAdmission is the decisive check for
 // the retry scoping: when a mid-stream emit opens a fresh block, the post-emit
 // pending replay must use first-pass admission (retry=false), NOT the end-of-block
@@ -172,8 +376,12 @@ func TestVeryBadBuilderPostEmitReplayUsesFirstPassAdmission(t *testing.T) {
 // path (untested by the lookahead-based tests above): the pre-emit fill must top
 // off the window's open block from pending before the per-batch force-emit, so the
 // emitted block holds all txns rather than a singleton.
+//
+// GasLimit 100k keeps the 5% warm-up (5k) below a single 21k tx, so only tx0 is
+// admitted blindly and tx1+ defer on conflict — isolating the top-off from the
+// warm-up.
 func TestVeryBadPerBatchEmissionTopsOffBeforeForceEmit(t *testing.T) {
-	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 1_000_000})
+	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 100_000})
 	if err != nil {
 		t.Fatalf("new very_bad policy: %v", err)
 	}

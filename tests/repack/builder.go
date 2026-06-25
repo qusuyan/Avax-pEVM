@@ -658,36 +658,61 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 }
 
 // drainFiller is the boundary/Finish drain for a PendingBeforeEmitFiller policy.
-// It implements the "fill remaining space at the end of a block" trade-off:
-// before sealing a block it tops it off from pending regardless of conflict
-// (retry=true), so a partial block is not emitted while pending could still fill
-// it.
+// It exhausts the deferred (pending) pool by packing each block exactly the way
+// the live stream does — fill it "in a bad way" first, then top off the spare
+// capacity — rather than collapsing into a single sequential gas-fit fill.
 //
-// The top-off is unbounded (stopAfterEmit=false): it packs the WHOLE pending pool
-// into full blocks via the gas-fit retry path, cascading into a fresh block each
-// time the current one fills. So a drain exhausts the window's deferred
-// transactions across as many blocks as they need, rather than emitting one block
-// and stranding the overflow for a future batch. (This is what the lookahead/pack
-// path wants; the per-batch one-block-per-window service cap is enforced
-// separately in perBatchEmission.endBatch, which drives the builder directly
-// rather than through here — only its end-of-stream finish reaches drainFiller,
-// where no cap applies.)
+// Each iteration builds and seals one block:
 //
-// Seeding a fresh block via first-pass admission instead of the gas-fit top-off
-// would degenerate: at a boundary the pending pool is the deferred RAW-clean
-// leftovers, so first-pass admission would take one seed tx per block and
-// re-defer the rest — an endless stream of singletons.
+//   1. Bad-pack (retry=false): first-pass admission, identical to PushCandidate on
+//      the live stream, extends the block's RAW dependency chain with conflicting
+//      pending txns and re-defers the RAW-clean ones. The pending pool is not
+//      conflict-free — a tx was deferred because it was RAW-clean against the block
+//      it was first observed against, but the leftovers can still conflict with one
+//      another (and with a freshly-seeded block), so re-running first-pass over them
+//      reconstructs those RAW chains instead of dissolving them into parallel work.
 //
-// replayPending is non-forcing, so once pending is exhausted the final
-// under-filled block is left open. flushTail decides its fate, mirroring
-// drainCurrentAndPending: at a lookahead boundary (flushTail=false) the stream
-// continues, so the open tail block is kept to keep filling from the next batch's
-// transactions; at end-of-stream (flushTail=true) there is no further stream, so
-// the tail is force-emitted.
+//   2. Top-off (retry=true): with no more conflicting candidates to admit, fill the
+//      block's remaining capacity on a pure gas-fit basis so the deferred RAW-clean
+//      txns top it off rather than being stranded or dribbled out as singletons.
+//
+// Both passes use stopAfterEmit=true, so each is bounded to the current block: when
+// a pass overflows and seals a block, the next iteration bad-packs the freshly
+// opened one. The loop runs until pending is exhausted, which it always reaches: the
+// gas-fit top-off either places a tx or (on a non-empty block) flushes and emits, so
+// it never stagnates — a top-off that emits nothing means pending drained fully into
+// the still-open block. Every iteration therefore either emits a block (strictly
+// shrinking pending) or breaks with pending empty.
+//
+// replayPending is non-forcing, so once pending is exhausted the final under-filled
+// block is left open. flushTail decides its fate, mirroring drainCurrentAndPending:
+// at a lookahead boundary (flushTail=false) the stream continues, so the open tail
+// block is kept to keep filling from the next batch's transactions; at end-of-stream
+// (flushTail=true) there is no further stream, so the tail is force-emitted.
 func (b *TxnBatchBuilder) drainFiller(flushTail bool) ([]*EmittedBlock, error) {
-	out, _, err := b.replayPending(false /*stopAfterEmit*/, true /*retry*/)
-	if err != nil {
-		return nil, err
+	var out []*EmittedBlock
+	for b.pending.len() > 0 {
+		// 1) Fill the current block "in a bad way" (RAW-preferring).
+		badPacked, _, err := b.replayPending(true /*stopAfterEmit*/, false /*retry*/)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, badPacked...)
+		if len(badPacked) > 0 {
+			// A conflicting tx overflowed and sealed a full block; bad-pack the next.
+			continue
+		}
+		// 2) Sequentially top off the spare capacity of that block from pending.
+		toppedOff, _, err := b.replayPending(true /*stopAfterEmit*/, true /*retry*/)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, toppedOff...)
+		if len(toppedOff) == 0 {
+			// Neither pass sealed a block: pending drained into the still-open current
+			// block without overflowing it, so there is nothing left to pack.
+			break
+		}
 	}
 	if !flushTail {
 		return out, nil

@@ -42,7 +42,7 @@ func init() {
 	flag.StringVar(&currentStateDirArg, "current-state-dir", "", "Directory containing the VM state snapshot (db and chain-data-dir).")
 	flag.Uint64Var(&endBlockArg, "end-block", 1, "End block height to read (inclusive).")
 	flag.IntVar(&chanSizeArg, "chan-size", 100, "Buffer size for the block stream.")
-	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill, conflict_aware, or cross_worker_conflict.")
+	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill, conflict_aware, cw_baseline, cross_worker, ... (see registry.go).")
 	flag.Uint64Var(&workersArg, "workers", 1, "Number of worker queues available to the packer.")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 0, "Gas limit used by the packer.")
 	flag.UintVar(&lookaheadBatchesArg, "lookahead-batches", 1, "Number of transaction batches visible in each ingestion window.")
@@ -195,20 +195,20 @@ func main() {
 			r.NoError(err)
 			nextSequence++
 			for _, emitted := range emittedBlocks {
-				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
+				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 			}
 		}
 		emittedBlocks, err := txnBatchBuilder.EndTxnBatch(result.Height)
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
-			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
+			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 		}
 	}
 
 	emittedBlocks, err := txnBatchBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
-		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block))
+		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 	}
 
 	summary := summaryBuilder.Summary()

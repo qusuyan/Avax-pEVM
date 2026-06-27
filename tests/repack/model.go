@@ -47,9 +47,21 @@ func Overlaps(a, b AccessSet) bool {
 
 // TxMetadata is the speculative metadata the custom packer needs.
 type TxMetadata struct {
-	GasUsed  uint64
-	ReadSet  AccessSet
+	GasUsed uint64
+	ReadSet AccessSet
+	// WriteSet holds the NON-commutative writes (absolute balance sets, nonce,
+	// code, storage, lifecycle) — the ones whose order matters.
 	WriteSet AccessSet
+	// CommWriteSet holds commutative balance-delta writes (the reward/transfer
+	// increment path). Two txs that only delta-write the same balance do NOT
+	// WAW-conflict, because the MVCC store accumulates deltas commutatively
+	// (mergeBalanceWrites / resolveBalanceWrite). They still create a RAW edge for
+	// a later READER of that balance, and conflict with absolute sets and reads.
+	// Conflict-aware policies gate on this set asymmetrically; order-preserving
+	// single-lane policies ignore it. The dominant member is the coinbase reward
+	// key, written by ~100% of txs and read by ~none, whose spurious WAW otherwise
+	// serializes every block's commit order.
+	CommWriteSet AccessSet
 	// ExecNanos is the wall time to execute this transaction once in isolation
 	// during metadata capture (Executor.ObserveCandidate). It is an executor-
 	// independent per-tx cost used to weight the time-weighted longest chain. 0

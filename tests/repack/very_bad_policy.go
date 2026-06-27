@@ -7,12 +7,20 @@ import (
 	"github.com/ava-labs/libevm/log"
 )
 
+// veryBadWarmupFillPercent is the fraction of the block budget VeryBadPolicy fills
+// with blindly-admitted (conflict-agnostic) transactions before it switches to
+// preferring RAW-conflicting content. A small warm-up prefix seeds the block with
+// several independent transactions instead of letting a single seed dictate the
+// whole block's conflict structure.
+const veryBadWarmupFillPercent = 5
+
 // VeryBadPolicy is a deliberately bad but still rational single-lane packing
 // policy. Like an incentive-driven builder it tries to consume as much block gas
-// as possible; its badness is purely in content selection. On first observation
-// it admits only transactions that create a read-after-write (RAW) conflict with
-// the current block, deferring RAW-clean candidates to pending. That lowers
-// useful parallelism (long RAW chains, low IBP) while keeping the block full.
+// as possible; its badness is purely in content selection. It admits transactions
+// blindly until the current block is veryBadWarmupFillPercent full, then prefers
+// transactions that create a read-after-write (RAW) conflict with the current
+// block, deferring RAW-clean candidates to pending. That lowers useful parallelism
+// (long RAW chains, low IBP) while keeping the block full.
 //
 // The policy implements PendingBeforeEmitFiller: deferred RAW-clean candidates
 // are re-offered through RetryPushCandidate at batch boundaries and admitted
@@ -24,8 +32,13 @@ import (
 // parallelism this policy is designed to produce.
 type VeryBadPolicy struct {
 	constraints Constraints
-	current     PackedBlock
-	usedGas     uint64
+	// warmupGas is the gas-fill level below which PushCandidate admits candidates
+	// blindly (regardless of conflict); at or above it the policy reverts to
+	// admitting only RAW-conflicting candidates. Derived once from the block budget
+	// (veryBadWarmupFillPercent of constraints.GasLimit).
+	warmupGas uint64
+	current   PackedBlock
+	usedGas   uint64
 	// blockWriteSet is the union of the write sets of every transaction already
 	// placed in the current block. A candidate has a RAW conflict iff its read
 	// set overlaps this union. Reset per block.
@@ -48,26 +61,29 @@ func NewVeryBadPolicy(constraints Constraints) (*VeryBadPolicy, error) {
 	}
 	return &VeryBadPolicy{
 		constraints: constraints,
+		warmupGas:   constraints.GasLimit * veryBadWarmupFillPercent / 100,
 		current: PackedBlock{
 			GasLimit: constraints.GasLimit,
 		},
 	}, nil
 }
 
-// PushCandidate handles a fresh stream observation. The first transaction in a
-// block is always admitted (an empty block has no possible conflict); afterwards
-// a candidate is admitted only if it has a RAW conflict with the current block,
-// otherwise it is deferred to pending so the policy keeps preferring
-// RAW-dependent content.
+// PushCandidate handles a fresh stream observation. While the current block is
+// still in its warm-up window (filled below warmupGas), a candidate is admitted
+// blindly regardless of conflict — including the first transaction of a block,
+// since an empty block is always below warmupGas. Once the block fills past
+// warmupGas, a candidate is admitted only if it has a RAW conflict with the
+// current block; otherwise it is deferred to pending so the policy keeps preferring
+// RAW-dependent content for the bulk of the block.
 func (p *VeryBadPolicy) PushCandidate(cand Candidate) (PushResult, error) {
 	if cand.Tx == nil {
 		return PushResult{}, fmt.Errorf("nil tx at sequence %d", cand.Sequence)
 	}
-	if len(p.current.Txs) == 0 || p.hasRawConflict(cand) {
+	if len(p.current.Txs) == 0 || p.usedGas < p.warmupGas || p.hasRawConflict(cand) {
 		return p.include(cand)
 	}
-	// RAW-clean against a non-empty block: defer for now. Pending replay will
-	// re-offer it through RetryPushCandidate at a boundary.
+	// RAW-clean against a non-empty block past warm-up: defer for now. Pending
+	// replay will re-offer it through RetryPushCandidate at a boundary.
 	return PushResult{CandidateIncluded: false}, nil
 }
 

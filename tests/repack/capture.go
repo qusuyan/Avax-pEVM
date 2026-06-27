@@ -51,14 +51,15 @@ type BatchHeader struct {
 
 // CandidateRecord is the captured, EVM-independent view of one candidate.
 type CandidateRecord struct {
-	Sequence     uint64
-	BatchID      uint64
-	GasLimit     uint64 // tx.Gas()
-	SchedulerGas uint64 // Metadata.GasUsed (placement gas)
-	ReceiptGas   uint64 // receipt.GasUsed (utilization numerator)
-	SenderHash   uint64 // FNV-64 of the sender address (identity only)
-	ReadKeys     []uint64
-	WriteKeys    []uint64
+	Sequence      uint64
+	BatchID       uint64
+	GasLimit      uint64 // tx.Gas()
+	SchedulerGas  uint64 // Metadata.GasUsed (placement gas)
+	ReceiptGas    uint64 // receipt.GasUsed (utilization numerator)
+	SenderHash    uint64 // FNV-64 of the sender address (identity only)
+	ReadKeys      []uint64
+	WriteKeys     []uint64 // non-commutative writes
+	CommWriteKeys []uint64 // commutative balance-delta writes (see TxMetadata.CommWriteSet)
 }
 
 // hashAccessKey interns a policy access key string into a 64-bit value. The
@@ -111,13 +112,14 @@ func (c *CaptureWriter) ObserveCandidate(candidate Candidate) error {
 		return nil
 	}
 	rec := &CandidateRecord{
-		Sequence:     candidate.Sequence,
-		BatchID:      candidate.BatchID,
-		GasLimit:     candidate.Tx.Gas(),
-		SchedulerGas: candidate.Metadata.GasUsed,
-		SenderHash:   hashAccessKey(string(candidate.Sender.Bytes())),
-		ReadKeys:     hashAccessSet(candidate.Metadata.ReadSet),
-		WriteKeys:    hashAccessSet(candidate.Metadata.WriteSet),
+		Sequence:      candidate.Sequence,
+		BatchID:       candidate.BatchID,
+		GasLimit:      candidate.Tx.Gas(),
+		SchedulerGas:  candidate.Metadata.GasUsed,
+		SenderHash:    hashAccessKey(string(candidate.Sender.Bytes())),
+		ReadKeys:      hashAccessSet(candidate.Metadata.ReadSet),
+		WriteKeys:     hashAccessSet(candidate.Metadata.WriteSet),
+		CommWriteKeys: hashAccessSet(candidate.Metadata.CommWriteSet),
 	}
 	if candidate.receipt != nil {
 		rec.ReceiptGas = candidate.receipt.GasUsed

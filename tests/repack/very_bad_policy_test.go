@@ -92,6 +92,48 @@ func TestVeryBadPolicyRetryIncludesCleanTxThatPushDefers(t *testing.T) {
 	}
 }
 
+// TestVeryBadPolicyWarmupAdmitsCleanTxnsUntilThreshold pins the warm-up window:
+// until the block is filled past veryBadWarmupFillPercent of the budget, RAW-clean
+// candidates are admitted blindly (not just the first one); once filled past it, a
+// RAW-clean candidate is deferred and only RAW conflicts are admitted. GasLimit
+// 1,000,000 -> warm-up gas 50,000; each tx consumes 20,000 gas.
+func TestVeryBadPolicyWarmupAdmitsCleanTxnsUntilThreshold(t *testing.T) {
+	policy := mustVeryBad(t, 1_000_000) // warm-up gas = 50_000
+
+	// tx0 seeds the block (writes x); usedGas -> 20k.
+	if result, err := policy.PushCandidate(rawCandidate(0, 100_000, 20_000, nil, []string{"x"})); err != nil {
+		t.Fatalf("push tx0: %v", err)
+	} else if !result.CandidateIncluded {
+		t.Fatalf("expected tx0 seed included, got %+v", result)
+	}
+
+	// tx1 is RAW-clean but admitted blindly during warm-up (usedGas 20k < 50k -> 40k).
+	if result, err := policy.PushCandidate(rawCandidate(1, 100_000, 20_000, []string{"y"}, []string{"y"})); err != nil {
+		t.Fatalf("push tx1: %v", err)
+	} else if !result.CandidateIncluded {
+		t.Fatalf("expected RAW-clean tx1 admitted during warm-up, got %+v", result)
+	}
+	// tx2 is RAW-clean, still admitted during warm-up (usedGas 40k < 50k -> 60k).
+	if result, err := policy.PushCandidate(rawCandidate(2, 100_000, 20_000, []string{"z"}, []string{"z"})); err != nil {
+		t.Fatalf("push tx2: %v", err)
+	} else if !result.CandidateIncluded {
+		t.Fatalf("expected RAW-clean tx2 admitted during warm-up, got %+v", result)
+	}
+
+	// usedGas is now 60k >= 50k: warm-up is over, so a RAW-clean candidate defers.
+	if result, err := policy.PushCandidate(rawCandidate(3, 100_000, 20_000, []string{"late"}, []string{"late"})); err != nil {
+		t.Fatalf("push post-warmup clean: %v", err)
+	} else if result.CandidateIncluded {
+		t.Fatalf("expected RAW-clean tx deferred past warm-up, got %+v", result)
+	}
+	// A RAW conflict (reads x, written by tx0) is still admitted past warm-up.
+	if result, err := policy.PushCandidate(rawCandidate(4, 100_000, 20_000, []string{"x"}, nil)); err != nil {
+		t.Fatalf("push conflicting: %v", err)
+	} else if !result.CandidateIncluded {
+		t.Fatalf("expected RAW-conflicting tx admitted past warm-up, got %+v", result)
+	}
+}
+
 func TestVeryBadPolicyIgnoresWarAndWawForFirstPassAdmission(t *testing.T) {
 	policy := mustVeryBad(t, 1_000)
 

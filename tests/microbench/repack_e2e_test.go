@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
@@ -40,7 +41,7 @@ import (
 //
 // Keeping the limit within a couple percent of the real cost matters because
 // admission gates on the gas *limit*, not the gas used (executorCore.commitTx
-// in runtime_state.go, findGap in cross_worker_conflict_policy.go): slack in
+// in runtime_state.go, findGap in cross_worker_tunable_helpers.go): slack in
 // the limit is dead space in every per-worker gas budget.
 func repackTxGasLimit(op OperationType, keysPerTx int, hashRounds int) uint64 {
 	const baseGas = 22_500 // intrinsic tx (21_000) + calldata/dispatch framing
@@ -123,10 +124,15 @@ func sampleKeysPerTx(rng *rand.Rand, mean int, op OperationType) int {
 // Packing policies recognized by newRepackE2EPolicy.
 const (
 	packingPolicySequentialFill = "sequential_fill"
-	// cw_fillsender: the cross-worker policy with the relaxed (per-sender nonce
+	// cross_worker: the cross-worker policy with the relaxed (per-sender nonce
 	// order) fill probe, resolved via repack.NewPolicyByName. Emits a per-block
 	// schedule consumed by the deterministic-prebuilt executor.
-	packingPolicyCrossWorkerFillSender = "cw_fillsender"
+	packingPolicyCrossWorker = "cross_worker"
+	// cross_worker_foldwaw: cross_worker but respect-WAW (commutative deltas
+	// treated as ordinary conflicting writes). Same packing, schedule, and executor
+	// set as cross_worker — used to A/B the deterministic executor on skip-WAW vs
+	// respect-WAW blocks (reexec count + txn/s).
+	packingPolicyCrossWorkerFoldWAW = "cross_worker_foldwaw"
 	// very_bad: the deliberately-bad single-lane policy that prefers RAW-conflicting
 	// content (long dependency chains, low IBP) while still filling blocks. Like
 	// sequential_fill it is single-worker and emits no schedule, so its one queue
@@ -164,11 +170,11 @@ func repackParallelExecutors() map[string][]repackExecSpec {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
 		},
-		packingPolicyCrossWorkerFillSender: {
-			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
-			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
-			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+		packingPolicyCrossWorker: {
 			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
+		},
+		packingPolicyCrossWorkerFoldWAW: {
+			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 		},
 		packingPolicyVeryBad: {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
@@ -245,7 +251,7 @@ func (c repackE2EConfig) blockGasLimit() uint64 {
 // per-worker lane's capacity (per-worker gas budget / minGasPerTx — independent of the
 // worker count) when neither BatchSize nor MempoolScale is set. A larger pool gives the
 // packing policy more (mostly non-conflicting) candidates per block to choose from.
-const defaultMempoolScale = 8.0
+const defaultMempoolScale = 12
 
 // mempoolScale returns the candidate-pool multiple used to derive BatchSize when it
 // is not set explicitly. Precedence: cfg.MempoolScale, then the REPACK_OVERLOAD env
@@ -274,7 +280,7 @@ func (c repackE2EConfig) mempoolScale() float64 {
 // default 8× mempool (defaultMempoolScale).
 //
 // Swept: Zipf; packing × executor (seqfill: serial/seq-validate/block-stm/
-// deterministic; cw_fillsender: those plus deterministic-prebuilt); and worker
+// deterministic; cross_worker: those plus deterministic-prebuilt); and worker
 // count for the parallel executors (serial is single-threaded, one case/packing).
 //
 // Sub-benchmark naming: zipf_{z}/{packing}/{executor}[/w{w}].
@@ -320,10 +326,10 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 	parallelExecutors := repackParallelExecutors()
 
 	// REPACK_PACKINGS (comma-separated policy names) restricts which packings are
-	// built and run, e.g. REPACK_PACKINGS=cw_fillsender. Setups are constructed
+	// built and run, e.g. REPACK_PACKINGS=cross_worker. Setups are constructed
 	// unconditionally per packing (before the -bench filter), so this avoids paying
 	// the packing cost of policies a focused run does not need.
-	packings := []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender, packingPolicyVeryBad}
+	packings := []string{packingPolicySequentialFill, packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW, packingPolicyVeryBad}
 	if v := os.Getenv("REPACK_PACKINGS"); v != "" {
 		want := make(map[string]bool)
 		for _, p := range strings.Split(v, ",") {
@@ -357,6 +363,16 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		}
 	}
 
+	seed := uint64(time.Now().UnixNano())
+	if v := os.Getenv("REPACK_SEED"); v != "" {
+		s, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			b.Fatalf("REPACK_SEED: parse %q: %v", v, err)
+		}
+		seed = s
+	}
+	b.Logf("Using random seed %d\n", seed)
+
 	for _, zs := range zipfVals {
 		for _, packing := range packings {
 			tag := packingTag(packing)
@@ -376,7 +392,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 			for _, w := range workerCounts {
 				packCfg := base
 				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit
-				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(42, 0)))
+				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(seed, 0)))
 				gas := packCfg.blockGasLimit()
 				for _, ex := range parallelExecutors[packing] {
 					setup, schedules, ex, w, gas := setup, schedules, ex, w, gas
@@ -428,8 +444,18 @@ func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
 
 	parallelExecutors := repackParallelExecutors()
 
+	seed := uint64(time.Now().UnixNano())
+	if v := os.Getenv("REPACK_SEED"); v != "" {
+		s, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			b.Fatalf("REPACK_SEED: parse %q: %v", v, err)
+		}
+		seed = s
+	}
+	b.Logf("Using random seed %d\n", seed)
+
 	for _, scale := range repackMempoolScales {
-		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorkerFillSender} {
+		for _, packing := range []string{packingPolicySequentialFill, packingPolicyCrossWorker} {
 			tag := packingTag(packing)
 			scaleTag := fmt.Sprintf("%g", scale)
 
@@ -437,7 +463,7 @@ func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
 			serCfg := base
 			serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit, serCfg.MempoolScale =
 				packing, 1, repackPerWorkerGasLimit, scale
-			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(42, 0)))
+			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(seed, 0)))
 			serGas := serCfg.blockGasLimit()
 			b.Run(fmt.Sprintf("mempool_%s/%s/serial", scaleTag, tag), func(b *testing.B) {
 				runRepackExecution(b, serSetup, nil, "", 0, serGas)
@@ -1080,7 +1106,7 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		blockTotalGas  []uint64
 		blockTotalTime []int64
 	)
-	requireSchedule := cfg.PackingPolicy == packingPolicyCrossWorkerFillSender
+	requireSchedule := cfg.ExecutorType == blockexecutor.ExecutorTypeDeterministicPrebuilt
 	collect := func(emitted []*repack.EmittedBlock) {
 		for _, eb := range emitted {
 			if requireSchedule && eb.Schedule == nil {
@@ -1254,8 +1280,10 @@ func packingTag(policy string) string {
 	switch policy {
 	case packingPolicySequentialFill:
 		return "seqfill"
-	case packingPolicyCrossWorkerFillSender:
-		return "cwfillsender"
+	case packingPolicyCrossWorker:
+		return "cw"
+	case packingPolicyCrossWorkerFoldWAW:
+		return "cwfoldwaw"
 	case packingPolicyVeryBad:
 		return "verybad"
 	default:
@@ -1272,10 +1300,11 @@ func newRepackE2EPolicy(cfg repackE2EConfig) (repack.Policy, error) {
 			GasLimit:         cfg.blockGasLimit(),
 			LookaheadBatches: 1,
 		})
-	case packingPolicyCrossWorkerFillSender:
+	case packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW:
 		// Cross-worker gives each of its workers lanes exactly the per-worker budget;
-		// the block total is therefore per-worker × workers (= blockGasLimit).
-		return repack.NewPolicyByName(packingPolicyCrossWorkerFillSender, repack.Constraints{
+		// the block total is therefore per-worker × workers (= blockGasLimit). The
+		// _foldwaw variant is identical except it gates commutative deltas as writes.
+		return repack.NewPolicyByName(cfg.PackingPolicy, repack.Constraints{
 			Workers:          cfg.workerCount(),
 			GasLimit:         cfg.gasLimit(),
 			LookaheadBatches: 1,
@@ -1491,12 +1520,12 @@ func TestRepackE2ESetupSenderNoncesAreContiguousPrefixes(t *testing.T) {
 }
 
 // TestRepackE2ESetupCrossWorkerEmitsSchedulePerBlock checks the §12 invariant that
-// the cw_fillsender packing emits exactly one non-nil schedule per emitted block
+// the cross_worker packing emits exactly one non-nil schedule per emitted block
 // (the schedule the deterministic-prebuilt executor consumes), exercising the
 // windowed feeder on the cross-worker path.
 func TestRepackE2ESetupCrossWorkerEmitsSchedulePerBlock(t *testing.T) {
 	cfg := smallRepackE2EConfig()
-	cfg.PackingPolicy = packingPolicyCrossWorkerFillSender
+	cfg.PackingPolicy = packingPolicyCrossWorker
 	cfg.NumContracts = 8
 	cfg.NumKeys = 64
 	cfg.NumWorkers = 4

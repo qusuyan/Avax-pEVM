@@ -31,6 +31,13 @@ type EmittedBlock struct {
 	Packed   *PackedBlock
 	Schedule *blockexecutor.Schedule
 	Block    *types.Block
+	// Forced is false when the policy itself emitted this block during candidate
+	// processing (PushCandidate — the block filled up: a "natural" emission), and
+	// true when the builder flushed the still-open current block via
+	// ForceEmitCurrent at a lookahead-batch boundary or at Finish. Forced blocks
+	// are the under-filled tail blocks; natural blocks are the ones the policy
+	// sealed because it ran out of room.
+	Forced bool
 }
 
 // TxnBatchAssembler is the execution/materialization adapter used by
@@ -306,8 +313,8 @@ func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock, schedule *blockexe
 
 // applyPackedOrder reorders the live builder's tx list and receipts to match
 // the order the policy chose for the emitted block, recomputing
-// CumulativeGasUsed and TransactionIndex from that order. For
-// CrossWorkerConflictPolicy the policy's order is "block tx list == V-position
+// CumulativeGasUsed and TransactionIndex from that order. For the cross-worker
+// policy the policy's order is "block tx list == V-position
 // (commit) order", so the resulting CumulativeGasUsed is summed in V-position
 // order — not in the order txs were actually executed by the deterministic
 // scheduler. The consensus contract only requires that receipts and txs share
@@ -447,7 +454,7 @@ func (b *TxnBatchBuilder) Finish() ([]*EmittedBlock, error) {
 	return b.emission.finish(b)
 }
 
-func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockexecutor.Schedule) (*EmittedBlock, error) {
+func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockexecutor.Schedule, forced bool) (*EmittedBlock, error) {
 	if packed == nil {
 		return nil, nil
 	}
@@ -476,6 +483,7 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 		Packed:   packed,
 		Schedule: schedule,
 		Block:    block,
+		Forced:   forced,
 	}, nil
 }
 
@@ -650,26 +658,64 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 }
 
 // drainFiller is the boundary/Finish drain for a PendingBeforeEmitFiller policy.
-// It implements the "fill remaining space at the end of a block" trade-off:
-// before sealing the current block it tops it off from pending regardless of
-// conflict (retry=true), so a partial block is not emitted while pending could
-// still fill it.
+// It exhausts the deferred (pending) pool by packing each block exactly the way
+// the live stream does — fill it "in a bad way" first, then top off the spare
+// capacity — rather than collapsing into a single sequential gas-fit fill.
 //
-// At a lookahead boundary (flushTail=false) only the current block is topped off
-// and emitted; any pending overflow is left for a future batch (it will top off
-// the next block at its boundary). The top-off uses stopAfterEmit so it never
-// cascades into fresh blocks — replay into a fresh block would seed it with
-// RAW-clean content, which belongs to the conflict-only first-pass path.
+// Each iteration builds and seals one block:
 //
-// At end-of-stream (flushTail=true) there is no further stream to build fresh
-// blocks from, so the remaining pending is packed into full blocks via an
-// unbounded top-off (retry=true) rather than stranded or dribbled out as
-// singletons.
+//   1. Bad-pack (retry=false): first-pass admission, identical to PushCandidate on
+//      the live stream, extends the block's RAW dependency chain with conflicting
+//      pending txns and re-defers the RAW-clean ones. The pending pool is not
+//      conflict-free — a tx was deferred because it was RAW-clean against the block
+//      it was first observed against, but the leftovers can still conflict with one
+//      another (and with a freshly-seeded block), so re-running first-pass over them
+//      reconstructs those RAW chains instead of dissolving them into parallel work.
+//
+//   2. Top-off (retry=true): with no more conflicting candidates to admit, fill the
+//      block's remaining capacity on a pure gas-fit basis so the deferred RAW-clean
+//      txns top it off rather than being stranded or dribbled out as singletons.
+//
+// Both passes use stopAfterEmit=true, so each is bounded to the current block: when
+// a pass overflows and seals a block, the next iteration bad-packs the freshly
+// opened one. The loop runs until pending is exhausted, which it always reaches: the
+// gas-fit top-off either places a tx or (on a non-empty block) flushes and emits, so
+// it never stagnates — a top-off that emits nothing means pending drained fully into
+// the still-open block. Every iteration therefore either emits a block (strictly
+// shrinking pending) or breaks with pending empty.
+//
+// replayPending is non-forcing, so once pending is exhausted the final under-filled
+// block is left open. flushTail decides its fate, mirroring drainCurrentAndPending:
+// at a lookahead boundary (flushTail=false) the stream continues, so the open tail
+// block is kept to keep filling from the next batch's transactions; at end-of-stream
+// (flushTail=true) there is no further stream, so the tail is force-emitted.
 func (b *TxnBatchBuilder) drainFiller(flushTail bool) ([]*EmittedBlock, error) {
-	stopAfterEmit := !flushTail
-	out, _, err := b.replayPending(stopAfterEmit, true)
-	if err != nil {
-		return nil, err
+	var out []*EmittedBlock
+	for b.pending.len() > 0 {
+		// 1) Fill the current block "in a bad way" (RAW-preferring).
+		badPacked, _, err := b.replayPending(true /*stopAfterEmit*/, false /*retry*/)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, badPacked...)
+		if len(badPacked) > 0 {
+			// A conflicting tx overflowed and sealed a full block; bad-pack the next.
+			continue
+		}
+		// 2) Sequentially top off the spare capacity of that block from pending.
+		toppedOff, _, err := b.replayPending(true /*stopAfterEmit*/, true /*retry*/)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, toppedOff...)
+		if len(toppedOff) == 0 {
+			// Neither pass sealed a block: pending drained into the still-open current
+			// block without overflowing it, so there is nothing left to pack.
+			break
+		}
+	}
+	if !flushTail {
+		return out, nil
 	}
 	emitted, err := b.forceEmitCurrentBlock()
 	if err != nil {
@@ -688,7 +734,7 @@ func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.emitPackedBlock(block, schedule)
+	return b.emitPackedBlock(block, schedule, true /*forced*/)
 }
 
 // observeCandidate speculatively executes a transaction to obtain its
@@ -734,7 +780,7 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*Emitt
 		if result.CandidateIncluded {
 			return nil, false, fmt.Errorf("policy returned emitted block and included current candidate %s", candidate.Tx.Hash())
 		}
-		emitted, err := b.emitPackedBlock(result.EmittedBlock, result.EmittedSchedule)
+		emitted, err := b.emitPackedBlock(result.EmittedBlock, result.EmittedSchedule, false /*natural: policy filled the block*/)
 		return emitted, false, err
 	}
 	if !result.CandidateIncluded {

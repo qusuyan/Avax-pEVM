@@ -7,7 +7,7 @@ import "fmt"
 // sync with the switch below — it is the single source of truth tests enumerate
 // (together with tunableConfigs) to assert interface conformance across every
 // registered policy.
-var basePolicyNames = []string{"sequential_fill", "conflict_aware", "cross_worker_conflict", "very_bad"}
+var basePolicyNames = []string{"sequential_fill", "conflict_aware", "very_bad"}
 
 // NewPolicyByName constructs a packing policy by its registered name. Shared by
 // the pack CLI and the offline replay harness so both resolve names the same way.
@@ -19,8 +19,6 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 		return NewConflictAwarePolicy(constraints)
 	case "very_bad":
 		return NewVeryBadPolicy(constraints)
-	case "cross_worker_conflict":
-		return NewCrossWorkerConflictPolicy(constraints)
 	default:
 		if config, ok := tunableConfigs[name]; ok {
 			return NewCrossWorkerTunablePolicy(constraints, config)
@@ -33,8 +31,10 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 // in the utilization investigation. Each isolates one or more knobs from the
 // brief so they can be measured against the baseline.
 var tunableConfigs = map[string]CrossWorkerTunableConfig{
-	// Baseline reproduction (ExecMinGap + ValMinGap): must match
-	// cross_worker_conflict exactly. Used to validate the tunable harness.
+	// cw_baseline is the cross-worker baseline placement (ExecMinGap + ValMinGap) —
+	// the former standalone CrossWorkerConflictPolicy, now a tunable config. The
+	// tunable reproduces its placement exactly and additionally computes the
+	// IBP/critical-chain metrics the old policy omitted.
 	"cw_baseline": {PolicyName: "cw_baseline", Exec: ExecMinGap, Val: ValMinGap},
 
 	// Knob B — validation worker selection.
@@ -64,10 +64,44 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// cross-sender state conflicts reorder. Recovers most of the fill gain that
 	// the conflict-safe probe loses to hot-contract cascades.
 	"cw_fillsender":     {PolicyName: "cw_fillsender", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender},
+	// cw_fillsender_foldwaw is cw_fillsender but WAW-respecting (commutative deltas
+	// gated as ordinary writes), for A/B-ing the deterministic executor on
+	// skip-WAW vs respect-WAW blocks in the e2e benchmark.
+	"cw_fillsender_foldwaw": {PolicyName: "cw_fillsender_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender, FoldCommutative: true},
 	"cw_fillsender100k": {PolicyName: "cw_fillsender100k", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 100_000, ProbeTaint: ProbeTaintSender},
 
 	// cross_worker is the recommended improved configuration the goal command
 	// targets (-policy cross_worker). Currently Knob B (validation-local); the
 	// emit-trigger probe (cw_fill*) is evaluated before being folded in here.
 	"cross_worker": {PolicyName: "cross_worker", Exec: ExecMinGap, Val: ValSameWorkerPreferred},
+
+	// --- IBP / scheduling-slack investigation (2026-06) ---
+	// All layered on the V-local base (cross_worker). They isolate the two
+	// design choices: exec-worker selection (Knob A revisited) and validation
+	// placement (Knob B revisited).
+
+	// Design choice 2 — exec placement. ExecLeastLoaded spreads aggressively;
+	// ExecMinGapLoadTie keeps the idle-minimizing backfill but breaks ties toward
+	// the emptier worker.
+	"cw_exec_ll":    {PolicyName: "cw_exec_ll", Exec: ExecLeastLoaded, Val: ValSameWorkerPreferred},
+	"cw_exec_lltie": {PolicyName: "cw_exec_lltie", Exec: ExecMinGapLoadTie, Val: ValSameWorkerPreferred},
+
+	// Design choice 1 — validation placement. ValEarliest always commits as early
+	// as possible (minimize downstream WAR/WAW floors); ValLocalElseEarliest keeps
+	// V local but, when it must spill, spills to the earliest slot not the min-gap.
+	"cw_val_early":      {PolicyName: "cw_val_early", Exec: ExecMinGap, Val: ValEarliest},
+	"cw_val_localearly": {PolicyName: "cw_val_localearly", Exec: ExecMinGap, Val: ValLocalElseEarliest},
+
+	// Both design choices together.
+	"cw_lltie_localearly": {PolicyName: "cw_lltie_localearly", Exec: ExecMinGapLoadTie, Val: ValLocalElseEarliest},
+
+	// --- delta-aware round (2026-06): combine the two knobs that flipped to wins
+	// once the spurious coinbase WAW was removed (load-balanced exec + earliest V).
+	"cw_ll_early":      {PolicyName: "cw_ll_early", Exec: ExecLeastLoaded, Val: ValEarliest},
+	"cw_ll_localearly": {PolicyName: "cw_ll_localearly", Exec: ExecLeastLoaded, Val: ValLocalElseEarliest},
+
+	// cross_worker_foldwaw = cross_worker but WAW-respecting (commutative deltas
+	// gated as ordinary writes). Used to A/B the deterministic executor on
+	// skip-WAW (cross_worker) vs respect-WAW (this) blocks.
+	"cross_worker_foldwaw": {PolicyName: "cross_worker_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, FoldCommutative: true},
 }

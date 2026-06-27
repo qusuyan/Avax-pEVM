@@ -7,14 +7,14 @@ import (
 	"github.com/ava-labs/libevm/common"
 )
 
-// CrossWorkerTunablePolicy is a configurable generalization of
-// CrossWorkerConflictPolicy used to explore the packing knobs catalogued in
-// `doc/done/utilization_investigation.md`. The baseline configuration (ExecMinGap +
-// ValMinGap, no deferral) reproduces CrossWorkerConflictPolicy exactly; the
-// other configurations toggle one knob at a time so each lever can be measured
-// in isolation. The original policy file is left untouched per the
-// investigation brief; this sibling reuses the package-level helpers
-// (findGap, findValGap, resolveValCollisions, crossQueueState, rankBetter).
+// CrossWorkerTunablePolicy is the single cross-worker packing policy, exposing
+// the placement knobs catalogued in `doc/done/utilization_investigation.md` via
+// CrossWorkerTunableConfig. Its baseline configuration (ExecMinGap + ValMinGap,
+// no deferral) is the original interval-based cross-worker placement — registered
+// as "cw_baseline"; other configurations toggle one knob at a time so each lever
+// can be measured in isolation. (The standalone
+// CrossWorkerConflictPolicy this generalized was removed once it became an exact
+// special case; the shared interval primitives live in cross_worker_common.go.)
 //
 // The dominant finding the investigation surfaced: the baseline scatters
 // validation tasks across workers at the gas positions dictated by each E's
@@ -36,6 +36,17 @@ const (
 	// ExecWorstFit spreads: prefer the worker that ends emptiest after
 	// placement. Ranked by (gap, maxEndAfter asc, workerID).
 	ExecWorstFit
+	// ExecLeastLoaded makes load balance the PRIMARY key: prefer the worker with
+	// the lowest current maxEnd, then smallest gap, then workerID. Spreads work
+	// across workers aggressively (the literal reading of "don't pile onto one
+	// worker"). Trades idle: a conflicting candidate forced onto an empty worker
+	// idles from 0 up to its execFloor.
+	ExecLeastLoaded
+	// ExecMinGapLoadTie keeps min-gap backfill PRIMARY (so sub-floor gaps are still
+	// reclaimed) but breaks gap ties by least-loaded worker instead of lowest
+	// startGas/workerID. Intended to spread independent work while keeping the
+	// idle-minimizing backfill behavior for conflicting work.
+	ExecMinGapLoadTie
 )
 
 // ValStrategy selects which worker hosts a candidate's validation task (Knob B).
@@ -52,6 +63,20 @@ const (
 	// common case fragmentation-free while still letting the topmost E on a
 	// worker validate elsewhere instead of forcing a premature emit.
 	ValSameWorkerPreferred
+	// ValEarliest places V at the globally lowest feasible start gas across all
+	// workers (ties broken by workerID). The commit version of a transaction is
+	// its V.startGas; a writer that lands a low V raises the conflict floor of
+	// every later WAR/WAW dependent by less, so this minimizes the downstream
+	// idle a hot writer imposes. Costs the fragmentation the findings doc warned
+	// about, so it is mainly interesting for write-heavy / hot-key streams.
+	ValEarliest
+	// ValLocalElseEarliest prefers E's worker (no fragmentation) and falls back to
+	// the globally-earliest V (not the min-gap V) when local does not fit. This is
+	// the design-choice-1 heuristic: keep V local in the common case, but when it
+	// must go cross-worker, place it as early as possible to minimize the floor it
+	// imposes on later conflicting transactions rather than wherever the gap is
+	// smallest.
+	ValLocalElseEarliest
 )
 
 // ProbeTaintMode controls how the emit-trigger probe preserves correctness when
@@ -107,6 +132,13 @@ type CrossWorkerTunableConfig struct {
 	// fits anywhere. This trades a little large-tx latency for much denser
 	// blocks. Set to roughly the minimum transaction gas (e.g. 21000).
 	MarkFullProbeGas uint64
+
+	// FoldCommutative reverts the delta-aware relaxation: when true, commutative
+	// balance-delta writes (CommWriteSet) are treated as ordinary conflicting
+	// writes (WAW-gated), reproducing the pre-fix "respect-WAW" schedule. Used to
+	// A/B the deterministic executor on skip-WAW vs respect-WAW blocks. Default
+	// false (skip WAW, the production behavior).
+	FoldCommutative bool
 }
 
 type CrossWorkerTunablePolicy struct {
@@ -117,6 +149,11 @@ type CrossWorkerTunablePolicy struct {
 	currentGasLimit uint64
 	priorWriteV     map[string]uint64
 	priorReadV      map[string]uint64
+	// priorCommWriteV is the per-key index for commutative balance-delta writes,
+	// kept separate from priorWriteV so a candidate's own commutative writes can
+	// gate on prior reads/absolute-sets without gating on prior commutative writes
+	// (delta-vs-delta commutes). Reads still consult it (RAW). See PushCandidate.
+	priorCommWriteV map[string]uint64
 	// priorWriteDepth mirrors priorWriteV: the RAW dependency depth of the latest
 	// writer of each key. A candidate's depth is 1 + max(priorWriteDepth) over the
 	// keys it reads, computed for free in the same loop that derives execFloor from
@@ -176,7 +213,12 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	var predGas uint64
 	var predTime int64
 	for k := range candidate.Metadata.ReadSet {
+		// R-vs-W (RAW): a reader depends on the latest writer of the key, whether
+		// that write was absolute or a commutative delta.
 		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
+			execFloor = v + 2
+		}
+		if v, ok := p.priorCommWriteV[k]; ok && v+2 > execFloor {
 			execFloor = v + 2
 		}
 		if d := p.priorWriteDepth[k]; d+1 > depth {
@@ -193,12 +235,34 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	}
 	gasDepth := predGas + txGasUsed
 	timeDepth := predTime + candidate.Metadata.ExecNanos
+	// Non-commutative writes (W-vs-W / W-vs-R): conflict with prior writes of any
+	// kind and with prior reads.
 	for k := range candidate.Metadata.WriteSet {
+		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+		if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
+			validateFloor = v + 2
+		}
+	}
+	// Commutative balance-delta writes: conflict with prior absolute writes
+	// (delta-after-set) and prior reads (delta-after-read), but NOT with prior
+	// commutative deltas to the same balance — those commute, so no WAW. This is
+	// what frees every tx from the spurious coinbase-reward WAW chain.
+	for k := range candidate.Metadata.CommWriteSet {
 		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
 			validateFloor = v + 2
 		}
 		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
 			validateFloor = v + 2
+		}
+		if p.config.FoldCommutative {
+			if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
+				validateFloor = v + 2
+			}
 		}
 	}
 	// Emit-trigger correctness gate: if the probe has deferred an earlier
@@ -286,7 +350,7 @@ func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGas
 		if !ok {
 			continue
 		}
-		key := p.execKey(gap, startGas, startGas+txGasUsed, q.workerID)
+		key := p.execKey(gap, startGas, startGas+txGasUsed, q.maxEnd(), q.workerID)
 		if best == -1 || key.less(bestKey) {
 			best = i
 			bestStart = startGas
@@ -300,40 +364,38 @@ func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGas
 	return best, bestStart, bestPrevEnd
 }
 
-// execRankKey is the lexicographic ranking key for exec-worker selection. The
-// primary component is always the idle gap; the secondary component depends on
-// the strategy.
-type execRankKey struct {
-	gap      uint64
-	secDesc  bool // if true, secondary is compared descending
-	sec      uint64
-	workerID int
-}
+// execRankKey is a 3-level lexicographic ranking key for exec-worker selection,
+// all levels compared ascending (descending components are stored negated). The
+// strategy decides what each level holds; see execKey.
+type execRankKey struct{ a, b, c int64 }
 
 func (k execRankKey) less(o execRankKey) bool {
-	if k.gap != o.gap {
-		return k.gap < o.gap
+	if k.a != o.a {
+		return k.a < o.a
 	}
-	if k.sec != o.sec {
-		if k.secDesc {
-			return k.sec > o.sec
-		}
-		return k.sec < o.sec
+	if k.b != o.b {
+		return k.b < o.b
 	}
-	return k.workerID < o.workerID
+	return k.c < o.c
 }
 
-func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter uint64, workerID int) execRankKey {
+func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore uint64, workerID int) execRankKey {
 	switch p.config.Exec {
 	case ExecBestFit:
 		// Tightest fit: prefer the highest startGas (consolidate onto fuller
 		// workers, keep emptier workers free for large future candidates).
-		return execRankKey{gap: gap, secDesc: true, sec: startGas, workerID: workerID}
+		return execRankKey{int64(gap), -int64(startGas), int64(workerID)}
 	case ExecWorstFit:
 		// Spread: prefer the worker that ends emptiest after placement.
-		return execRankKey{gap: gap, secDesc: false, sec: endAfter, workerID: workerID}
+		return execRankKey{int64(gap), int64(endAfter), int64(workerID)}
+	case ExecLeastLoaded:
+		// Balance primary: emptiest worker first, then smallest gap.
+		return execRankKey{int64(loadBefore), int64(gap), int64(workerID)}
+	case ExecMinGapLoadTie:
+		// Backfill primary (min gap), but spread on ties by least-loaded worker.
+		return execRankKey{int64(gap), int64(loadBefore), int64(workerID)}
 	default: // ExecMinGap
-		return execRankKey{gap: gap, secDesc: false, sec: startGas, workerID: workerID}
+		return execRankKey{int64(gap), int64(startGas), int64(workerID)}
 	}
 }
 
@@ -347,9 +409,37 @@ func (p *CrossWorkerTunablePolicy) chooseValWorker(eWorker int, validateFloor, q
 			return w, start
 		}
 		return p.valMinGap(validateFloor, queueGasLimit)
+	case ValEarliest:
+		return p.valEarliest(validateFloor, queueGasLimit)
+	case ValLocalElseEarliest:
+		if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
+			return w, start
+		}
+		return p.valEarliest(validateFloor, queueGasLimit)
 	default: // ValMinGap
 		return p.valMinGap(validateFloor, queueGasLimit)
 	}
+}
+
+// valEarliest selects the worker whose feasible V start is the globally lowest
+// (ties by workerID): the earliest possible commit position for this tx. A low
+// commit raises later WAR/WAW dependents' floors by less. Cf. valMinGap, which
+// minimizes the idle gap rather than the absolute start.
+func (p *CrossWorkerTunablePolicy) valEarliest(validateFloor, queueGasLimit uint64) (int, uint64) {
+	best := -1
+	var bestStart uint64
+	for i := range p.queues {
+		q := &p.queues[i]
+		start, _, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+		if !ok {
+			continue
+		}
+		if best == -1 || start < bestStart || (start == bestStart && q.workerID < p.queues[best].workerID) {
+			best = i
+			bestStart = start
+		}
+	}
+	return best, bestStart
 }
 
 func (p *CrossWorkerTunablePolicy) valOnWorker(worker int, validateFloor, queueGasLimit uint64) (int, uint64) {
@@ -379,8 +469,8 @@ func (p *CrossWorkerTunablePolicy) valMinGap(validateFloor, queueGasLimit uint64
 	return best, bestStart
 }
 
-// findValGap mirrors CrossWorkerConflictPolicy.findValGap but reads this
-// policy's placed slice for Rule 3 collision resolution.
+// findValGap runs the shared validation-gap search (cross_worker_common.go)
+// against this policy's placed slice for Rule 3 collision resolution.
 func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLimit uint64, workerID int) (uint64, uint64, bool) {
 	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
 }
@@ -391,6 +481,22 @@ func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64,
 			p.priorWriteV[k] = valStart
 			p.priorWriteDepth[k] = depth // depth of the new latest writer of k
 			p.priorWriteGas[k] = gasDepth
+			p.priorWriteTime[k] = timeDepth
+		}
+	}
+	for k := range meta.CommWriteSet {
+		if cur, ok := p.priorCommWriteV[k]; !ok || valStart > cur {
+			p.priorCommWriteV[k] = valStart
+		}
+		// A later reader of this balance RAW-depends on this delta writer, so keep
+		// the RAW chain bookkeeping current under the index reads consult.
+		if cur, ok := p.priorWriteDepth[k]; !ok || depth > cur {
+			p.priorWriteDepth[k] = depth
+		}
+		if gasDepth > p.priorWriteGas[k] {
+			p.priorWriteGas[k] = gasDepth
+		}
+		if timeDepth > p.priorWriteTime[k] {
 			p.priorWriteTime[k] = timeDepth
 		}
 	}
@@ -539,6 +645,7 @@ func (p *CrossWorkerTunablePolicy) resetCurrent() {
 	p.placed = p.placed[:0]
 	p.priorWriteV = make(map[string]uint64)
 	p.priorReadV = make(map[string]uint64)
+	p.priorCommWriteV = make(map[string]uint64)
 	p.priorWriteDepth = make(map[string]int)
 	p.blockMaxDepth = 0
 	p.priorWriteGas = make(map[string]uint64)

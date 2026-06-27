@@ -164,6 +164,15 @@ func (b *SequentialBlockState) ApplyWriteSet(_ int, _ ObjectVersion, _ int, ws *
 			b.base.SelfDestruct(addr)
 		}
 	})
+	// Finalise per applied transaction, mirroring the canonical serial path
+	// (core.applyTransaction -> statedb.Finalise(true), state_processor.go).
+	// SelfDestruct only marks an object; the deletion (and EIP-158 empty-object
+	// pruning) is realised at Finalise. Without this, a contract created and
+	// self-destructed in one tx (EIP-6780, lifecycleCreatedAndDestructed) would
+	// stay live and remain readable by later txs in the same block, baking a
+	// wrong gas/state into the sealed (repacked) block. Used only by the repack
+	// builder, which applies write sets one committed tx at a time in block order.
+	b.base.Finalise(true)
 	return nil
 }
 

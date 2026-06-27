@@ -28,6 +28,7 @@ type offlineCandidate struct {
 	sender       common.Address
 	read         AccessSet
 	write        AccessSet
+	comm         AccessSet
 }
 
 var offlineDummyTo = common.HexToAddress("0x00000000000000000000000000000000000f1f0")
@@ -53,6 +54,7 @@ func newOfflineCandidate(rec *CandidateRecord) *offlineCandidate {
 		sender:       sender,
 		read:         accessSetFromHashes(rec.ReadKeys),
 		write:        accessSetFromHashes(rec.WriteKeys),
+		comm:         accessSetFromHashes(rec.CommWriteKeys),
 	}
 }
 
@@ -79,7 +81,7 @@ func (a *offlineAssembler) ObserveCandidate(tx *types.Transaction, batchID uint6
 	}
 	return Candidate{
 		Tx:       tx,
-		Metadata: TxMetadata{GasUsed: oc.schedulerGas, ReadSet: oc.read, WriteSet: oc.write},
+		Metadata: TxMetadata{GasUsed: oc.schedulerGas, ReadSet: oc.read, WriteSet: oc.write, CommWriteSet: oc.comm},
 		BatchID:  batchID,
 		Sequence: sequence,
 		Sender:   oc.sender,
@@ -192,7 +194,7 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 	observe := func(emitted []*EmittedBlock) {
 		for _, eb := range emitted {
 			// No IBP writer is set here, so ObserveEmittedBlock never errors.
-			_ = summaryBuilder.ObserveEmittedBlock(*eb.Packed, eb.Block)
+			_ = summaryBuilder.ObserveEmittedBlock(*eb.Packed, eb.Block, eb.Forced)
 			capacity := eb.Packed.GasLimit * constraints.Workers
 			if capacity > 0 {
 				perBlockUtil = append(perBlockUtil, float64(eb.Block.GasUsed())/float64(capacity))

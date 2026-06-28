@@ -2,11 +2,12 @@
 """Sweep-plot analysis for the repack microbenchmark CSV (repack_zipf_sweep.csv,
 produced by parse_repack_sweep.py from BenchmarkRepackEndToEndMicrobench output).
 
-It renders two sweeps x two comparison sets x eight metrics = 32 plots:
+It renders three sweeps x two comparison sets x nine metrics = 54 plots:
 
 Sweeps
-  workers_sweep_zipf1.5 : x = worker count {1,2,4,6,8}, zipf fixed at 1.5
-  zipf_sweep_w8         : x = zipf {0..2.0},            workers fixed at 8
+  workers_sweep_zipf1.25 : x = worker count {1,2,4,6,8}, zipf fixed at 1.25
+  workers_sweep_zipf1.5  : x = worker count {1,2,4,6,8}, zipf fixed at 1.5
+  zipf_sweep_w8          : x = zipf {0..2.0},            workers fixed at 8
 
 Comparison sets (which packing each executor is drawn from)
   setA_best_packing     : serial / sequential-validate / block-stm on seqfill,
@@ -17,16 +18,24 @@ Metrics (one plot each)
   txnsPerSecExec, MgasPerSecExec, cpuUtilPct,
   diskMBs   (= diskReadMBs   + diskWriteMBs,   aggregated read+write),
   diskIOPS  (= diskReadIOPS  + diskWriteIOPS,  aggregated read+write),
+  txsPerBlock (the benchmark's own per-block tx count; reported column, not derived),
   ibpAvg, ibpGasAvg, ibpTimeAvg
     ibpAvg     = tx count / longest RAW dependency chain (unweighted hops).
     ibpGasAvg  = total block gas / gas along the max-gas dependency chain.
     ibpTimeAvg = total block exec time / time along the max-time dependency chain.
     The three "longest chains" differ because the per-node weight differs; the gas
     and time variants reveal whether the parallelizable txns are the cheap ones.
+    IBP is a property of the packed block, not the executor, and only two distinct
+    blocks exist: the IBP plots therefore show just sequential-validate and
+    deterministic, relabeled "block-level gas limit" and "per-worker gas limit"
+    after their block-building mechanism (the other executors reuse one of these).
 
 serial is single-threaded, so it ignores the worker axis: in the workers sweep it
-is drawn as a flat reference at its w=1 value; in the zipf sweep it is taken from
-its w=1 row at each zipf (the fixed workers=8 filter does not apply to it).
+uses its w=1 value; in the zipf sweep it is taken from its w=1 row at each zipf (the
+fixed workers=8 filter does not apply to it). Because serial is worker- and
+conflict-independent, it is drawn as a single markerless horizontal reference line
+spanning the whole plot, at the mean of its sampled values (one value in the workers
+sweep; a near-flat baseline in the zipf sweep).
 
 SAFETY CHECK: cpuUtilPct/diskMBs/diskIOPS come from coreth's own per-block
 timing/resource log (graft/coreth/core/blockchain.go; sampled via gopsutil), which
@@ -39,12 +48,11 @@ Firewood state) coreth measures ~0 device I/O during execution, so the disk plot
 near-flat; cpuUtilPct is the meaningful hardware metric here.
 
 Usage
-  repack_sweep_analysis.py [--csv PATH] [--outdir DIR] [--format auto|png|svg] [--dry-run]
+  repack_sweep_analysis.py [--csv PATH] [--outdir DIR] [--format pdf|png] [--dry-run]
 
-Output goes to <outdir>/<sweep>__<set>/<metric>.<ext>. --format auto (default) emits
-PNG via matplotlib when it is installed, otherwise falls back to a dependency-free
-SVG renderer so figures are always produced (force either with --format). --dry-run
-uses only the standard library and prints the series instead of rendering.
+Output goes to <outdir>/<sweep>__<set>/<metric>.<ext>. Rendering uses matplotlib;
+--format pdf (default) emits vector PDF, --format png emits raster PNG. --dry-run
+prints the series instead of rendering.
 """
 from __future__ import annotations
 
@@ -52,6 +60,29 @@ import argparse
 import csv
 import os
 import sys
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+# -- matplotlib style ------------
+
+plt.rcParams["font.size"] = "8"
+plt.rcParams["lines.markersize"] = 4
+plt.rcParams["axes.linewidth"] = 0.6
+plt.rcParams["xtick.major.size"] = 2
+plt.rcParams["ytick.major.size"] = 2
+plt.rcParams["xtick.major.width"] = 0.6
+plt.rcParams["ytick.major.width"] = 0.6
+plt.rcParams["xtick.major.pad"] = 2
+plt.rcParams["ytick.major.pad"] = 2
+plt.rcParams["legend.frameon"] = False
+plt.rcParams["legend.labelspacing"] = 0.5
+plt.rcParams["legend.columnspacing"] = 1.5
+plt.rcParams["legend.handlelength"] = 1.4
+plt.rcParams["legend.handletextpad"] = 0.5
+plt.rcParams["legend.labelspacing"] = 0.2
 
 # --- experiment layout -------------------------------------------------------
 
@@ -62,6 +93,16 @@ EXECUTOR_ORDER = [
     "deterministic",
     "deterministic-prebuilt",
 ]
+
+# Legend display name per executor (defaults to the executor key). sequential-validate
+# is optimistic-concurrency-control validation, shown as "occ" in the figures.
+EXECUTOR_LABELS = {
+    "serial": "Serial",
+    "sequential-validate": "OCC",
+    "block-stm": "RapidLane",
+    "deterministic": "Deterministic",
+    "deterministic-prebuilt": "Deterministic (Prebuilt)",
+}
 
 # (line color, marker) per executor, kept identical across every plot.
 EXECUTOR_STYLE = {
@@ -90,6 +131,12 @@ SET_TITLE = {
 
 # axis: which column varies; fix: (column, value) held constant.
 SWEEPS = {
+    "workers_sweep_zipf1.25": {
+        "axis": "workers",
+        "fix": ("zipf", 1.25),
+        "xvals": [1, 2, 4, 6, 8],
+        "xlabel": "worker count",
+    },
     "workers_sweep_zipf1.5": {
         "axis": "workers",
         "fix": ("zipf", 1.5),
@@ -100,22 +147,54 @@ SWEEPS = {
         "axis": "zipf",
         "fix": ("workers", 8),
         "xvals": [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
-        "xlabel": "zipf skew s (= conflict rate, NumKeys=1)",
+        "xlabel": "Zipf",
     },
 }
 
 # (key, source column(s), y-axis label). A tuple source is summed (read+write).
 METRICS = [
-    ("txnsPerSecExec", "txnsPerSecExec", "txns / s (exec time)"),
+    ("txnsPerSecExec", "txnsPerSecExec", "Throughput (ktps)"),
     ("MgasPerSecExec", "MgasPerSecExec", "Mgas / s (exec time)"),
-    ("cpuUtilPct", "cpuUtilPct", "CPU utilization (%, coreth; 100% ≈ 1 core)"),
+    # Total re-executions (summed across workers). Executor-dependent — optimistic
+    # executors re-run on conflict, schedule-driven ones (deterministic-prebuilt) do
+    # not — so it is plotted per-executor, not per-packing.
+    ("reexec", "reexec", "Re-execution count (x10^3)"),
+    ("cpuUtilPct", "cpuUtilPct", "CPU Utilization (%)"),
     ("diskMBs", ("diskReadMBs", "diskWriteMBs"), "disk MB/s (read+write)"),
     ("diskIOPS", ("diskReadIOPS", "diskWriteIOPS"), "disk IOPS (read+write)"),
     ("ibpAvg", "ibpAvg", "intra-block parallelism (avg)"),
-    ("ibpGasAvg", "ibpGasAvg", "IBP weighted by consumed gas (avg)"),
+    ("ibpGasAvg", "ibpGasAvg", "IBP"),
     ("ibpTimeAvg", "ibpTimeAvg", "IBP weighted by exec time (avg)"),
+    # Average txns actually included per block, counted directly from the emitted
+    # blocks by the benchmark (totalBenchmarkTxs / numBenchmarkBlocks) and reported as
+    # the txsPerBlock column. NOTE: this is NOT (txnsFed - txnsDropped)/blocks —
+    # txnsFed/txnsDropped count the whole-run feed (warm-up + every window), so that
+    # ratio is far larger than a block holds; the column is the true per-block content.
+    # Like IBP it depends only on the packing, so it is plotted per-packing.
+    ("txsPerBlock", "txsPerBlock", "Avg Txns / Block"),
 ]
 HARDWARE_KEYS = {"cpuUtilPct", "diskMBs", "diskIOPS"}
+
+# Per-metric multiplier applied to the raw CSV value before plotting (and in --dry-run).
+# txnsPerSecExec is reported in txn/s but plotted as ktps (Throughput (ktps)), so /1000.
+METRIC_SCALE = {"txnsPerSecExec": 1e-3, "reexec": 1e-3}
+
+# IBP is a property of the packed block (i.e. the packing policy), not the executor: a
+# block built with a given packing has the same IBP regardless of which executor runs it.
+# So IBP plots show one line per *packing* used in the set, labeled by its block-building
+# mechanism. Each packing borrows a fixed representative executor's color/marker so the
+# lines stay consistent across sets. A set that never uses a packing (e.g. cwfillsender
+# everywhere) simply omits that line rather than mislabeling another packing's data.
+IBP_KEYS = {"ibpAvg", "ibpGasAvg", "ibpTimeAvg"}
+IBP_PACKINGS = [
+    # (packing, representative executor for style, legend label)
+    ("seqfill", "sequential-validate", "Block-level Gas Limit"),
+    ("cwfillsender", "deterministic", "Per-worker Gas Limit"),
+]
+# Metrics that are a property of the packed block (not the executor), so plotted as one
+# line per packing via IBP_PACKINGS. IBP_KEYS additionally get the IBP axis styling
+# (log/0-4 range, "# workers" reference line); avgTxnsPerBlock uses a normal linear axis.
+PACKING_METRICS = IBP_KEYS | {"txsPerBlock"}
 
 # --- data helpers ------------------------------------------------------------
 
@@ -134,8 +213,9 @@ def close(a, b, tol=1e-6):
 
 
 def metric_value(row, col):
-    """Numeric value of a metric for a row; tuple columns are summed (and any
-    missing component makes the whole value missing)."""
+    """Numeric value of a metric for a row. A tuple column is summed (read+write,
+    e.g. diskReadMBs + diskWriteMBs); a plain string is read straight from the column.
+    Any missing component makes the whole value missing."""
     if isinstance(col, tuple):
         parts = [num(row.get(c)) for c in col]
         if any(p is None for p in parts):
@@ -144,9 +224,12 @@ def metric_value(row, col):
     return num(row.get(col))
 
 
+def _metric_cols(col):
+    return col if isinstance(col, tuple) else (col,)
+
+
 def metric_available(header, col):
-    cols = col if isinstance(col, tuple) else (col,)
-    return all(c in header for c in cols)
+    return all(c in header for c in _metric_cols(col))
 
 
 def find_row(rows, executor, packing, axis, fix_val, x):
@@ -183,111 +266,236 @@ def series(rows, executor, packing, sweep, col):
 # --- rendering ---------------------------------------------------------------
 
 
-def have_matplotlib():
-    try:
-        import matplotlib  # noqa: F401
-
-        return True
-    except Exception:
-        return False
+# --- data collectors (pure; no matplotlib) ----------------------------------
 
 
-def _xpos(sweep, x, px0, px1):
-    """Pixel x for sweep position x: even spacing on the workers axis, numeric
-    linear on the zipf axis."""
-    xvals = sweep["xvals"]
-    if sweep["axis"] == "workers":
-        i = xvals.index(x)
-        return px0 + (px1 - px0) * i / max(1, len(xvals) - 1)
-    lo, hi = min(xvals), max(xvals)
-    return px0 + (px1 - px0) * (x - lo) / (hi - lo or 1)
+def _executor_lines(rows, sweep, mix, col, scale):
+    """[(executor, packing, xs, ys, label)] for a per-executor metric: one line per
+    executor, drawn from the packing the set assigns it."""
+    plotted = []
+    for e in EXECUTOR_ORDER:
+        pk = mix[e]
+        xs, ys = series(rows, e, pk, sweep, col)
+        if xs:
+            if scale != 1.0:
+                ys = [y * scale for y in ys]
+            plotted.append((e, pk, xs, ys, EXECUTOR_LABELS.get(e, e)))
+    return plotted
 
 
-def _esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def _packing_lines(rows, sweep, mix, col, scale):
+    """[(rep_executor, packing, xs, ys, label)] for a per-packing metric (IBP,
+    txsPerBlock): one line per packing used in the set, styled by a representative
+    executor (see IBP_PACKINGS)."""
+    used = {mix[e] for e in EXECUTOR_ORDER}
+    plotted = []
+    for packing, rep, label in IBP_PACKINGS:
+        if packing not in used:
+            continue
+        xs, ys = series(rows, rep, packing, sweep, col)
+        if xs:
+            if scale != 1.0:
+                ys = [y * scale for y in ys]
+            plotted.append((rep, packing, xs, ys, label))
+    return plotted
 
 
-def render_svg(path, title, sweep, ylabel, plotted):
-    """Minimal dependency-free SVG line chart. plotted: [(executor, packing, xs, ys)]."""
-    W, H = 840, 500
-    ml, mr, mt, mb = 78, 232, 64, 64
-    px0, px1, py0, py1 = ml, W - mr, mt, H - mb
-    ymax = max((y for _, _, _, ys in plotted for y in ys), default=1.0)
-    if ymax <= 0:
-        ymax = 1.0
-    ymax *= 1.08
-
-    def ypx(v):
-        return py1 - (py1 - py0) * (v / ymax)
-
-    s = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" font-family="sans-serif">',
-        f'<rect width="{W}" height="{H}" fill="white"/>',
-    ]
-    # title (two lines: metric, then case)
-    line1, line2 = title
-    s.append(f'<text x="{W/2:.0f}" y="24" text-anchor="middle" font-size="15" font-weight="bold">{_esc(line1)}</text>')
-    s.append(f'<text x="{W/2:.0f}" y="44" text-anchor="middle" font-size="11" fill="#555">{_esc(line2)}</text>')
-    # y gridlines + ticks
-    for k in range(6):
-        v = ymax * k / 5
-        y = ypx(v)
-        s.append(f'<line x1="{px0}" y1="{y:.1f}" x2="{px1}" y2="{y:.1f}" stroke="#e3e3e3"/>')
-        s.append(f'<text x="{px0-8}" y="{y+4:.1f}" text-anchor="end" font-size="10" fill="#333">{v:.4g}</text>')
-    # axes
-    s.append(f'<line x1="{px0}" y1="{py0}" x2="{px0}" y2="{py1}" stroke="#333"/>')
-    s.append(f'<line x1="{px0}" y1="{py1}" x2="{px1}" y2="{py1}" stroke="#333"/>')
-    # x ticks
-    for x in sweep["xvals"]:
-        xp = _xpos(sweep, x, px0, px1)
-        s.append(f'<line x1="{xp:.1f}" y1="{py1}" x2="{xp:.1f}" y2="{py1+5}" stroke="#333"/>')
-        s.append(f'<text x="{xp:.1f}" y="{py1+18}" text-anchor="middle" font-size="10" fill="#333">{x:g}</text>')
-    s.append(f'<text x="{(px0+px1)/2:.0f}" y="{H-18}" text-anchor="middle" font-size="11">{_esc(sweep["xlabel"])}</text>')
-    s.append(f'<text x="18" y="{(py0+py1)/2:.0f}" text-anchor="middle" font-size="11" transform="rotate(-90 18 {(py0+py1)/2:.0f})">{_esc(ylabel)}</text>')
-    # series
-    for e, pk, xs, ys in plotted:
-        color = EXECUTOR_STYLE[e][0]
-        pts = " ".join(f"{_xpos(sweep, x, px0, px1):.1f},{ypx(y):.1f}" for x, y in zip(xs, ys))
-        dash = ' stroke-dasharray="6 4"' if e == "serial" else ""
-        s.append(f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="2"{dash}/>')
-        for x, y in zip(xs, ys):
-            s.append(f'<circle cx="{_xpos(sweep, x, px0, px1):.1f}" cy="{ypx(y):.1f}" r="3" fill="{color}"/>')
-    # legend
-    lx, ly = px1 + 16, py0 + 6
-    for e, pk, _, _ in plotted:
-        color = EXECUTOR_STYLE[e][0]
-        s.append(f'<line x1="{lx}" y1="{ly-4}" x2="{lx+22}" y2="{ly-4}" stroke="{color}" stroke-width="2"/>')
-        s.append(f'<circle cx="{lx+11}" cy="{ly-4}" r="3" fill="{color}"/>')
-        s.append(f'<text x="{lx+28}" y="{ly}" font-size="10" fill="#222">{_esc(e)} ({_esc(pk)})</text>')
-        ly += 20
-    s.append("</svg>")
-    with open(path, "w") as fh:
-        fh.write("\n".join(s))
+# --- per-metric drawing (one self-contained function each) -------------------
+#
+# Each draw_* renders ONE metric so its figsize / axis limits / scale / legend can
+# be tuned independently. They take the already-collected `plotted` series plus the
+# sweep and a y-label, and write to out_path (extension sets pdf vs png). The
+# per-executor metrics share the same baseline layout by repetition (not a shared
+# renderer) so editing one never affects the others. _line() is only the mechanical
+# "plot these series" step; everything tunable (limits, scale, ticks) is inline.
 
 
-def render_png(path, title, sweep, ylabel, plotted):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(figsize=(7.6, 4.7))
-    for e, pk, xs, ys in plotted:
+def _line(ax, plotted):
+    """Plot each collected series: a marked line per executor/packing, with serial
+    (if present) drawn as a markerless horizontal dashed reference."""
+    for e, pk, xs, ys, label in plotted:
         color, marker = EXECUTOR_STYLE[e]
-        ax.plot(xs, ys, marker=marker, color=color,
-                linestyle="--" if e == "serial" else "-",
-                linewidth=1.8, markersize=6, label=f"{e} ({pk})")
+        if e == "serial":
+            ax.axhline(sum(ys) / len(ys), color=color, linestyle="--",
+                       linewidth=1.8, label=label)
+            continue
+        ax.plot(xs, ys, marker=marker, color=color, linestyle="-",
+                linewidth=1.8, markersize=6, label=label)
+
+
+def _ibp_worker_refline(ax, sweep):
+    """The '# workers' reference line for IBP plots (diagonal on the worker sweep,
+    horizontal on the zipf sweep): IBP above it is parallelism workers can't exploit."""
+    if sweep["axis"] == "workers":
+        ax.plot(sweep["xvals"], sweep["xvals"], color="#888888", linestyle=":",
+                linewidth=1.5, label="# workers")
+    else:
+        ax.axhline(sweep["fix"][1], color="#888888", linestyle=":",
+                   linewidth=1.5, label="# workers")
+
+
+def draw_txns_per_sec(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
-    ax.set_title(f"{title[0]}\n{title[1]}", fontsize=9)
-    ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=7)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
     fig.tight_layout()
-    fig.savefig(path, dpi=130)
+    fig.savefig(out_path, dpi=130)
     plt.close(fig)
+
+
+def draw_mgas_per_sec(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_reexec(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_cpu_util(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_disk_mbs(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_disk_iops(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_txs_per_block(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+    ax.set_ylim(bottom=0)
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_ibp_avg(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    _ibp_worker_refline(ax, sweep)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+        ax.set_ylim(0, 4)
+    else:
+        ax.set_yscale("log")  # zipf sweep spans a wide IBP range
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_ibp_gas_avg(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    _ibp_worker_refline(ax, sweep)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+        ax.set_ylim(0, 10)  # gas-weighted IBP runs higher than the unweighted one
+    else:
+        ax.set_yscale("log")
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+def draw_ibp_time_avg(plotted, sweep, ylabel, out_path):
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    _line(ax, plotted)
+    _ibp_worker_refline(ax, sweep)
+    ax.set_xlabel(sweep["xlabel"])
+    ax.set_ylabel(ylabel)
+    if sweep["axis"] == "workers":
+        ax.set_xticks(sweep["xvals"])
+        ax.set_ylim(0, 4)
+    else:
+        ax.set_yscale("log")
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+
+
+# Metric key -> its dedicated drawing function.
+DRAW = {
+    "txnsPerSecExec": draw_txns_per_sec,
+    "MgasPerSecExec": draw_mgas_per_sec,
+    "reexec": draw_reexec,
+    "cpuUtilPct": draw_cpu_util,
+    "diskMBs": draw_disk_mbs,
+    "diskIOPS": draw_disk_iops,
+    "txsPerBlock": draw_txs_per_block,
+    "ibpAvg": draw_ibp_avg,
+    "ibpGasAvg": draw_ibp_gas_avg,
+    "ibpTimeAvg": draw_ibp_time_avg,
+}
 
 
 def render_case(rows, header, sweep_key, set_key, outdir, skipped, dry_run, fmt):
@@ -305,29 +513,24 @@ def render_case(rows, header, sweep_key, set_key, outdir, skipped, dry_run, fmt)
             skipped.add(mkey)
             continue
 
-        plotted = []
-        for e in EXECUTOR_ORDER:
-            pk = mix[e]
-            xs, ys = series(rows, e, pk, sweep, col)
-            if xs:
-                plotted.append((e, pk, xs, ys))
+        scale = METRIC_SCALE.get(mkey, 1.0)
+        if mkey in PACKING_METRICS:
+            plotted = _packing_lines(rows, sweep, mix, col, scale)
+        else:
+            plotted = _executor_lines(rows, sweep, mix, col, scale)
         if not plotted:
             continue
 
         if dry_run:
             print(f"\n[{sweep_key} | {set_key}] {mkey}  (x = {sweep['xlabel']})")
-            for e, pk, xs, ys in plotted:
+            for e, pk, xs, ys, label in plotted:
                 pts = ", ".join(f"{x:g}:{y:.1f}" for x, y in zip(xs, ys))
-                print(f"    {e:24} ({pk:12})  {pts}")
+                print(f"    {label:24}  {pts}")
             made.append(mkey)
             continue
 
-        title = (ylabel, f"{sweep_key}  |  {SET_TITLE[set_key]}")
         out = os.path.join(case_dir, f"{mkey}.{fmt}")
-        if fmt == "png":
-            render_png(out, title, sweep, ylabel, plotted)
-        else:
-            render_svg(out, title, sweep, ylabel, plotted)
+        DRAW[mkey](plotted, sweep, ylabel, out)
         made.append(mkey)
 
     return case_dir, made
@@ -341,9 +544,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--csv", default=default_csv, help="sweep CSV (default: %(default)s)")
     ap.add_argument("--outdir", default=None, help="output dir (default: <csv dir>/repack_sweep_plots)")
-    ap.add_argument("--dry-run", action="store_true", help="print series instead of rendering (no matplotlib)")
-    ap.add_argument("--format", choices=["auto", "png", "svg"], default="auto",
-                    help="output format. auto = png if matplotlib is available, else svg (default)")
+    ap.add_argument("--dry-run", action="store_true", help="print series instead of rendering")
+    ap.add_argument("--format", choices=["pdf", "png"], default="pdf",
+                    help="output format rendered via matplotlib (default: pdf)")
     args = ap.parse_args()
 
     if not os.path.exists(args.csv):
@@ -351,8 +554,6 @@ def main():
     outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(args.csv)), "repack_sweep_plots")
 
     fmt = args.format
-    if fmt == "auto":
-        fmt = "png" if have_matplotlib() else "svg"
     if not args.dry_run:
         print(f"rendering {fmt.upper()} -> {outdir}")
 

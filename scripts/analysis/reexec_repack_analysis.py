@@ -36,6 +36,25 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+# Figure style aligned with scripts/analysis/repack_overhead_analysis.py so the
+# macrobench figures match the overhead figures (compact, frameless legend, thin
+# ticks). Output is saved at SAVE_DPI.
+SAVE_DPI = 130
+plt.rcParams["font.size"] = "8"
+plt.rcParams["lines.markersize"] = 4
+plt.rcParams["axes.linewidth"] = 0.6
+plt.rcParams["xtick.major.size"] = 2
+plt.rcParams["ytick.major.size"] = 2
+plt.rcParams["xtick.major.width"] = 0.6
+plt.rcParams["ytick.major.width"] = 0.6
+plt.rcParams["xtick.major.pad"] = 2
+plt.rcParams["ytick.major.pad"] = 2
+plt.rcParams["legend.frameon"] = False
+plt.rcParams["legend.handlelength"] = 1.4
+plt.rcParams["legend.handletextpad"] = 0.5
+plt.rcParams["legend.labelspacing"] = 0.2
+plt.rcParams["legend.columnspacing"] = 1.5
+
 # Columns we rely on for latency/throughput derivation. The reexecution and
 # resource-utilization plots/tables ask for additional columns; we read those
 # opportunistically (missing columns are tolerated by leaving NaN).
@@ -73,21 +92,41 @@ PARALLEL_FILE_RE = re.compile(
     + r")-(?P<txn_state>base|delta)-(?P<workers>\d+)$"
 )
 
+# Legend display names per executor. Kept in sync with EXECUTOR_LABELS in
+# repack_sweep_analysis.py so an executor reads the same across both the
+# synthetic-microbench and production-trace figures. sequential-validate is
+# optimistic-concurrency-control validation, shown as "OCC".
+# deterministic-shared-gas has no counterpart in the synthetic sweep; it follows
+# the same naming style.
 EXECUTOR_LABELS = {
     "serial": "Serial",
-    "sequential-validate": "SeqVal",
-    "deterministic-prebuilt": "DetPrebuilt",
-    "deterministic-shared-gas": "Det+SharedGas",
-    "deterministic": "Det",
-    "block-stm": "BlockSTM",
+    "sequential-validate": "OCC",
+    "block-stm": "RapidLane",
+    "deterministic": "Deterministic",
+    "deterministic-prebuilt": "Deterministic (Prebuilt)",
+    "deterministic-shared-gas": "Deterministic (Shared Gas)",
 }
+# Per-executor colors. Kept in sync with EXECUTOR_STYLE in
+# repack_sweep_analysis.py so an executor renders in the same color across both
+# the synthetic-microbench and production-trace figures. deterministic-shared-gas
+# has no counterpart in the synthetic sweep, so it gets its own distinct color
+# that does not collide with the synced ones.
 EXECUTOR_COLORS = {
-    "serial": "#7f7f7f",
-    "sequential-validate": "#4c78a8",
-    "deterministic-prebuilt": "#e45756",
-    "deterministic-shared-gas": "#f58518",
-    "deterministic": "#b279a2",
-    "block-stm": "#54a24b",
+    "serial": "#444444",
+    "sequential-validate": "#1f77b4",
+    "block-stm": "#2ca02c",
+    "deterministic": "#ff7f0e",
+    "deterministic-prebuilt": "#d62728",
+    "deterministic-shared-gas": "#9467bd",
+}
+# Per-executor marker, matching EXECUTOR_MARKER in repack_overhead_analysis.py.
+EXECUTOR_MARKERS = {
+    "serial": "o",
+    "sequential-validate": "s",
+    "block-stm": "^",
+    "deterministic": "D",
+    "deterministic-prebuilt": "v",
+    "deterministic-shared-gas": "P",
 }
 # Color cycle used to distinguish worker counts inside a per-executor panel.
 WORKER_COLOR_CYCLE = [
@@ -100,6 +139,13 @@ WORKER_COLOR_CYCLE = [
 ]
 
 DEFAULT_WARMUP_ROWS = 100
+
+# Blocks are repacked in 1000-block batches; when a batch runs out of
+# transactions the final block of the batch is small. For deterministic-prebuilt
+# these tail blocks skew the per-block latency/throughput aggregates, so we drop
+# any deterministic-prebuilt block with fewer than this many transactions. Other
+# executors are left untouched.
+PREBUILT_MIN_TXNS = 0
 
 # Engines reported in the §5.3 packing-characterization table.
 PACKING_ENGINES = (
@@ -132,7 +178,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("data/repacked/analysis"),
+        default=None,
         help="Directory to write the summary CSV and distribution plots (default: %(default)s).",
     )
     parser.add_argument(
@@ -140,7 +186,23 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print the per-configuration summary table to stdout.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--format",
+        choices=["pdf", "png"],
+        default="pdf",
+        help="Output image format (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--min-txns",
+        type=int,
+        default=5,
+        help="Also emit a second plot set (in a min{N}txns/ subdir) with blocks "
+        "having fewer than N transactions filtered out. 0 disables (default: %(default)s).",
+    )
+    args = parser.parse_args()
+    if args.output_dir is None:
+        args.output_dir = args.directory / "analysis"
+    return args
 
 
 def parse_metadata(file_stem: str) -> dict[str, object]:
@@ -209,7 +271,21 @@ def read_benchmark(path: Path, warmup_rows: int) -> pd.DataFrame:
 
 def load_benchmarks(files: list[Path], warmup_rows: int) -> pd.DataFrame:
     frames = [read_benchmark(path, warmup_rows) for path in files]
-    return pd.concat(frames, ignore_index=True)
+    all_runs = pd.concat(frames, ignore_index=True)
+
+    # Drop the small tail blocks left at each 1000-block batch boundary for
+    # deterministic-prebuilt (see PREBUILT_MIN_TXNS). Report how many were
+    # removed so the reader knows the prebuilt aggregates exclude them.
+    is_prebuilt = all_runs["executor"] == "deterministic-prebuilt"
+    too_small = is_prebuilt & (all_runs["txns"] < PREBUILT_MIN_TXNS)
+    dropped = int(too_small.sum())
+    if dropped:
+        print(
+            f"Note: dropped {dropped} deterministic-prebuilt block(s) with "
+            f"< {PREBUILT_MIN_TXNS} txns (batch-boundary tail blocks)."
+        )
+        all_runs = all_runs.loc[~too_small].reset_index(drop=True)
+    return all_runs
 
 
 def config_order(all_runs: pd.DataFrame) -> list[tuple[str, int]]:
@@ -275,116 +351,167 @@ def _cdf(values: pd.Series):
     return ordered, cdf
 
 
-def plot_cdf_per_executor(
-    all_runs: pd.DataFrame,
-    metric: str,
-    output_path: Path,
-    title: str,
-    x_label: str,
-    x_clip_quantile: float = 0.99,
-    include_serial: bool = True,
-) -> None:
-    """One CDF panel per executor; one curve per worker count. The serial
-    baseline is overlaid in every panel as a single-worker reference (unless
-    ``include_serial`` is False)."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+def _save(fig, out_dir: Path, name: str, fmt: str) -> None:
+    """Write a figure to out_dir/name.fmt at SAVE_DPI and close it."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / f"{name}.{fmt}", dpi=SAVE_DPI)
+    plt.close(fig)
 
+
+def _xclip(all_runs: pd.DataFrame, metric: str, q: float):
+    """Right x-limit for a CDF: the metric's q-quantile clipped to a positive
+    value, or None if the metric column is all-NaN."""
+    vals = all_runs[metric].dropna()
+    if vals.empty:
+        return None
+    x = vals.quantile(q)
+    if not np.isfinite(x) or x <= 0:
+        x = float(vals.max()) or 1.0
+    return x
+
+
+# -----------------------------------------------------------------------------
+# One self-contained function per figure. They intentionally repeat the layout
+# rather than share a renderer so each can be tuned independently (figsize, axis
+# limits, scales, legend, ...). Only pure data/IO helpers (_cdf, _xclip, _save,
+# aggregate_tps, serial_aggregate_tps) are shared.
+# -----------------------------------------------------------------------------
+
+
+def fig_block_latency_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Per-executor CDF panels of per-block latency; one curve per worker count,
+    serial overlaid as a dashed reference."""
+    metric, x_label, name = "block_latency_ms", "Block latency (ms)", "block-latency-cdf"
     executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
-    if not executors:
+    x_right = _xclip(all_runs, metric, 0.99)
+    if not executors or x_right is None:
         return
     serial = all_runs.loc[all_runs["executor"] == "serial"]
     workers = sorted(w for w in all_runs["workers"].unique() if w > 0)
-    worker_colors = {w: WORKER_COLOR_CYCLE[i % len(WORKER_COLOR_CYCLE)] for i, w in enumerate(workers)}
+    wcolors = {w: WORKER_COLOR_CYCLE[i % len(WORKER_COLOR_CYCLE)] for i, w in enumerate(workers)}
 
-    # Shared x-limit so panels are visually comparable; clip extreme tail.
-    metric_values = all_runs[metric].dropna()
-    if metric_values.empty:
-        return
-    x_right = metric_values.quantile(x_clip_quantile)
-    if not np.isfinite(x_right) or x_right <= 0:
-        x_right = float(metric_values.max()) or 1.0
-
-    fig, axes = plt.subplots(1, len(executors), figsize=(6 * len(executors), 6), sharey=True)
+    fig, axes = plt.subplots(1, len(executors), figsize=(2.4 * len(executors), 2.0), sharey=True)
     if len(executors) == 1:
         axes = [axes]
-
     for ax, executor in zip(axes, executors):
         subset = all_runs.loc[all_runs["executor"] == executor]
-        for workers_value, group in subset.groupby("workers", sort=True):
+        for wv, group in subset.groupby("workers", sort=True):
             xs, cdf = _cdf(group[metric])
-            if len(xs) == 0:
-                continue
-            ax.plot(
-                xs, cdf,
-                color=worker_colors.get(workers_value, "#888888"),
-                linewidth=2,
-                label=f"{workers_value}w",
-            )
-        if include_serial and not serial.empty:
+            if len(xs):
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+        if not serial.empty:
             xs, cdf = _cdf(serial[metric])
-            if len(xs) > 0:
+            if len(xs):
                 ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="serial")
         ax.set_title(EXECUTOR_LABELS.get(executor, executor))
         ax.set_xlabel(x_label)
         ax.set_xlim(left=0, right=x_right)
         ax.set_ylim(bottom=0, top=1)
-        ax.grid(True, alpha=0.3)
-        # Only add a legend if at least one curve was actually drawn -- some
-        # panels (e.g. an executor whose reexecution-ratio column is all NaN)
-        # may legitimately have nothing to label.
         if ax.get_legend_handles_labels()[0]:
-            ax.legend(fontsize=8)
-
+            ax.legend()
     axes[0].set_ylabel("CDF")
-    fig.suptitle(title)
-    fig.tight_layout(rect=[0, 0, 1, 0.96])
-    fig.savefig(output_path, dpi=200)
-    plt.close(fig)
-
-
-def plot_cdf_cross_executor(
-    all_runs: pd.DataFrame,
-    metric: str,
-    output_path: Path,
-    title: str,
-    x_label: str,
-    x_clip_quantile: float = 0.99,
-) -> None:
-    """Single panel cross-comparing executors at their maximum worker count;
-    serial overlaid as the baseline."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    if all_runs.empty:
-        return
-
-    fig, ax = plt.subplots(figsize=(10, 6))
-    for executor in [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]:
-        subset = all_runs.loc[all_runs["executor"] == executor]
-        max_workers = int(subset["workers"].max())
-        group = subset.loc[subset["workers"] == max_workers]
-        xs, cdf = _cdf(group[metric])
-        if len(xs) == 0:
-            continue
-        ax.plot(
-            xs, cdf,
-            color=EXECUTOR_COLORS.get(executor, "#888888"),
-            linewidth=2,
-            label=f"{EXECUTOR_LABELS.get(executor, executor)} ({max_workers}w)",
-        )
-    serial = all_runs.loc[all_runs["executor"] == "serial"]
-    if not serial.empty:
-        xs, cdf = _cdf(serial[metric])
-        ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="Serial")
-
-    ax.set_title(title)
-    ax.set_xlabel(x_label)
-    ax.set_ylabel("CDF")
-    ax.set_xlim(left=0, right=all_runs[metric].quantile(x_clip_quantile))
-    ax.set_ylim(bottom=0, top=1)
-    ax.grid(True, alpha=0.3)
-    ax.legend()
     fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
-    plt.close(fig)
+    _save(fig, out_dir, name, fmt)
+
+
+def fig_block_throughput_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Per-executor CDF panels of per-block throughput; one curve per worker
+    count, serial overlaid as a dashed reference."""
+    metric, x_label, name = "throughput_tps", "Throughput (tps)", "block-throughput-cdf"
+    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    x_right = _xclip(all_runs, metric, 0.99)
+    if not executors or x_right is None:
+        return
+    serial = all_runs.loc[all_runs["executor"] == "serial"]
+    workers = sorted(w for w in all_runs["workers"].unique() if w > 0)
+    wcolors = {w: WORKER_COLOR_CYCLE[i % len(WORKER_COLOR_CYCLE)] for i, w in enumerate(workers)}
+
+    fig, axes = plt.subplots(1, len(executors), figsize=(2.4 * len(executors), 2.0), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+    for ax, executor in zip(axes, executors):
+        subset = all_runs.loc[all_runs["executor"] == executor]
+        for wv, group in subset.groupby("workers", sort=True):
+            xs, cdf = _cdf(group[metric])
+            if len(xs):
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+        if not serial.empty:
+            xs, cdf = _cdf(serial[metric])
+            if len(xs):
+                ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="serial")
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel(x_label)
+        ax.set_xlim(left=0, right=x_right)
+        ax.set_ylim(bottom=0, top=1)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend()
+    axes[0].set_ylabel("CDF")
+    fig.tight_layout()
+    _save(fig, out_dir, name, fmt)
+
+
+def fig_reexecutes_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Per-executor CDF panels of the per-block reexecution count. Serial never
+    re-executes, so it is omitted."""
+    metric, x_label, name = "reexecutes", "Reexecutions per block", "reexecutes-cdf"
+    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    x_right = _xclip(all_runs, metric, 0.99)
+    if not executors or x_right is None:
+        return
+    workers = sorted(w for w in all_runs["workers"].unique() if w > 0)
+    wcolors = {w: WORKER_COLOR_CYCLE[i % len(WORKER_COLOR_CYCLE)] for i, w in enumerate(workers)}
+
+    fig, axes = plt.subplots(1, len(executors), figsize=(2.4 * len(executors), 2.0), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+    for ax, executor in zip(axes, executors):
+        subset = all_runs.loc[all_runs["executor"] == executor]
+        for wv, group in subset.groupby("workers", sort=True):
+            xs, cdf = _cdf(group[metric])
+            if len(xs):
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel(x_label)
+        ax.set_xlim(left=0, right=x_right)
+        ax.set_ylim(bottom=0, top=1)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend()
+    axes[0].set_ylabel("CDF")
+    fig.tight_layout()
+    _save(fig, out_dir, name, fmt)
+
+
+def fig_reexec_time_ratio_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Per-executor CDF panels of reexecution_time / reexecution_first_execution_time
+    (< 1 means re-execution is faster). Serial omitted."""
+    metric = "reexecution_time_ratio"
+    x_label = "reexecution_time / reexecution_first_execution_time"
+    name = "reexecution-time-ratio-cdf"
+    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    x_right = _xclip(all_runs, metric, 0.99)
+    if not executors or x_right is None:
+        return
+    workers = sorted(w for w in all_runs["workers"].unique() if w > 0)
+    wcolors = {w: WORKER_COLOR_CYCLE[i % len(WORKER_COLOR_CYCLE)] for i, w in enumerate(workers)}
+
+    fig, axes = plt.subplots(1, len(executors), figsize=(2.4 * len(executors), 2.0), sharey=True)
+    if len(executors) == 1:
+        axes = [axes]
+    for ax, executor in zip(axes, executors):
+        subset = all_runs.loc[all_runs["executor"] == executor]
+        for wv, group in subset.groupby("workers", sort=True):
+            xs, cdf = _cdf(group[metric])
+            if len(xs):
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
+        ax.set_xlabel(x_label)
+        ax.set_xlim(left=0, right=x_right)
+        ax.set_ylim(bottom=0, top=1)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend()
+    axes[0].set_ylabel("CDF")
+    fig.tight_layout()
+    _save(fig, out_dir, name, fmt)
 
 
 def aggregate_tps(group: pd.DataFrame) -> float:
@@ -395,66 +522,122 @@ def aggregate_tps(group: pd.DataFrame) -> float:
     return float(group["txns"].sum()) / float(total_ns) * 1e9
 
 
-def plot_throughput_vs_workers(
-    all_runs: pd.DataFrame,
-    output_path: Path,
-    *,
-    title: str,
-    y_label: str,
-    serial_value: float | None,
-    value_fn,
-) -> None:
-    """One line per (parallel) engine; serial drawn as a horizontal dashed
-    reference. ``value_fn(per_config_aggregate_tps, serial_tps)`` returns the
-    y-axis value for a given config (used to switch between absolute
-    throughput and speedup)."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+def fig_block_latency_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Single-panel cross-executor CDF of per-block latency at each executor's max
+    worker count; serial overlaid as the baseline."""
+    metric, x_label, name = "block_latency_ms", "Block latency (ms)", "block-latency-cdf-cross-executor"
+    x_right = _xclip(all_runs, metric, 0.99)
+    if all_runs.empty or x_right is None:
+        return
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    for executor in [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]:
+        subset = all_runs.loc[all_runs["executor"] == executor]
+        mw = int(subset["workers"].max())
+        xs, cdf = _cdf(subset.loc[subset["workers"] == mw][metric])
+        if len(xs):
+            ax.plot(xs, cdf, color=EXECUTOR_COLORS.get(executor, "#888888"), linewidth=1.8,
+                    label=f"{EXECUTOR_LABELS.get(executor, executor)} ({mw}w)")
+    serial = all_runs.loc[all_runs["executor"] == "serial"]
+    if not serial.empty:
+        xs, cdf = _cdf(serial[metric])
+        ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="Serial")
+    ax.set_xlabel(x_label)
+    ax.set_ylabel("CDF")
+    ax.set_xlim(left=0, right=x_right)
+    ax.set_ylim(bottom=0, top=1)
+    ax.legend()
+    fig.tight_layout()
+    _save(fig, out_dir, name, fmt)
+
+
+def fig_block_throughput_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Single-panel cross-executor CDF of per-block throughput at each executor's max
+    worker count; serial overlaid as the baseline."""
+    metric, x_label, name = "throughput_tps", "Throughput (tps)", "block-throughput-cdf-cross-executor"
+    x_right = _xclip(all_runs, metric, 0.99)
+    if all_runs.empty or x_right is None:
+        return
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    for executor in [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]:
+        subset = all_runs.loc[all_runs["executor"] == executor]
+        mw = int(subset["workers"].max())
+        xs, cdf = _cdf(subset.loc[subset["workers"] == mw][metric])
+        if len(xs):
+            ax.plot(xs, cdf, color=EXECUTOR_COLORS.get(executor, "#888888"), linewidth=1.8,
+                    label=f"{EXECUTOR_LABELS.get(executor, executor)} ({mw}w)")
+    serial = all_runs.loc[all_runs["executor"] == "serial"]
+    if not serial.empty:
+        xs, cdf = _cdf(serial[metric])
+        ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="Serial")
+    ax.set_xlabel(x_label)
+    ax.set_ylabel("CDF")
+    ax.set_xlim(left=0, right=x_right)
+    ax.set_ylim(bottom=0, top=1)
+    ax.legend()
+    fig.tight_layout()
+    _save(fig, out_dir, name, fmt)
+
+
+def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """One line per parallel engine: aggregate throughput vs worker count; serial as
+    a horizontal dashed reference."""
     parallel = all_runs.loc[all_runs["executor"] != "serial"]
     if parallel.empty:
         return
-
-    fig, ax = plt.subplots(figsize=(9, 6))
+    serial_value = serial_aggregate_tps(all_runs)
+    fig, ax = plt.subplots(figsize=(3.5, 2))
     for executor in [e for e in EXECUTORS if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
-        xs: list[int] = []
-        ys: list[float] = []
-        for workers_value, group in subset.groupby("workers", sort=True):
+        xs, ys = [], []
+        for wv, group in subset.groupby("workers", sort=True):
             tps = aggregate_tps(group)
-            if not np.isfinite(tps):
-                continue
-            xs.append(int(workers_value))
-            ys.append(value_fn(tps, serial_value))
-        if not xs:
-            continue
-        ax.plot(
-            xs, ys,
-            color=EXECUTOR_COLORS.get(executor, "#888888"),
-            marker="o",
-            linewidth=2,
-            label=EXECUTOR_LABELS.get(executor, executor),
-        )
-
-    # Serial reference, if available.
+            if np.isfinite(tps):
+                xs.append(int(wv))
+                ys.append(tps)
+        if xs:
+            ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
+                    marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
+                    label=EXECUTOR_LABELS.get(executor, executor))
     if serial_value is not None and np.isfinite(serial_value):
-        ref = value_fn(serial_value, serial_value)
-        ax.axhline(
-            ref,
-            color=EXECUTOR_COLORS["serial"],
-            linestyle="--",
-            linewidth=1.5,
-            label=f"Serial ({ref:.2f})",
-        )
-
-    worker_axis = sorted(int(w) for w in parallel["workers"].unique() if w > 0)
-    ax.set_xticks(worker_axis)
-    ax.set_xlabel("Worker count")
-    ax.set_ylabel(y_label)
-    ax.set_title(title)
-    ax.grid(True, alpha=0.3)
+        ax.axhline(serial_value, color=EXECUTOR_COLORS["serial"], linestyle="--",
+                   linewidth=1.5, label="Serial")
+    ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
+    ax.set_xlabel("worker count")
+    ax.set_ylabel("Throughput (tps)")
+    ax.set_ylim(bottom=0)
     ax.legend()
     fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
-    plt.close(fig)
+    _save(fig, out_dir, "throughput-vs-workers", fmt)
+
+
+def fig_speedup_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """One line per parallel engine: aggregate-throughput speedup over serial vs
+    worker count; serial reference at 1x. Skipped if there is no serial baseline."""
+    parallel = all_runs.loc[all_runs["executor"] != "serial"]
+    serial_value = serial_aggregate_tps(all_runs)
+    if parallel.empty or not serial_value or not np.isfinite(serial_value):
+        return
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    for executor in [e for e in EXECUTORS if e in set(parallel["executor"].unique())]:
+        subset = parallel.loc[parallel["executor"] == executor]
+        xs, ys = [], []
+        for wv, group in subset.groupby("workers", sort=True):
+            tps = aggregate_tps(group)
+            if np.isfinite(tps):
+                xs.append(int(wv))
+                ys.append(tps / serial_value)
+        if xs:
+            ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
+                    marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
+                    label=EXECUTOR_LABELS.get(executor, executor))
+    ax.axhline(1.0, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
+    ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
+    ax.set_xlabel("worker count")
+    ax.set_ylabel("Speedup x")
+    ax.set_ylim(bottom=0)
+    ax.legend()
+    fig.tight_layout()
+    _save(fig, out_dir, "speedup-vs-workers", fmt)
 
 
 def build_packing_table(
@@ -573,6 +756,20 @@ def report_truncated_runs(all_runs: pd.DataFrame) -> None:
             )
 
 
+def make_plots(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Render the full figure set for `all_runs` into out_dir. Each fig_* function is
+    self-contained (its own layout/limits) so it can be tuned independently."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig_block_latency_cdf(all_runs, out_dir, fmt)
+    fig_block_throughput_cdf(all_runs, out_dir, fmt)
+    fig_block_latency_cdf_cross(all_runs, out_dir, fmt)
+    fig_block_throughput_cdf_cross(all_runs, out_dir, fmt)
+    fig_throughput_vs_workers(all_runs, out_dir, fmt)
+    fig_speedup_vs_workers(all_runs, out_dir, fmt)
+    fig_reexecutes_cdf(all_runs, out_dir, fmt)
+    fig_reexec_time_ratio_cdf(all_runs, out_dir, fmt)
+
+
 def main() -> int:
     args = parse_args()
     if not args.directory.is_dir():
@@ -590,62 +787,21 @@ def main() -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     summary.to_csv(args.output_dir / "latency_throughput_summary.csv", index=False)
 
-    # --- Per-block latency / throughput CDFs (kept from the original script).
-    plot_cdf_per_executor(
-        all_runs, "block_latency_ms",
-        args.output_dir / "block-latency-cdf.png",
-        "CDF of Per-Block Latency", "Block latency (ms)",
-    )
-    plot_cdf_per_executor(
-        all_runs, "throughput_tps",
-        args.output_dir / "block-throughput-cdf.png",
-        "CDF of Per-Block Throughput", "Throughput (tps)",
-    )
-    plot_cdf_cross_executor(
-        all_runs, "block_latency_ms",
-        args.output_dir / "block-latency-cdf-cross-executor.png",
-        "Cross-Executor CDF of Per-Block Latency (max workers)", "Block latency (ms)",
-    )
-    plot_cdf_cross_executor(
-        all_runs, "throughput_tps",
-        args.output_dir / "block-throughput-cdf-cross-executor.png",
-        "Cross-Executor CDF of Per-Block Throughput (max workers)", "Throughput (tps)",
-    )
+    # Full plot set.
+    make_plots(all_runs, args.output_dir, args.format)
 
-    # --- Figure 8: aggregate throughput vs. worker count (and the speedup
-    # variant). Serial appears as a horizontal reference.
-    plot_throughput_vs_workers(
-        all_runs,
-        args.output_dir / "throughput-vs-workers.png",
-        title="Aggregate throughput vs. worker count",
-        y_label="Throughput (tps)",
-        serial_value=serial_tps,
-        value_fn=lambda tps, _serial: tps,
-    )
-    plot_throughput_vs_workers(
-        all_runs,
-        args.output_dir / "speedup-vs-workers.png",
-        title="Speedup over serial vs. worker count",
-        y_label="Speedup x",
-        serial_value=serial_tps,
-        value_fn=lambda tps, serial: (tps / serial) if serial else float("nan"),
-    )
-
-    # --- Reexecution CDFs. Serial has no reexecutions so we skip it.
-    plot_cdf_per_executor(
-        all_runs, "reexecutes",
-        args.output_dir / "reexecutes-cdf.png",
-        "CDF of Per-Block Reexecution Count", "Reexecutions per block",
-        include_serial=False,
-    )
-    plot_cdf_per_executor(
-        all_runs, "reexecution_time_ratio",
-        args.output_dir / "reexecution-time-ratio-cdf.png",
-        "CDF of Reexecution-to-First-Execution Time Ratio",
-        "reexecution_time / reexecution_first_execution_time",
-        x_clip_quantile=0.99,
-        include_serial=False,
-    )
+    # Second plot set with small blocks filtered out (e.g. batch-boundary tail
+    # blocks), written to a min{N}txns/ subdirectory.
+    if args.min_txns > 0:
+        filtered = all_runs.loc[all_runs["txns"] >= args.min_txns].reset_index(drop=True)
+        dropped = len(all_runs) - len(filtered)
+        sub = args.output_dir / f"min{args.min_txns}txns"
+        print(
+            f"Filtered set: dropped {dropped} of {len(all_runs)} blocks with "
+            f"< {args.min_txns} txns; writing plots to {sub}"
+        )
+        if not filtered.empty:
+            make_plots(filtered, sub, args.format)
 
     # --- Tables: packing characterization + resource overhead.
     #
@@ -668,8 +824,9 @@ def main() -> int:
 
     report_truncated_runs(all_runs)
 
+    extra = f" (plus a min{args.min_txns}txns/ filtered plot set)" if args.min_txns > 0 else ""
     print(
-        f"Wrote summary + 6 plots and 2 supplementary tables to {args.output_dir}"
+        f"Wrote summary + 8 plots and 2 supplementary tables to {args.output_dir}{extra}"
     )
     if args.print_table:
         print()

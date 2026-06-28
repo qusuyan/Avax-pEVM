@@ -170,11 +170,9 @@ func repackParallelExecutors() map[string][]repackExecSpec {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
 		},
-		packingPolicyCrossWorker: {
-			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
-		},
 		packingPolicyCrossWorkerFoldWAW: {
 			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
 		},
 		packingPolicyVeryBad: {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},

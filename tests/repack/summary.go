@@ -60,6 +60,13 @@ type IBPRecord struct {
 	TotalTimeNanos   int64   `json:"total_time_ns"`
 	LongestTimeChain int64   `json:"longest_time_chain"`
 	IBPTime          float64 `json:"ibp_time"`
+	// Utilization is this block's used gas (the gas consumed by all its txns)
+	// divided by the total gas the block can hold (the configured per-worker gas
+	// limit times the worker count) — the same per-block ratio that AveragePackedUtilization
+	// averages. It pairs with IBP so the distribution shows how full each block is,
+	// not just how parallel: a high-IBP block that is half-empty packs differently
+	// from a full one.
+	Utilization float64 `json:"utilization"`
 	// Forced is true when the builder flushed this block at a lookahead boundary /
 	// Finish (an under-filled "forced" emission) rather than the policy sealing it
 	// naturally when it filled. Lets the IBP distribution separate the two.
@@ -153,8 +160,10 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	if packedGasUsed > b.summary.MaxPackedBlockGas {
 		b.summary.MaxPackedBlockGas = packedGasUsed
 	}
+	utilization := 0.0
 	if utilizationGasLimit > 0 {
-		b.totalUtilization += float64(utilizationGasUsed) / float64(utilizationGasLimit)
+		utilization = float64(utilizationGasUsed) / float64(utilizationGasLimit)
+		b.totalUtilization += utilization
 	}
 
 	// Stream this block's IBP record out as it is emitted, rather than buffering.
@@ -171,6 +180,7 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 			TotalTimeNanos:   packedTimeNanos,
 			LongestTimeChain: packed.LongestTimeChain,
 			IBPTime:          ibpTime,
+			Utilization:      utilization,
 			Forced:           forced,
 		})
 	}
@@ -209,7 +219,7 @@ func NewIBPCSVWriter(path string) (*IBPCSVWriter, error) {
 	if err := w.Write([]string{
 		"block_index", "height", "tx_count", "longest_chain", "ibp",
 		"total_gas", "longest_gas_chain", "ibp_gas",
-		"total_time_ns", "longest_time_chain", "ibp_time", "forced",
+		"total_time_ns", "longest_time_chain", "ibp_time", "utilization", "forced",
 	}); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write ibp csv header: %w", err)
@@ -231,6 +241,7 @@ func (c *IBPCSVWriter) Write(r IBPRecord) error {
 		strconv.FormatInt(r.TotalTimeNanos, 10),
 		strconv.FormatInt(r.LongestTimeChain, 10),
 		strconv.FormatFloat(r.IBPTime, 'f', 4, 64),
+		strconv.FormatFloat(r.Utilization, 'f', 4, 64),
 		boolToInt(r.Forced),
 	})
 }

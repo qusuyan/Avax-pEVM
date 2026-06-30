@@ -1137,6 +1137,14 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 			if timeChain > 0 {
 				ibpTime = float64(totalTime) / float64(timeChain)
 			}
+			// Utilization: the block's used gas (its txns' total) over the gas it
+			// can hold (per-worker limit times worker count) — matches summary.go.
+			utilization := 0.0
+			if eb.Packed != nil {
+				if capacity := eb.Packed.GasLimit * uint64(cfg.NumWorkers); capacity > 0 {
+					utilization = float64(totalGas) / float64(capacity)
+				}
+			}
 			// Stream every emitted block's IBP to CSV (the measured set, plus a
 			// possible one-block overshoot that the trim below discards).
 			if ibpCSV != nil {
@@ -1144,6 +1152,7 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 					Index: len(benchmarkBlocks), Height: eb.Block.NumberU64(), TxCount: txCount, LongestChain: chain, IBP: ibp,
 					TotalGas: totalGas, LongestGasChain: gasChain, IBPGas: ibpGas,
 					TotalTimeNanos: totalTime, LongestTimeChain: timeChain, IBPTime: ibpTime,
+					Utilization: utilization,
 				}
 				if err := ibpCSV.Write(rec); err != nil {
 					tb.Fatalf("write ibp csv row: %v", err)

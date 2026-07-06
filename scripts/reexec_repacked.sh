@@ -8,19 +8,22 @@ SERIAL_CONFIG="firewood+serial"
 TEST_CONFIGS=(
   "firewood+parallel-sequential-validate-delta"
   "firewood+parallel-block-stm-delta"
+  "firewood+parallel-deterministic-delta"
   "firewood+parallel-deterministic-prebuilt-delta"
 )
 WORKERS=("1" "2" "4" "6" "8")
 OUTPUT_DIR="output/performance/"
 
 # block_subdir_for_config selects the repacked-block subdirectory for a config
-# and worker count: the prebuilt-schedule executor replays the cw-fill21k
-# repacked blocks, every other config replays the sequential-fill blocks.
+# and worker count: the prebuilt-schedule and deterministic-delta executors
+# replay the cw-fill21k repacked blocks, every other config replays the
+# sequential-fill blocks.
 block_subdir_for_config() {
   local config="$1"
   local workers="$2"
   case "$config" in
     *deterministic-prebuilt*) echo "cw-fill21k-$workers" ;;
+    *deterministic-delta*)    echo "cw-fill21k-$workers" ;;
     *)                        echo "sequential-fill-$workers" ;;
   esac
 }

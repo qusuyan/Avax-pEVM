@@ -26,7 +26,11 @@ Each row is one block. It renders these overhead figures into <datadir>/overhead
         worker_run_time_ns ("other" = worker_run_time - sum of the five named
         parts). Restricted to deterministic and deterministic-prebuilt (the
         executors whose logs carry the full worker-timing schema).
-  4. throughput_cdf
+  4. throughput_vs_workers
+        Aggregate execution throughput (total txns / total exec_time over the run)
+        vs worker count (one line per executor; serial drawn as a worker-independent
+        reference line).
+  5. throughput_cdf
         CDF of per-block execution throughput (txns / exec_time) at a fixed worker
         count (--cdf-workers, default 8), one line per executor plus serial.
 
@@ -36,9 +40,15 @@ scripts/analysis/reexec_repack_analysis.py and repack_sweep_analysis.py.
 All aggregates are per-block means over the run, after skipping the first --warmup
 blocks. Missing files/columns are skipped, not fatal.
 
+With --voluntary-only, a second copy of every figure is rendered into a
+voluntary/ subdirectory, restricted to blocks the packer emitted voluntarily
+(forced=0 in the corresponding IBP metadata file). Blocks forced out at a batch
+boundary (forced=1) are excluded. The default figure set is unchanged.
+
 Usage:
   repack_overhead_analysis.py [--datadir DIR] [--outdir DIR] [--format pdf|png]
                               [--warmup N] [--cdf-workers W] [--dry-run]
+                              [--voluntary-only] [--ibp-dir DIR]
 """
 from __future__ import annotations
 
@@ -77,6 +87,13 @@ EXECUTOR_MARKER = {
     "deterministic-prebuilt": "v",
 }
 
+# block-stm's `reexecutes` column counts re-execution waves/aborts, not individual
+# transactions (it averages ~4/block where OCC and deterministic average ~70-110),
+# so first-exec-time / reexecutes is not a per-txn average for it. The reexec-speedup
+# companion bars (avg exec time of re-executed txns) are therefore drawn only for the
+# executors whose `reexecutes` is a genuine per-txn count.
+REEXEC_BAR_EXECUTORS = ["sequential-validate", "deterministic"]
+
 # Worker-time breakdown is only meaningful for the executors whose logs carry the
 # full worker-timing schema (worker_run_time_ns / worker_spin_wait_time_ns).
 BREAKDOWN_EXECUTORS = ["deterministic", "deterministic-prebuilt"]
@@ -101,7 +118,7 @@ BREAKDOWN_COLORS = {
 
 # Columns the aggregator needs (sum-of-column / count = per-block mean).
 SUM_COLS = [
-    "txns", "exec_time_ns",
+    "txns", "exec_time_ns", "reexecutes",
     "first_execution_time_ns", "reexecution_time_ns", "reexecution_first_execution_time_ns",
     "readset_validation_time_ns", "write_set_commit_time_ns",
     "worker_spin_wait_time_ns", "worker_run_time_ns",
@@ -134,10 +151,58 @@ def _f(x):
         return None
 
 
-def load_file(path, warmup):
+# --- IBP (in-block-parallelism) metadata join (used only by --voluntary-only) --
+#
+# Unlike the reexec analysis -- where each executor replays the block layout it
+# would produce in production (deterministic* -> cross-worker, others ->
+# sequential-fill) -- the overhead experiment replays ONE common block set for
+# every executor, built with the cross-worker packing policy. So every config here
+# joins to the cross-worker IBP metadata, whose `forced` column records whether
+# each repacked block was emitted voluntarily (forced=0) or cut under duress
+# (forced=1, e.g. the packer ran out of transactions at a batch boundary).
+
+
+def ibp_path_for(executor, workers, ibp_dir):
+    """Path to the cross-worker IBP metadata CSV for a config. Serial has no worker
+    count of its own, so it joins to the 1-worker cross-worker build."""
+    w = 1 if executor == "serial" else workers
+    return os.path.join(ibp_dir, f"cross-worker-{w}-ibp.csv")
+
+
+def load_ibp_forced(path):
+    """The `forced` column of an IBP metadata CSV as a list of floats indexed by
+    block_index (blocks are logged one-per-row in execution order, from 0)."""
+    with open(path, newline="") as fh:
+        reader = csv.reader(fh)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise ValueError(f"{path} is empty")
+        idx = {name: i for i, name in enumerate(header)}
+        if "forced" not in idx:
+            raise ValueError(f"{path} has no 'forced' column")
+        fi, bi = idx["forced"], idx.get("block_index")
+        rows = []
+        for row in reader:
+            if len(row) <= fi:
+                continue
+            b = _f(row[bi]) if bi is not None and len(row) > bi else None
+            rows.append((b, _f(row[fi])))
+    # Sort by block_index when the column is present so `forced` is ordered by
+    # execution order regardless of the file's row order.
+    if any(b is not None for b, _ in rows):
+        rows.sort(key=lambda r: (r[0] is None, r[0]))
+    return [f for _, f in rows]
+
+
+def load_file(path, warmup, forced=None):
     """Stream one per-block CSV: skip the first `warmup` rows, accumulate column sums
     for per-block means, and collect each block's execution throughput
-    (txns / exec_time, tx/s). Returns (means, throughput_list) or None if empty."""
+    (txns / exec_time, tx/s). Returns (means, throughput_list) or None if empty.
+
+    When `forced` (an IBP `forced` array indexed by block_index) is supplied, only
+    voluntarily-emitted blocks (forced=0) are counted; force-emitted blocks
+    (forced=1) are skipped -- this is how --voluntary-only restricts the aggregates."""
     sums = {c: 0.0 for c in SUM_COLS}
     n = 0
     tput = []
@@ -150,9 +215,19 @@ def load_file(path, warmup):
         idx = {name: i for i, name in enumerate(header)}
         present = [c for c in SUM_COLS if c in idx]
         ti, ei = idx.get("txns"), idx.get("exec_time_ns")
+        # Row position within the file == the IBP block_index (one row per repacked
+        # block, execution order, from 0). enumerate counts every data row, so it
+        # stays aligned across warmup/malformed rows we skip below.
         for row_no, row in enumerate(reader):
             if row_no < warmup or len(row) < len(header):
                 continue
+            if forced is not None:
+                if row_no >= len(forced):
+                    raise ValueError(
+                        f"{os.path.basename(path)} has block_index {row_no} but its "
+                        f"IBP metadata only has {len(forced)} rows")
+                if forced[row_no] != 0:
+                    continue
             for c in present:
                 v = _f(row[idx[c]])
                 if v is not None:
@@ -169,15 +244,28 @@ def load_file(path, warmup):
     return means, tput
 
 
-def discover(datadir, warmup):
+def discover(datadir, warmup, ibp_dir=None):
     """Load every recognized overhead CSV. Returns (agg, tput) keyed by
-    (executor, workers)."""
+    (executor, workers).
+
+    When `ibp_dir` is supplied (i.e. under --voluntary-only) the aggregates are
+    restricted to voluntarily-emitted blocks by joining each config's IBP `forced`
+    column; a missing IBP file for a matched config is fatal."""
     agg, tput = {}, {}
     for fname in sorted(os.listdir(datadir)):
         cfg = parse_config(fname)
         if cfg is None:
             continue
-        loaded = load_file(os.path.join(datadir, fname), warmup)
+        forced = None
+        if ibp_dir is not None:
+            executor, workers = cfg
+            ibp_path = ibp_path_for(executor, workers, ibp_dir)
+            if not os.path.isfile(ibp_path):
+                sys.exit(
+                    f"IBP metadata for {fname} not found at {ibp_path}; needed by "
+                    "--voluntary-only to resolve voluntarily-emitted blocks")
+            forced = load_ibp_forced(ibp_path)
+        loaded = load_file(os.path.join(datadir, fname), warmup, forced)
         if loaded is None:
             continue
         agg[cfg], tput[cfg] = loaded
@@ -391,7 +479,7 @@ def fig_first_exec_time(agg, outdir, fmt, dry):
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Number of Workers", labelpad=0)
     ax.set_ylabel("Txn Exec Time (us)", labelpad=1)
-    ax.set_ylim(bottom=0, top=290)
+    ax.set_ylim(bottom=0)
     ax.legend()
     fig.tight_layout()
     p = save(fig, outdir, "first_exec_time", fmt)
@@ -409,16 +497,55 @@ def reexec_speedup(m):
     return first / re
 
 
+def reexec_first_exec_us_per_tx(m):
+    """Average first-execution time (us) of the transactions that get re-executed:
+    reexecution_first_execution_time_ns / number of re-executions (`reexecutes`).
+    None when nothing re-executed."""
+    first, cnt = m.get("reexecution_first_execution_time_ns"), m.get("reexecutes")
+    if first is None or cnt is None or cnt <= 0:
+        return None
+    return first / cnt / 1e3  # ns/reexec'd txn -> us
+
+
 def fig_reexec_speedup(agg, outdir, fmt, dry):
     # No serial reference (serial never re-executes); det-prebuilt is dropped
     # automatically (its reexecution_time is 0 -> value_fn returns None).
     series, serial_v = _collect(agg, reexec_speedup, include_serial=False)
+    # Companion bars: mean first-exec time of the re-executed txns (right y-axis).
+    # Only for executors whose `reexecutes` is a per-txn count (see the constant);
+    # block-stm's counter is not, so its bar is omitted (its speedup line stays).
+    bar_series, _ = _collect(agg, reexec_first_exec_us_per_tx, include_serial=False)
+    bar_series = {ex: v for ex, v in bar_series.items() if ex in REEXEC_BAR_EXECUTORS}
     if not series:
         return []
     if dry:
-        return _dump("reexec_speedup", series, serial_v)
+        _dump("reexec_speedup", series, serial_v)
+        return _dump("reexec_reexecuted_txn_exec_us", bar_series, None)
     plt = _plt()
+    from matplotlib.patches import Patch
     fig, ax = plt.subplots(figsize=(3.5, 2))
+
+    # Secondary axis carries the bars. Draw it *underneath* the speedup lines:
+    # give the line axis a higher z-order and hide its (opaque) background patch so
+    # the bars on ax2 remain visible through it.
+    ax2 = ax.twinx()
+    ax.set_zorder(ax2.get_zorder() + 1)
+    ax.patch.set_visible(False)
+
+    bar_execs = [ex for ex in EXECUTORS if ex in bar_series]
+    n = len(bar_execs)
+    # Worker-count ticks in play are spaced by >=2, so a group width of 1.5
+    # (bars dodged around each worker count) never collides with the neighbour.
+    group_w = 1.5
+    bw = group_w / max(n, 1)
+    for j, ex in enumerate(bar_execs):
+        xs, ys = bar_series[ex]
+        offs = (j - (n - 1) / 2) * bw
+        ax2.bar([x + offs for x in xs], ys, bw, color=EXECUTOR_COLORS[ex],
+                alpha=0.5, edgecolor="none", zorder=1)
+    ax2.set_ylabel("Reexec'd Txn Exec Time (us)", labelpad=1)
+    ax2.set_ylim(bottom=0)
+
     for ex in EXECUTORS:
         if ex not in series:
             continue
@@ -429,7 +556,12 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
     ax.set_xlabel("Number of Workers", labelpad=0)
     ax.set_ylabel("Reexec Speedup (x)")
     ax.set_ylim(bottom=0)
-    ax.legend()
+    # Lines are per-executor; the faint bar shares each executor's color, so one
+    # neutral proxy explains the bars rather than doubling every legend entry.
+    handles, labels = ax.get_legend_handles_labels()
+    handles.append(Patch(facecolor="#888888", alpha=0.5, edgecolor="none"))
+    labels.append("Reexec'd txn exec")
+    ax.legend(handles, labels)
     fig.tight_layout()
     p = save(fig, outdir, "reexec_speedup", fmt)
     plt.close(fig)
@@ -514,7 +646,48 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
     return [p]
 
 
-# --- figure 4: throughput CDF ------------------------------------------------
+# --- figure 4: aggregate throughput vs worker count -------------------------
+
+
+def agg_throughput_ktps(m):
+    """Aggregate execution throughput (k tx/s): total txns / total exec time over
+    the run. Both quantities are per-block means over the same blocks, so their
+    ratio equals sum(txns) / sum(exec_time). None when exec time is missing/zero."""
+    tx, ex = m.get("txns"), m.get("exec_time_ns")
+    if tx is None or ex is None or ex <= 0:
+        return None
+    return tx / (ex / NS_PER_S) / 1000  # tx/s -> k tx/s
+
+
+def fig_throughput_vs_workers(agg, outdir, fmt, dry):
+    series, serial_v = _collect(agg, agg_throughput_ktps)
+    if not series and serial_v is None:
+        return []
+    if dry:
+        return _dump("throughput_vs_workers", series, serial_v)
+    plt = _plt()
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    for ex in EXECUTORS:
+        if ex not in series:
+            continue
+        xs, ys = series[ex]
+        ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
+                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+    if serial_v is not None:
+        ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
+                   linewidth=1.8, label=EXECUTOR_LABELS["serial"])
+    ax.set_xticks(WORKER_COUNTS)
+    ax.set_xlabel("Number of Workers", labelpad=0)
+    ax.set_ylabel("Throughput (ktps)")
+    ax.set_ylim(bottom=0)
+    ax.legend()
+    fig.tight_layout()
+    p = save(fig, outdir, "throughput_vs_workers", fmt)
+    plt.close(fig)
+    return [p]
+
+
+# --- figure 5: throughput CDF ------------------------------------------------
 
 
 def fig_throughput_cdf(tput, outdir, fmt, dry, cdf_workers):
@@ -558,6 +731,21 @@ def fig_throughput_cdf(tput, outdir, fmt, dry, cdf_workers):
     return [p]
 
 
+def render_all(agg, tput, outdir, fmt, dry, cdf_workers):
+    """Render (or, under `dry`, dump) the full figure set for `agg`/`tput` into
+    `outdir`. Returns the list of artifacts made."""
+    made = []
+    made += fig_resource_cpu(agg, outdir, fmt, dry)
+    made += fig_resource_disk_mbs(agg, outdir, fmt, dry)
+    made += fig_resource_disk_iops(agg, outdir, fmt, dry)
+    made += fig_first_exec_time(agg, outdir, fmt, dry)
+    made += fig_reexec_speedup(agg, outdir, fmt, dry)
+    made += fig_worker_breakdown(agg, outdir, fmt, dry)
+    made += fig_throughput_vs_workers(agg, outdir, fmt, dry)
+    made += fig_throughput_cdf(tput, outdir, fmt, dry, cdf_workers)
+    return made
+
+
 def main():
     repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     default_datadir = os.path.join(os.path.dirname(repo), "data", "overhead")
@@ -568,11 +756,23 @@ def main():
     ap.add_argument("--warmup", type=int, default=100, help="skip the first N blocks per file (default: 100)")
     ap.add_argument("--cdf-workers", type=int, default=8, help="worker count for the throughput CDF (default: 8)")
     ap.add_argument("--dry-run", action="store_true", help="print aggregates instead of rendering")
+    ap.add_argument("--voluntary-only", action="store_true",
+                    help="also render a second figure set (in a voluntary/ subdir) "
+                         "restricted to blocks the packer emitted voluntarily "
+                         "(forced=0 in the IBP metadata); force-emitted blocks are excluded")
+    ap.add_argument("--ibp-dir", default=None,
+                    help="dir of cross-worker IBP metadata CSVs (cross-worker-{w}-ibp.csv) "
+                         "consulted by --voluntary-only for each block's `forced` flag "
+                         "(default: <datadir>/../../ibp)")
     args = ap.parse_args()
 
     if not os.path.isdir(args.datadir):
         sys.exit(f"datadir not found: {args.datadir}")
     outdir = args.outdir or os.path.join(args.datadir, "overhead_plots")
+    # IBP metadata lives beside the data root (a sibling of <datadir>'s parent),
+    # e.g. .../data/overhead -> .../ibp.
+    ibp_dir = args.ibp_dir or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(args.datadir))), "ibp")
 
     agg, tput = discover(args.datadir, args.warmup)
     if not agg:
@@ -585,15 +785,26 @@ def main():
         os.makedirs(outdir, exist_ok=True)
         print(f"rendering {args.format.upper()} -> {outdir}")
 
-    made = []
-    made += fig_resource_cpu(agg, outdir, args.format, args.dry_run)
-    made += fig_resource_disk_mbs(agg, outdir, args.format, args.dry_run)
-    made += fig_resource_disk_iops(agg, outdir, args.format, args.dry_run)
-    made += fig_first_exec_time(agg, outdir, args.format, args.dry_run)
-    made += fig_reexec_speedup(agg, outdir, args.format, args.dry_run)
-    made += fig_worker_breakdown(agg, outdir, args.format, args.dry_run)
-    made += fig_throughput_cdf(tput, outdir, args.format, args.dry_run, args.cdf_workers)
+    made = render_all(agg, tput, outdir, args.format, args.dry_run, args.cdf_workers)
     print(f"\n{'(dry-run) ' if args.dry_run else ''}{len(made)} figures.")
+
+    # Second figure set restricted to voluntarily-emitted blocks (forced=0 in the
+    # IBP metadata), written to a voluntary/ subdir. The default set above is left
+    # untouched.
+    if args.voluntary_only:
+        if not os.path.isdir(ibp_dir):
+            sys.exit(f"--voluntary-only: IBP metadata dir not found: {ibp_dir}")
+        vsub = os.path.join(outdir, "voluntary")
+        vagg, vtput = discover(args.datadir, args.warmup, ibp_dir)
+        full_blocks = sum(m["_blocks"] for m in agg.values())
+        vol_blocks = sum(m["_blocks"] for m in vagg.values())
+        print(f"\nVoluntary-only set: dropped {full_blocks - vol_blocks} of {full_blocks} "
+              f"force-emitted (forced=1) blocks; "
+              f"{'dumping aggregates' if args.dry_run else 'writing plots to ' + vsub}")
+        if not args.dry_run:
+            os.makedirs(vsub, exist_ok=True)
+        vmade = render_all(vagg, vtput, vsub, args.format, args.dry_run, args.cdf_workers)
+        print(f"{'(dry-run) ' if args.dry_run else ''}{len(vmade)} voluntary figures.")
 
 
 if __name__ == "__main__":

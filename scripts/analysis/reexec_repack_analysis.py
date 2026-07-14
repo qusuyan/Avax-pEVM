@@ -9,10 +9,11 @@ this script derives and emits:
     per-executor panels and a cross-executor overlay at max workers).
   * Aggregate throughput and speedup vs. worker-count line plots, with serial
     drawn as a horizontal reference (Figure 8 in the paper).
-  * Reexecution statistics: CDF of the per-block reexecution count, and CDF of
-    the ratio (reexecution_time / reexecution_first_execution_time) which
-    quantifies the §4 claim that reexecution is faster than first execution
-    because the read-version sampling step is skipped.
+  * Reexecution statistics: mean per-block reexecution count vs. worker-count
+    line plot, CDF of the per-block reexecution count, and CDF of the ratio
+    (reexecution_time / reexecution_first_execution_time) which quantifies the
+    §4 claim that reexecution is faster than first execution because the
+    read-version sampling step is skipped.
   * Packing characterization table: per worker-count, per engine mean txns,
     latency percentiles, aggregate tps, and speedup over serial.
   * Resource overhead table: per (executor, workers), the mean
@@ -77,14 +78,28 @@ OPTIONAL_COLUMNS = [
     "cache_disk_write_bytes_per_second",
 ]
 
-# Recognized executors, longest/most-specific names first so the regex
-# alternation prefers them. The order is also the canonical plotting order.
+# Recognized executors, longest/most-specific names first so the regex alternation
+# prefers them (e.g. "deterministic-prebuilt" before "deterministic"). This tuple is
+# ONLY for parsing; plotting/legend order is EXECUTOR_ORDER below.
 EXECUTORS = (
     "sequential-validate",
     "deterministic-prebuilt",
     "deterministic-shared-gas",
     "deterministic",
     "block-stm",
+)
+# Canonical plotting/legend order for the parallel engines, matching EXECUTOR_ORDER in
+# repack_sweep_analysis.py and EXECUTORS in repack_overhead_analysis.py so an executor
+# appears in the same position across every production-trace figure: OCC, RapidLane,
+# Deterministic, Deterministic (Prebuilt), then Deterministic (Shared Gas) (which has no
+# sweep/overhead counterpart, so it is appended to the deterministic group). serial is
+# drawn separately as a reference, so it is not listed here.
+EXECUTOR_ORDER = (
+    "sequential-validate",
+    "block-stm",
+    "deterministic",
+    "deterministic-prebuilt",
+    "deterministic-shared-gas",
 )
 PARALLEL_FILE_RE = re.compile(
     r".*\+parallel-(?P<executor>"
@@ -106,11 +121,16 @@ EXECUTOR_LABELS = {
     "deterministic-prebuilt": "Deterministic (Prebuilt)",
     "deterministic-shared-gas": "Deterministic (Shared Gas)",
 }
-# Per-executor colors. Kept in sync with EXECUTOR_STYLE in
-# repack_sweep_analysis.py so an executor renders in the same color across both
-# the synthetic-microbench and production-trace figures. deterministic-shared-gas
-# has no counterpart in the synthetic sweep, so it gets its own distinct color
-# that does not collide with the synced ones.
+# Per-executor colors and markers. Each executor renders in ONE fixed
+# (color, marker) in every figure it appears in, matching executor_style() in
+# microbench_analysis.py so an executor reads the same across the synthetic
+# microbench and the production-trace figures. serial is (#444444, "o") exactly
+# as in microbench; the parallel engines draw their color from microbench's
+# COLOR_CYCLE and their marker from microbench's MARKERS in list order
+# ("o","s","^","D","v","P"). Also kept in sync with EXECUTOR_STYLE in
+# repack_sweep_analysis.py and EXECUTOR_MARKER in repack_overhead_analysis.py.
+# deterministic-shared-gas has no microbench/sweep counterpart, so it takes the
+# next unused COLOR_CYCLE/MARKERS slot (#9467bd, "P").
 EXECUTOR_COLORS = {
     "serial": "#444444",
     "sequential-validate": "#1f77b4",
@@ -119,7 +139,6 @@ EXECUTOR_COLORS = {
     "deterministic-prebuilt": "#d62728",
     "deterministic-shared-gas": "#9467bd",
 }
-# Per-executor marker, matching EXECUTOR_MARKER in repack_overhead_analysis.py.
 EXECUTOR_MARKERS = {
     "serial": "o",
     "sequential-validate": "s",
@@ -193,15 +212,27 @@ def parse_args() -> argparse.Namespace:
         help="Output image format (default: %(default)s).",
     )
     parser.add_argument(
-        "--min-txns",
-        type=int,
-        default=5,
-        help="Also emit a second plot set (in a min{N}txns/ subdir) with blocks "
-        "having fewer than N transactions filtered out. 0 disables (default: %(default)s).",
+        "--ibp-dir",
+        type=Path,
+        default=None,
+        help="Directory containing the IBP (in-block-parallelism) metadata CSVs "
+        "(cross-worker-{w}.csv, sequential-fill-{w}.csv). Consulted by "
+        "--voluntary-only to look up each block's `forced` flag "
+        "(default: <directory>/../ibp).",
+    )
+    parser.add_argument(
+        "--voluntary-only",
+        action="store_true",
+        help="Also emit a second plot set (in a voluntary/ subdir) restricted to "
+        "blocks the packer emitted voluntarily -- i.e. forced=0 in the "
+        "corresponding IBP metadata file. Blocks forced out at a batch boundary "
+        "(forced=1) are excluded.",
     )
     args = parser.parse_args()
     if args.output_dir is None:
         args.output_dir = args.directory / "analysis"
+    if args.ibp_dir is None:
+        args.ibp_dir = args.directory.parent / "ibp"
     return args
 
 
@@ -224,7 +255,42 @@ def parse_metadata(file_stem: str) -> dict[str, object]:
     }
 
 
-def read_benchmark(path: Path, warmup_rows: int) -> pd.DataFrame:
+# IBP (in-block-parallelism) metadata join. reexec_repacked.sh's
+# block_subdir_for_config decides which repacked-block layout -- and therefore
+# which IBP metadata file -- each config replays: deterministic and
+# deterministic-prebuilt replay the cross-worker layout; every other config,
+# including serial, replays sequential-fill. We mirror that mapping here so a
+# benchmark run can be joined, row-for-row, to the IBP file whose `forced`
+# column records whether each repacked block was emitted voluntarily (forced=0)
+# or cut under duress (forced=1, e.g. the packer ran out of transactions at a
+# batch boundary).
+def ibp_layout_for_stem(file_stem: str) -> str:
+    """'cross-worker' or 'sequential-fill' -- the repacked-block layout the given
+    run replayed, matching block_subdir_for_config in reexec_repacked.sh."""
+    if "deterministic-prebuilt" in file_stem or "deterministic-delta" in file_stem:
+        return "cross-worker"
+    return "sequential-fill"
+
+
+def ibp_path_for(file_stem: str, workers: int, ibp_dir: Path) -> Path:
+    """Path to the IBP metadata CSV for a run. Serial replays sequential-fill-1."""
+    if file_stem.endswith("+serial"):
+        return ibp_dir / "sequential-fill-1-ibp.csv"
+    return ibp_dir / f"{ibp_layout_for_stem(file_stem)}-{workers}-ibp.csv"
+
+
+def load_ibp_forced(path: Path) -> np.ndarray:
+    """The `forced` column of an IBP metadata file as a float array indexed by
+    block_index (blocks are logged one-per-row in execution order, from 0)."""
+    meta = pd.read_csv(path, usecols=lambda c: c in {"block_index", "forced"})
+    if "forced" not in meta.columns:
+        raise ValueError(f"{path} has no 'forced' column")
+    if "block_index" in meta.columns:
+        meta = meta.sort_values("block_index")
+    return meta["forced"].to_numpy(dtype="float64")
+
+
+def read_benchmark(path: Path, warmup_rows: int, ibp_dir: Path | None = None) -> pd.DataFrame:
     wanted = set(LATENCY_COLUMNS) | set(OPTIONAL_COLUMNS)
     frame = pd.read_csv(path, usecols=lambda c: c in wanted)
     missing = sorted(set(LATENCY_COLUMNS) - set(frame.columns))
@@ -241,6 +307,11 @@ def read_benchmark(path: Path, warmup_rows: int) -> pd.DataFrame:
         if col not in frame.columns:
             frame[col] = np.nan
 
+    # Row position within the raw file == the IBP block_index (one row per
+    # repacked block, execution order, from 0). Captured before the warmup slice
+    # so it still aligns with the IBP metadata afterwards.
+    frame["ibp_block_index"] = np.arange(len(frame))
+
     frame = frame.iloc[warmup_rows:].reset_index(drop=True)
 
     metadata = parse_metadata(path.stem)
@@ -248,6 +319,30 @@ def read_benchmark(path: Path, warmup_rows: int) -> pd.DataFrame:
     frame["executor"] = metadata["executor"]
     frame["txn_state"] = metadata["txn_state"]
     frame["workers"] = metadata["workers"]
+
+    # Join the IBP `forced` flag by block_index so blocks can be split into
+    # voluntarily-emitted (forced=0) vs forced-out (forced=1). Only attempted
+    # when an IBP directory is supplied (i.e. under --voluntary-only); left NaN
+    # otherwise so the default analysis is unchanged.
+    if ibp_dir is None:
+        frame["forced"] = np.nan
+        frame["voluntary"] = np.nan
+    else:
+        ibp_path = ibp_path_for(path.stem, int(metadata["workers"]), ibp_dir)
+        if not ibp_path.is_file():
+            raise FileNotFoundError(
+                f"IBP metadata for {path.name} not found at {ibp_path}; "
+                "needed to resolve voluntarily-emitted blocks"
+            )
+        forced = load_ibp_forced(ibp_path)
+        idx = frame["ibp_block_index"].to_numpy()
+        if idx.max(initial=-1) >= len(forced):
+            raise ValueError(
+                f"{path.name} has block_index up to {int(idx.max())} but "
+                f"{ibp_path.name} only has {len(forced)} rows"
+            )
+        frame["forced"] = forced[idx]
+        frame["voluntary"] = frame["forced"] == 0
 
     # Per-block latency (ns) and throughput (transactions per second).
     frame["block_latency_ns"] = (
@@ -269,8 +364,10 @@ def read_benchmark(path: Path, warmup_rows: int) -> pd.DataFrame:
     return frame
 
 
-def load_benchmarks(files: list[Path], warmup_rows: int) -> pd.DataFrame:
-    frames = [read_benchmark(path, warmup_rows) for path in files]
+def load_benchmarks(
+    files: list[Path], warmup_rows: int, ibp_dir: Path | None = None
+) -> pd.DataFrame:
+    frames = [read_benchmark(path, warmup_rows, ibp_dir) for path in files]
     all_runs = pd.concat(frames, ignore_index=True)
 
     # Drop the small tail blocks left at each 1000-block batch boundary for
@@ -295,7 +392,7 @@ def config_order(all_runs: pd.DataFrame) -> list[tuple[str, int]]:
     return sorted(
         pairs,
         key=lambda p: (
-            EXECUTORS.index(p[0]) if p[0] in EXECUTORS else len(EXECUTORS) + (0 if p[0] == "serial" else 1),
+            EXECUTOR_ORDER.index(p[0]) if p[0] in EXECUTOR_ORDER else len(EXECUTOR_ORDER) + (0 if p[0] == "serial" else 1),
             p[1],
         ),
     )
@@ -382,7 +479,7 @@ def fig_block_latency_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> No
     """Per-executor CDF panels of per-block latency; one curve per worker count,
     serial overlaid as a dashed reference."""
     metric, x_label, name = "block_latency_ms", "Block latency (ms)", "block-latency-cdf"
-    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    executors = [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]
     x_right = _xclip(all_runs, metric, 0.99)
     if not executors or x_right is None:
         return
@@ -402,7 +499,7 @@ def fig_block_latency_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> No
         if not serial.empty:
             xs, cdf = _cdf(serial[metric])
             if len(xs):
-                ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="serial")
+                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="serial")
         ax.set_title(EXECUTOR_LABELS.get(executor, executor))
         ax.set_xlabel(x_label)
         ax.set_xlim(left=0, right=x_right)
@@ -418,7 +515,7 @@ def fig_block_throughput_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) ->
     """Per-executor CDF panels of per-block throughput; one curve per worker
     count, serial overlaid as a dashed reference."""
     metric, x_label, name = "throughput_tps", "Throughput (tps)", "block-throughput-cdf"
-    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    executors = [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]
     x_right = _xclip(all_runs, metric, 0.99)
     if not executors or x_right is None:
         return
@@ -438,7 +535,7 @@ def fig_block_throughput_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) ->
         if not serial.empty:
             xs, cdf = _cdf(serial[metric])
             if len(xs):
-                ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="serial")
+                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="serial")
         ax.set_title(EXECUTOR_LABELS.get(executor, executor))
         ax.set_xlabel(x_label)
         ax.set_xlim(left=0, right=x_right)
@@ -454,7 +551,7 @@ def fig_reexecutes_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     """Per-executor CDF panels of the per-block reexecution count. Serial never
     re-executes, so it is omitted."""
     metric, x_label, name = "reexecutes", "Reexecutions per block", "reexecutes-cdf"
-    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    executors = [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]
     x_right = _xclip(all_runs, metric, 0.99)
     if not executors or x_right is None:
         return
@@ -487,7 +584,7 @@ def fig_reexec_time_ratio_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     metric = "reexecution_time_ratio"
     x_label = "reexecution_time / reexecution_first_execution_time"
     name = "reexecution-time-ratio-cdf"
-    executors = [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]
+    executors = [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]
     x_right = _xclip(all_runs, metric, 0.99)
     if not executors or x_right is None:
         return
@@ -530,7 +627,7 @@ def fig_block_latency_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str)
     if all_runs.empty or x_right is None:
         return
     fig, ax = plt.subplots(figsize=(3.5, 2))
-    for executor in [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]:
+    for executor in [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]:
         subset = all_runs.loc[all_runs["executor"] == executor]
         mw = int(subset["workers"].max())
         xs, cdf = _cdf(subset.loc[subset["workers"] == mw][metric])
@@ -540,7 +637,7 @@ def fig_block_latency_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str)
     serial = all_runs.loc[all_runs["executor"] == "serial"]
     if not serial.empty:
         xs, cdf = _cdf(serial[metric])
-        ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="Serial")
+        ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
     ax.set_xlabel(x_label)
     ax.set_ylabel("CDF")
     ax.set_xlim(left=0, right=x_right)
@@ -558,7 +655,7 @@ def fig_block_throughput_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: s
     if all_runs.empty or x_right is None:
         return
     fig, ax = plt.subplots(figsize=(3.5, 2))
-    for executor in [e for e in EXECUTORS if e in set(all_runs["executor"].unique())]:
+    for executor in [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]:
         subset = all_runs.loc[all_runs["executor"] == executor]
         mw = int(subset["workers"].max())
         xs, cdf = _cdf(subset.loc[subset["workers"] == mw][metric])
@@ -568,7 +665,7 @@ def fig_block_throughput_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: s
     serial = all_runs.loc[all_runs["executor"] == "serial"]
     if not serial.empty:
         xs, cdf = _cdf(serial[metric])
-        ax.plot(xs, cdf, color="#000000", linestyle="--", linewidth=1.5, label="Serial")
+        ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
     ax.set_xlabel(x_label)
     ax.set_ylabel("CDF")
     ax.set_xlim(left=0, right=x_right)
@@ -586,7 +683,7 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
         return
     serial_value = serial_aggregate_tps(all_runs)
     fig, ax = plt.subplots(figsize=(3.5, 2))
-    for executor in [e for e in EXECUTORS if e in set(parallel["executor"].unique())]:
+    for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
         xs, ys = [], []
         for wv, group in subset.groupby("workers", sort=True):
@@ -610,6 +707,36 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     _save(fig, out_dir, "throughput-vs-workers", fmt)
 
 
+def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """One line per parallel engine: mean per-block reexecution count vs worker
+    count. Serial never re-executes, so it is omitted. Skipped if no run carries
+    reexecution data."""
+    parallel = all_runs.loc[all_runs["executor"] != "serial"]
+    if parallel.empty or parallel["reexecutes"].dropna().empty:
+        return
+    fig, ax = plt.subplots(figsize=(3.5, 2))
+    for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
+        subset = parallel.loc[parallel["executor"] == executor]
+        xs, ys = [], []
+        for wv, group in subset.groupby("workers", sort=True):
+            mean_reexec = group["reexecutes"].mean()
+            if np.isfinite(mean_reexec):
+                xs.append(int(wv))
+                ys.append(float(mean_reexec))
+        if xs:
+            ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
+                    marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
+                    label=EXECUTOR_LABELS.get(executor, executor))
+    ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
+    ax.set_xlabel("worker count")
+    ax.set_ylabel("Reexecutions per block")
+    ax.set_ylim(bottom=0)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend()
+    fig.tight_layout()
+    _save(fig, out_dir, "reexecutes-vs-workers", fmt)
+
+
 def fig_speedup_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     """One line per parallel engine: aggregate-throughput speedup over serial vs
     worker count; serial reference at 1x. Skipped if there is no serial baseline."""
@@ -618,7 +745,7 @@ def fig_speedup_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> N
     if parallel.empty or not serial_value or not np.isfinite(serial_value):
         return
     fig, ax = plt.subplots(figsize=(3.5, 2))
-    for executor in [e for e in EXECUTORS if e in set(parallel["executor"].unique())]:
+    for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
         xs, ys = [], []
         for wv, group in subset.groupby("workers", sort=True):
@@ -766,6 +893,7 @@ def make_plots(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     fig_block_throughput_cdf_cross(all_runs, out_dir, fmt)
     fig_throughput_vs_workers(all_runs, out_dir, fmt)
     fig_speedup_vs_workers(all_runs, out_dir, fmt)
+    fig_reexecutes_vs_workers(all_runs, out_dir, fmt)
     fig_reexecutes_cdf(all_runs, out_dir, fmt)
     fig_reexec_time_ratio_cdf(all_runs, out_dir, fmt)
 
@@ -780,7 +908,11 @@ def main() -> int:
             f"no files matched pattern {args.pattern!r} in directory {args.directory}"
         )
 
-    all_runs = load_benchmarks(files, warmup_rows=args.warmup_rows)
+    all_runs = load_benchmarks(
+        files,
+        warmup_rows=args.warmup_rows,
+        ibp_dir=args.ibp_dir if args.voluntary_only else None,
+    )
     summary = build_summary(all_runs)
     serial_tps = serial_aggregate_tps(all_runs)
 
@@ -790,15 +922,24 @@ def main() -> int:
     # Full plot set.
     make_plots(all_runs, args.output_dir, args.format)
 
-    # Second plot set with small blocks filtered out (e.g. batch-boundary tail
-    # blocks), written to a min{N}txns/ subdirectory.
-    if args.min_txns > 0:
-        filtered = all_runs.loc[all_runs["txns"] >= args.min_txns].reset_index(drop=True)
+    # Second plot set restricted to voluntarily-emitted blocks (forced=0 in the
+    # IBP metadata), written to a voluntary/ subdirectory. Blocks the packer was
+    # forced to cut -- e.g. batch-boundary tail blocks that ran out of
+    # transactions -- are excluded.
+    if args.voluntary_only:
+        if "voluntary" not in all_runs.columns or all_runs["voluntary"].isna().all():
+            raise ValueError(
+                "--voluntary-only was set but no IBP `forced` data could be "
+                f"joined (looked under {args.ibp_dir}); cannot resolve "
+                "voluntarily-emitted blocks."
+            )
+        mask = all_runs["voluntary"].fillna(False).astype(bool)
+        filtered = all_runs.loc[mask].reset_index(drop=True)
         dropped = len(all_runs) - len(filtered)
-        sub = args.output_dir / f"min{args.min_txns}txns"
+        sub = args.output_dir / "voluntary"
         print(
-            f"Filtered set: dropped {dropped} of {len(all_runs)} blocks with "
-            f"< {args.min_txns} txns; writing plots to {sub}"
+            f"Voluntary-only set: dropped {dropped} of {len(all_runs)} blocks that "
+            f"were force-emitted (forced=1); writing plots to {sub}"
         )
         if not filtered.empty:
             make_plots(filtered, sub, args.format)
@@ -824,9 +965,9 @@ def main() -> int:
 
     report_truncated_runs(all_runs)
 
-    extra = f" (plus a min{args.min_txns}txns/ filtered plot set)" if args.min_txns > 0 else ""
+    extra = " (plus a voluntary/ filtered plot set)" if args.voluntary_only else ""
     print(
-        f"Wrote summary + 8 plots and 2 supplementary tables to {args.output_dir}{extra}"
+        f"Wrote summary + 9 plots and 2 supplementary tables to {args.output_dir}{extra}"
     )
     if args.print_table:
         print()

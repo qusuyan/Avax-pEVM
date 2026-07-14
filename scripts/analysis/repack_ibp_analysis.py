@@ -29,9 +29,9 @@ self-contained function so it can be tuned independently:
                                 one line per worker count, showing how the whole IBP
                                 distribution (not just its mean) shifts with worker count.
 
-With --min-txns N (default 5) a second copy of all three figures, with blocks having
-fewer than N transactions filtered out, is written to a min{N}txns/ subdirectory.
-Styling matches scripts/analysis/repack_overhead_analysis.py.
+With --voluntary-only a second copy of all three figures, restricted to blocks the
+packer emitted voluntarily (forced=0 in the IBP metadata), is written to a voluntary/
+subdirectory. Styling matches scripts/analysis/repack_overhead_analysis.py.
 """
 from __future__ import annotations
 
@@ -64,8 +64,9 @@ plt.rcParams["legend.handletextpad"] = 0.5
 plt.rcParams["legend.labelspacing"] = 0.2
 plt.rcParams["legend.columnspacing"] = 1.5
 
-# The gas-weighted IBP column and the columns needed to (re)derive it. tx_count is
-# loaded too so blocks can be filtered by transaction count (--min-txns).
+# The gas-weighted IBP column. `forced` is loaded too so --voluntary-only can keep
+# only blocks the packer emitted voluntarily (forced=0); tx_count is retained for
+# reference in the loaded frames.
 IBP_COLUMN = "ibp_gas"
 
 # ``<policy>-<workers>-ibp``. The policy may itself contain digits/hyphens (e.g.
@@ -73,22 +74,41 @@ IBP_COLUMN = "ibp_gas"
 FILE_RE = re.compile(r"^(?P<policy>.+)-(?P<workers>\d+)-ibp$")
 
 # Human-readable legend label per packing policy, named after its block-building
-# mechanism (mirrors IBP_PACKINGS in repack_sweep_analysis.py). Unknown policies fall
-# back to the raw policy string.
+# mechanism (mirrors IBP_PACKINGS in repack_sweep_analysis.py). ``cross-worker`` is the
+# layout-name alias the production-trace IBP files use for the per-worker gas-limit
+# policy (see block_subdir_for_config in reexec_repacked.sh); it labels the same as
+# ``cw-fill21k``. Unknown policies fall back to the raw policy string.
 POLICY_LABELS = {
     "cw-fill21k": "Per-worker Gas Limit",
+    "cross-worker": "Per-worker Gas Limit",
     "sequential-fill": "Block-level Gas Limit",
 }
 
-# (line color, marker) per policy, reused across both figures for consistency. Policies
-# beyond this list cycle back through it (color) with a default marker.
-POLICY_STYLE = [
-    ("#1f77b4", "o"),
-    ("#ff7f0e", "s"),
+# Canonical plotting/legend/panel order for the packing policies, matching IBP_PACKINGS
+# in repack_sweep_analysis.py (Block-level Gas Limit before Per-worker Gas Limit) so the
+# policies appear in the same order across every figure. Policies not listed here are
+# ordered after these, alphabetically. cw-fill21k and cross-worker are the two names for
+# the per-worker policy across datasets.
+POLICY_ORDER = ("sequential-fill", "cw-fill21k", "cross-worker")
+
+# Fixed (line color, marker) per packing policy, so a policy renders in ONE identity in
+# every figure regardless of how many policies are present or their sort order -- the
+# per-series analog of the fixed per-executor identity in reexec_repack_analysis.py.
+# Colors come from microbench_analysis.py's COLOR_CYCLE and markers from its MARKERS:
+# Block-level Gas Limit is blue+square, Per-worker Gas Limit is orange+round (the
+# ``cross-worker`` layout alias shares the per-worker style).
+POLICY_STYLE = {
+    "sequential-fill": ("#1f77b4", "s"),  # Block-level Gas Limit
+    "cw-fill21k": ("#ff7f0e", "o"),       # Per-worker Gas Limit
+    "cross-worker": ("#ff7f0e", "o"),     # Per-worker Gas Limit (layout alias)
+}
+# Distinct (color, marker) pairs for any policy not named in POLICY_STYLE, assigned by
+# first-seen position. Kept clear of the fixed colors above.
+POLICY_STYLE_FALLBACK = [
     ("#2ca02c", "^"),
     ("#d62728", "D"),
-    ("#9467bd", "v"),
-    ("#8c564b", "P"),
+    ("#8c564b", "v"),
+    ("#e377c2", "P"),
 ]
 
 # Color per worker count, reused across policy subplots for consistency. Mirrors the
@@ -146,11 +166,11 @@ def parse_args() -> argparse.Namespace:
         help="Output image format (default: %(default)s).",
     )
     parser.add_argument(
-        "--min-txns",
-        type=int,
-        default=5,
-        help="Also emit a second plot set (in a min{N}txns/ subdir) with blocks "
-        "having fewer than N transactions filtered out. 0 disables (default: %(default)s).",
+        "--voluntary-only",
+        action="store_true",
+        help="Also emit a second plot set (in a voluntary/ subdir) restricted to "
+        "blocks the packer emitted voluntarily -- i.e. forced=0 in the IBP "
+        "metadata. Blocks forced out at a batch boundary (forced=1) are skipped.",
     )
     return parser.parse_args()
 
@@ -159,8 +179,19 @@ def policy_label(policy: str) -> str:
     return POLICY_LABELS.get(policy, policy)
 
 
-def policy_style(index: int) -> tuple[str, str]:
-    return POLICY_STYLE[index % len(POLICY_STYLE)]
+def policy_sort_key(policy: str) -> tuple[int, object]:
+    """Sort key placing known policies in POLICY_ORDER, then unknown ones alphabetically."""
+    if policy in POLICY_ORDER:
+        return (0, POLICY_ORDER.index(policy))
+    return (1, policy)
+
+
+def policy_style(policy: str, index: int = 0) -> tuple[str, str]:
+    """Fixed (color, marker) for a known packing policy; policies not in POLICY_STYLE
+    fall back to POLICY_STYLE_FALLBACK by first-seen position (``index``)."""
+    if policy in POLICY_STYLE:
+        return POLICY_STYLE[policy]
+    return POLICY_STYLE_FALLBACK[index % len(POLICY_STYLE_FALLBACK)]
 
 
 def _save(fig, out_dir: Path, name: str, fmt: str) -> None:
@@ -170,16 +201,23 @@ def _save(fig, out_dir: Path, name: str, fmt: str) -> None:
     plt.close(fig)
 
 
-def filter_by_min_txns(
-    by_policy: dict[str, dict[int, pd.DataFrame]], min_txns: int
+def filter_voluntary(
+    by_policy: dict[str, dict[int, pd.DataFrame]]
 ) -> dict[str, dict[int, pd.DataFrame]]:
-    """Return a copy of by_policy with blocks having fewer than min_txns
-    transactions removed. Drops any (policy, workers) frame that becomes empty."""
+    """Return a copy of by_policy keeping only voluntarily-emitted blocks (forced=0).
+    Blocks the packer was forced to cut (forced=1, e.g. batch-boundary tail blocks
+    that ran out of transactions) are dropped, as is any (policy, workers) frame that
+    becomes empty."""
     out: dict[str, dict[int, pd.DataFrame]] = {}
     for policy, by_workers in by_policy.items():
         kept: dict[int, pd.DataFrame] = {}
         for w, frame in by_workers.items():
-            f = frame.loc[frame["tx_count"] >= min_txns] if "tx_count" in frame.columns else frame
+            if "forced" not in frame.columns:
+                raise ValueError(
+                    f"{policy} at {w}w has no 'forced' column; cannot resolve "
+                    "voluntarily-emitted blocks for --voluntary-only"
+                )
+            f = frame.loc[frame["forced"] == 0]
             if not f.empty:
                 kept[w] = f.reset_index(drop=True)
         if kept:
@@ -201,7 +239,9 @@ def load_ibp_files(
         if only_policies is not None and policy not in only_policies:
             continue
         workers = int(match.group("workers"))
-        frame = pd.read_csv(path, usecols=lambda c: c in {"block_index", "tx_count", IBP_COLUMN})
+        frame = pd.read_csv(
+            path, usecols=lambda c: c in {"block_index", "tx_count", "forced", IBP_COLUMN}
+        )
         if IBP_COLUMN not in frame.columns:
             raise ValueError(f"{path} is missing the '{IBP_COLUMN}' column")
         frame = frame.sort_values("block_index").reset_index(drop=True)
@@ -211,10 +251,10 @@ def load_ibp_files(
         if only_policies is not None:
             where += f" (filtered to policies {only_policies})"
         raise FileNotFoundError(f"no <policy>-<workers>-ibp.csv files found in {where}")
-    # Sort policies by name and worker counts within each policy.
+    # Order policies by the canonical POLICY_ORDER and worker counts within each policy.
     return {
         policy: dict(sorted(by_policy[policy].items()))
-        for policy in sorted(by_policy)
+        for policy in sorted(by_policy, key=policy_sort_key)
     }
 
 
@@ -233,7 +273,7 @@ def fig_mean_ibp_vs_workers(
         by_workers = by_policy[policy]
         workers = sorted(by_workers)
         means = [float(by_workers[w][IBP_COLUMN].mean()) for w in workers]
-        color, marker = policy_style(i)
+        color, marker = policy_style(policy, i)
         ax.plot(workers, means, color=color, marker=marker, linewidth=1.8,
                 markersize=6, label=policy_label(policy))
 
@@ -270,7 +310,7 @@ def fig_ibp_over_blocks(
     if window.empty:
         print(f"ibp-gas-over-blocks: no blocks in [{lo}, {hi}] for {policy} {w}w; skipping")
         return
-    color, _ = policy_style(list(by_policy).index(policy))
+    color, _ = policy_style(policy, list(by_policy).index(policy))
 
     fig, ax = plt.subplots(figsize=(3.5, 2))
     ax.plot(window["block_index"], window[IBP_COLUMN], color=color, linewidth=1.0,
@@ -356,15 +396,16 @@ def main() -> int:
     # Full set.
     make_plots(by_policy, output_dir, args.format, args.workers)
 
-    # Second set with small blocks filtered out, in a min{N}txns/ subdir.
-    if args.min_txns > 0:
-        filtered = filter_by_min_txns(by_policy, args.min_txns)
+    # Second set restricted to voluntarily-emitted blocks (forced=0), in a
+    # voluntary/ subdir.
+    if args.voluntary_only:
+        filtered = filter_voluntary(by_policy)
         total = sum(len(f) for wk in by_policy.values() for f in wk.values())
         kept = sum(len(f) for wk in filtered.values() for f in wk.values())
-        sub = output_dir / f"min{args.min_txns}txns"
+        sub = output_dir / "voluntary"
         print(
-            f"Filtered set: kept {kept} of {total} blocks with >= {args.min_txns} "
-            f"txns; writing plots to {sub}"
+            f"Voluntary-only set: kept {kept} of {total} voluntarily-emitted "
+            f"(forced=0) blocks; writing plots to {sub}"
         )
         if filtered:
             make_plots(filtered, sub, args.format, args.workers)

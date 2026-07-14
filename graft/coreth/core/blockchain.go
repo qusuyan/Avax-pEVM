@@ -422,6 +422,7 @@ type blockTimingLogger struct {
 	cacheDiskTracker            *cacheDiskTracker
 	cpuTracker                  *cpuTracker
 	reexecuteStart              int64
+	reexecutedTxnStart          int64
 	firstExecutionStart         int64
 	reexecutionTimeStart        int64
 	reexecutionFirstExecStart   int64
@@ -482,7 +483,7 @@ func newBlockTimingLoggerFromEnv(cacheDiskTracker *cacheDiskTracker, cpuTracker 
 		}
 	}
 	if shouldWriteHeader {
-		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,reexecution_first_execution_time_ns,first_execution_finish_time_ns,readset_validation_time_ns,write_set_commit_time_ns,avg_first_execution_gas_ratio,avg_readset_validation_gas_ratio,avg_reexecution_gas_ratio,avg_write_set_commit_gas_ratio,worker_run_time_ns,worker_spin_wait_time_ns,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent"); err != nil {
+		if _, err := fmt.Fprintln(file, "block_number,txns,exec_time_ns,validation_time_ns,commit_time_ns,reexecutes,first_execution_time_ns,reexecution_time_ns,reexecution_first_execution_time_ns,first_execution_finish_time_ns,readset_validation_time_ns,write_set_commit_time_ns,avg_first_execution_gas_ratio,avg_readset_validation_gas_ratio,avg_reexecution_gas_ratio,avg_write_set_commit_gas_ratio,worker_run_time_ns,worker_spin_wait_time_ns,storage_read_time_ns,cache_disk_read_requests,cache_disk_write_requests,cache_disk_read_iops,cache_disk_write_iops,cache_disk_read_bytes,cache_disk_write_bytes,cache_disk_read_bytes_per_second,cache_disk_write_bytes_per_second,cpu_utilization_percent,reexecuted_txns"); err != nil {
 			log.Error("Failed to write per-block timing log header", "path", path, "err", err)
 			if closeErr := file.Close(); closeErr != nil {
 				log.Error("Failed to close per-block timing log file after header write failure", "path", path, "err", closeErr)
@@ -515,6 +516,7 @@ func (l *blockTimingLogger) StartSample() {
 	l.cacheDiskTracker.ResetSampleStart()
 	l.cpuTracker.ResetSampleStart()
 	l.reexecuteStart = txReexecutionCounter.Snapshot().Count()
+	l.reexecutedTxnStart = txReexecutedTxnCounter.Snapshot().Count()
 	l.firstExecutionStart = txFirstExecutionTimer.Snapshot().Count()
 	l.reexecutionTimeStart = txReexecutionTimer.Snapshot().Count()
 	l.reexecutionFirstExecStart = txReexecutionFirstExecTimer.Snapshot().Count()
@@ -560,6 +562,12 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 	}
 
 	reexecutes := txReexecutionCounter.Snapshot().Count() - l.reexecuteStart
+	// reexecutedTxns counts DISTINCT transactions re-executed at least once, whereas
+	// reexecutes sums re-execution attempts (a tx can re-execute multiple times).
+	// For block-stm the two diverge sharply, so reexecution_first_execution_time_ns
+	// (summed over distinct re-executed txns) must be divided by reexecutedTxns --
+	// not reexecutes -- to get a correct per-txn average.
+	reexecutedTxns := txReexecutedTxnCounter.Snapshot().Count() - l.reexecutedTxnStart
 	firstExecutionTime := txFirstExecutionTimer.Snapshot().Count() - l.firstExecutionStart
 	reexecutionTime := txReexecutionTimer.Snapshot().Count() - l.reexecutionTimeStart
 	reexecutionFirstExecTime := txReexecutionFirstExecTimer.Snapshot().Count() - l.reexecutionFirstExecStart
@@ -577,7 +585,7 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 
 	if _, err := fmt.Fprintf(
 		l.file,
-		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.12f,%.12f,%.12f,%.12f,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f\n",
+		"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.12f,%.12f,%.12f,%.12f,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%d\n",
 		block.NumberU64(),
 		txCount,
 		execTime.Nanoseconds(),
@@ -606,6 +614,7 @@ func (l *blockTimingLogger) LogBlock(block *types.Block, execTime time.Duration,
 		readBytesPerSecond,
 		writeBytesPerSecond,
 		cpuUtilization,
+		reexecutedTxns,
 	); err != nil {
 		log.Error("Failed to write per-block timing log entry", "block", block.NumberU64(), "hash", block.Hash(), "err", err)
 	}

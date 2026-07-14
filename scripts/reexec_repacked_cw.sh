@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# This script re-executes the blocks repacked with cw-fill21k using different executors.
+# This script re-executes the blocks repacked with cross-worker using different executors.
 # It serves as a baseline for evaluating deterministic executors.  
 
 WORK_DIR="/tmp/avalanche-reexecute"
@@ -41,7 +41,7 @@ echo off | sudo tee /sys/devices/system/cpu/smt/control
 sudo cpupower frequency-set -g performance
 
 # BLOCK_DIR is a parent directory holding the per-layout repacked block
-# directories (e.g. cw-fill21k-<workers>/).
+# directories (e.g. cross-worker-<workers>/).
 if [[ -z "$BLOCK_DIR" ]]; then
     echo "Error: Missing block directory"
     exit 1
@@ -71,8 +71,8 @@ fi
 
 touch $OUTPUT_DIR/test
 
-# Execute serial baseline config against the cw-fill21k-1 repacked blocks.
-SERIAL_BLOCK_DIR="$BLOCK_DIR/cw-fill21k-1"
+# Execute serial baseline config against the cross-worker-1 repacked blocks.
+SERIAL_BLOCK_DIR="$BLOCK_DIR/cross-worker-1"
 if [[ ! -d "$SERIAL_BLOCK_DIR" ]]; then
   echo "Skipping serial config: block directory $SERIAL_BLOCK_DIR does not exist"
 else
@@ -103,7 +103,7 @@ fi
 # Running parallel configs
 for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
   for WORKER_COUNT in "${WORKERS[@]}"; do
-    BLOCK_SUBDIR="$BLOCK_DIR/cw-fill21k-$WORKER_COUNT"
+    BLOCK_SUBDIR="$BLOCK_DIR/cross-worker-$WORKER_COUNT"
     echo "Running test config: $TEST_CONFIG, workers: $WORKER_COUNT (blocks: $BLOCK_SUBDIR)"
 
     if [[ ! -d "$BLOCK_SUBDIR" ]]; then

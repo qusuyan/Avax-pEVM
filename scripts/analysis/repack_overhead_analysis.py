@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import re
 import sys
@@ -87,13 +88,6 @@ EXECUTOR_MARKER = {
     "deterministic-prebuilt": "v",
 }
 
-# block-stm's `reexecutes` column counts re-execution waves/aborts, not individual
-# transactions (it averages ~4/block where OCC and deterministic average ~70-110),
-# so first-exec-time / reexecutes is not a per-txn average for it. The reexec-speedup
-# companion bars (avg exec time of re-executed txns) are therefore drawn only for the
-# executors whose `reexecutes` is a genuine per-txn count.
-REEXEC_BAR_EXECUTORS = ["sequential-validate", "deterministic"]
-
 # Worker-time breakdown is only meaningful for the executors whose logs carry the
 # full worker-timing schema (worker_run_time_ns / worker_spin_wait_time_ns).
 BREAKDOWN_EXECUTORS = ["deterministic", "deterministic-prebuilt"]
@@ -118,7 +112,7 @@ BREAKDOWN_COLORS = {
 
 # Columns the aggregator needs (sum-of-column / count = per-block mean).
 SUM_COLS = [
-    "txns", "exec_time_ns", "reexecutes",
+    "txns", "exec_time_ns", "reexecutes", "reexecuted_txns",
     "first_execution_time_ns", "reexecution_time_ns", "reexecution_first_execution_time_ns",
     "readset_validation_time_ns", "write_set_commit_time_ns",
     "worker_spin_wait_time_ns", "worker_run_time_ns",
@@ -499,23 +493,29 @@ def reexec_speedup(m):
 
 def reexec_first_exec_us_per_tx(m):
     """Average first-execution time (us) of the transactions that get re-executed:
-    reexecution_first_execution_time_ns / number of re-executions (`reexecutes`).
-    None when nothing re-executed."""
-    first, cnt = m.get("reexecution_first_execution_time_ns"), m.get("reexecutes")
+    reexecution_first_execution_time_ns / `reexecuted_txns`.
+
+    The denominator is `reexecuted_txns` (DISTINCT txns re-executed) and not
+    `reexecutes` (re-execution attempts): reexecution_first_execution_time_ns is
+    summed once per distinct re-executed txn, so distinct is the matching count.
+    They coincide for OCC/deterministic (each re-executes once) but diverge for
+    block-stm (a txn re-executes several times), where dividing by attempts would
+    understate the per-txn cost. None when nothing re-executed or the column is
+    absent (older logs predating reexecuted_txns)."""
+    first, cnt = m.get("reexecution_first_execution_time_ns"), m.get("reexecuted_txns")
     if first is None or cnt is None or cnt <= 0:
         return None
-    return first / cnt / 1e3  # ns/reexec'd txn -> us
+    return first / cnt / 1e3  # ns/distinct reexec'd txn -> us
 
 
 def fig_reexec_speedup(agg, outdir, fmt, dry):
     # No serial reference (serial never re-executes); det-prebuilt is dropped
     # automatically (its reexecution_time is 0 -> value_fn returns None).
     series, serial_v = _collect(agg, reexec_speedup, include_serial=False)
-    # Companion bars: mean first-exec time of the re-executed txns (right y-axis).
-    # Only for executors whose `reexecutes` is a per-txn count (see the constant);
-    # block-stm's counter is not, so its bar is omitted (its speedup line stays).
+    # Companion bars: mean first-exec time of the re-executed txns (right y-axis),
+    # for every executor that re-executes. Now that the per-txn average divides by
+    # the distinct-txn count (reexec_first_exec_us_per_tx), block-stm is included too.
     bar_series, _ = _collect(agg, reexec_first_exec_us_per_tx, include_serial=False)
-    bar_series = {ex: v for ex, v in bar_series.items() if ex in REEXEC_BAR_EXECUTORS}
     if not series:
         return []
     if dry:
@@ -538,13 +538,20 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
     # (bars dodged around each worker count) never collides with the neighbour.
     group_w = 1.5
     bw = group_w / max(n, 1)
+    # block-stm re-executes few but very expensive txns (~20ms/txn) while OCC and
+    # deterministic re-execute many cheap ones (~0.7ms), spanning >1 order of
+    # magnitude, so the bar axis is log-scaled. Anchor bars at a power-of-10 floor
+    # just below the smallest value so each spans a visible, non-negative height.
+    all_vals = [y for ex in bar_execs for y in bar_series[ex][1]]
+    floor = 10 ** (math.ceil(math.log10(min(all_vals))) - 1) if all_vals else 1.0
+    ax2.set_yscale("log")
     for j, ex in enumerate(bar_execs):
         xs, ys = bar_series[ex]
         offs = (j - (n - 1) / 2) * bw
-        ax2.bar([x + offs for x in xs], ys, bw, color=EXECUTOR_COLORS[ex],
-                alpha=0.5, edgecolor="none", zorder=1)
+        ax2.bar([x + offs for x in xs], [y - floor for y in ys], bw, bottom=floor,
+                color=EXECUTOR_COLORS[ex], alpha=0.5, edgecolor="none", zorder=1)
     ax2.set_ylabel("Reexec'd Txn Exec Time (us)", labelpad=1)
-    ax2.set_ylim(bottom=0)
+    ax2.set_ylim(bottom=floor)
 
     for ex in EXECUTORS:
         if ex not in series:

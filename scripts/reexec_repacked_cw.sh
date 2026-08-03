@@ -14,7 +14,7 @@ TEST_CONFIGS=(
   "firewood+parallel-deterministic-delta"
   "firewood+parallel-deterministic-prebuilt-delta"
 )
-WORKERS=("1" "2" "4" "6" "8")
+WORKERS=("1" "2" "4" "6" "8" "10" "12" "14" "16")
 OUTPUT_DIR="output/overhead/"
 
 OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:f --long blocks:,snapshot:,path:,start:,end:,config:,output:,workers:,force,profile, -- "$@")
@@ -41,7 +41,7 @@ echo off | sudo tee /sys/devices/system/cpu/smt/control
 sudo cpupower frequency-set -g performance
 
 # BLOCK_DIR is a parent directory holding the per-layout repacked block
-# directories (e.g. cross-worker-<workers>/).
+# directories (e.g. cw-lazyopen75-<workers>/).
 if [[ -z "$BLOCK_DIR" ]]; then
     echo "Error: Missing block directory"
     exit 1
@@ -71,8 +71,8 @@ fi
 
 touch $OUTPUT_DIR/test
 
-# Execute serial baseline config against the cross-worker-1 repacked blocks.
-SERIAL_BLOCK_DIR="$BLOCK_DIR/cross-worker-1"
+# Execute serial baseline config against the cw-lazyopen75-1 repacked blocks.
+SERIAL_BLOCK_DIR="$BLOCK_DIR/cw-lazyopen75-1"
 if [[ ! -d "$SERIAL_BLOCK_DIR" ]]; then
   echo "Skipping serial config: block directory $SERIAL_BLOCK_DIR does not exist"
 else
@@ -91,7 +91,7 @@ else
   fi
 
   sudo sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
-  taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
+  taskset -c 0-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
     --current-state-dir=$WORK_DIR \
     --block-dir=$SERIAL_BLOCK_DIR \
     --start-block=$START_BLOCK \
@@ -103,7 +103,7 @@ fi
 # Running parallel configs
 for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
   for WORKER_COUNT in "${WORKERS[@]}"; do
-    BLOCK_SUBDIR="$BLOCK_DIR/cross-worker-$WORKER_COUNT"
+    BLOCK_SUBDIR="$BLOCK_DIR/cw-lazyopen75-$WORKER_COUNT"
     echo "Running test config: $TEST_CONFIG, workers: $WORKER_COUNT (blocks: $BLOCK_SUBDIR)"
 
     if [[ ! -d "$BLOCK_SUBDIR" ]]; then
@@ -126,7 +126,7 @@ for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
     fi
 
     sudo sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
-    taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
+    taskset -c 0-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
       --current-state-dir=$WORK_DIR \
       --block-dir=$BLOCK_SUBDIR \
       --start-block=$START_BLOCK \

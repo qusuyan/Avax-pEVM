@@ -63,12 +63,12 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// from the original chain) semantics: keep only per-sender nonce order, let
 	// cross-sender state conflicts reorder. Recovers most of the fill gain that
 	// the conflict-safe probe loses to hot-contract cascades.
-	"cw_fillsender":     {PolicyName: "cw_fillsender", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender},
+	"cw_fillsender": {PolicyName: "cw_fillsender", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender},
 	// cw_fillsender_foldwaw is cw_fillsender but WAW-respecting (commutative deltas
 	// gated as ordinary writes), for A/B-ing the deterministic executor on
 	// skip-WAW vs respect-WAW blocks in the e2e benchmark.
 	"cw_fillsender_foldwaw": {PolicyName: "cw_fillsender_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender, FoldCommutative: true},
-	"cw_fillsender100k": {PolicyName: "cw_fillsender100k", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 100_000, ProbeTaint: ProbeTaintSender},
+	"cw_fillsender100k":     {PolicyName: "cw_fillsender100k", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 100_000, ProbeTaint: ProbeTaintSender},
 
 	// cross_worker is the recommended improved configuration the goal command
 	// targets (-policy cross_worker). Currently Knob B (validation-local); the

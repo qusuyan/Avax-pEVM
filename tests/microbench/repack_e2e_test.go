@@ -138,12 +138,14 @@ const (
 	// sequential_fill it is single-worker and emits no schedule, so its one queue
 	// gets the whole block budget and it runs under the schedule-free executors.
 	packingPolicyVeryBad = "very_bad"
+	// cw_lazyopen75
+	packingPolicyLazyOpen = "cw_lazyopen75"
 )
 
 // repackWorkerCounts is the worker sweep for the parallel executors
 // (sequential-validation, block-stm, deterministic-prebuilt). It mirrors the
 // worker counts used by BenchmarkParallelEVM in benchmark_test.go.
-var repackWorkerCounts = []int{1, 2, 4, 6, 8}
+var repackWorkerCounts = []int{1, 2, 4, 6, 8, 10, 12, 14, 16}
 
 // repackPerWorkerGasLimit is the per-worker (single-lane) gas budget, held fixed across
 // the worker sweep and stored directly in repackE2EConfig.GasLimit. The genesis/block
@@ -327,7 +329,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 	// built and run, e.g. REPACK_PACKINGS=cross_worker. Setups are constructed
 	// unconditionally per packing (before the -bench filter), so this avoids paying
 	// the packing cost of policies a focused run does not need.
-	packings := []string{packingPolicySequentialFill, packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW, packingPolicyVeryBad}
+	packings := []string{packingPolicySequentialFill, packingPolicyLazyOpen, packingPolicyCrossWorkerFoldWAW}
 	if v := os.Getenv("REPACK_PACKINGS"); v != "" {
 		want := make(map[string]bool)
 		for _, p := range strings.Split(v, ",") {
@@ -1293,6 +1295,8 @@ func packingTag(policy string) string {
 		return "cwfoldwaw"
 	case packingPolicyVeryBad:
 		return "verybad"
+	case packingPolicyLazyOpen:
+		return "cwlazyopen"
 	default:
 		return policy
 	}
@@ -1307,7 +1311,7 @@ func newRepackE2EPolicy(cfg repackE2EConfig) (repack.Policy, error) {
 			GasLimit:         cfg.blockGasLimit(),
 			LookaheadBatches: 1,
 		})
-	case packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW:
+	case packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW, packingPolicyLazyOpen:
 		// Cross-worker gives each of its workers lanes exactly the per-worker budget;
 		// the block total is therefore per-worker × workers (= blockGasLimit). The
 		// _foldwaw variant is identical except it gates commutative deltas as writes.

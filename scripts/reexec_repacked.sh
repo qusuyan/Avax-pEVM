@@ -8,6 +8,7 @@ SERIAL_CONFIG="firewood+serial"
 TEST_CONFIGS=(
   "firewood+parallel-sequential-validate-delta"
   "firewood+parallel-block-stm-delta"
+  "firewood+parallel-deterministic-block-stm-delta"
   "firewood+parallel-deterministic-delta"
   "firewood+parallel-deterministic-prebuilt-delta"
 )

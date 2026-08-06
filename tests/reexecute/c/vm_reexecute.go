@@ -147,6 +147,21 @@ var (
 			"parallel-execution-type": "block-stm",
 			"parallel-txn-state-type": "delta"
 		}`,
+		// Deterministic BlockSTM: BlockSTM's publish-at-execution model with
+		// a fully deterministic schedule (least-gas claim gate with a
+		// pre-claim barrier, per-worker gas admission with
+		// final-executions-only budgeting, gas+txIndex-filtered append-only
+		// store). Replays ordinary sequentially-filled blocks like
+		// "block-stm"; determinism does not depend on block packing. Accepts
+		// both txn states. See doc/deterministic_block_stm_design.md.
+		"parallel-deterministic-block-stm-base": `{
+			"parallel-execution-type": "deterministic-block-stm",
+			"parallel-txn-state-type": "base"
+		}`,
+		"parallel-deterministic-block-stm-delta": `{
+			"parallel-execution-type": "deterministic-block-stm",
+			"parallel-txn-state-type": "delta"
+		}`,
 	}
 
 	configNameArg  string

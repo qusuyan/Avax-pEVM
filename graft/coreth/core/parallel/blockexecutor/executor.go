@@ -198,6 +198,8 @@ func FactoryByType(executorType string) Factory {
 		return NewSequentialExecutorFactory
 	case ExecutorTypeBlockSTM:
 		return NewBlockSTMExecutorFactory
+	case ExecutorTypeDeterministicBlockSTM:
+		return NewDeterministicBlockSTMExecutorFactory
 	default:
 		return nil
 	}

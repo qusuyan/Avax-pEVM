@@ -153,7 +153,7 @@ var (
 		// final-executions-only budgeting, gas+txIndex-filtered append-only
 		// store). Replays ordinary sequentially-filled blocks like
 		// "block-stm"; determinism does not depend on block packing. Accepts
-		// both txn states. See doc/deterministic_block_stm_design.md.
+		// both txn states. See doc/done/deterministic_block_stm_design.md.
 		"parallel-deterministic-block-stm-base": `{
 			"parallel-execution-type": "deterministic-block-stm",
 			"parallel-txn-state-type": "base"

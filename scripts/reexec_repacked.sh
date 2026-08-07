@@ -23,9 +23,10 @@ block_subdir_for_config() {
   local config="$1"
   local workers="$2"
   case "$config" in
-    *deterministic-prebuilt*) echo "cw-lazyopen75-$workers" ;;
-    *deterministic-delta*)    echo "cw-lazyopen75-$workers" ;;
-    *)                        echo "sequential-fill-$workers" ;;
+    *deterministic-prebuilt*)           echo "cw-lazyopen75-$workers" ;;
+    *deterministic-delta*)              echo "cw-lazyopen75-$workers" ;;
+    *deterministic-block-stm-delta*)    echo "cw-lazyopen75-$workers" ;;
+    *)                                  echo "sequential-fill-$workers" ;;
   esac
 }
 

@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 )
 
-// The deterministic BlockSTM scheduler (doc/deterministic_block_stm_design.md)
+// The deterministic BlockSTM scheduler (doc/done/deterministic_block_stm_design.md)
 // materializes BlockSTM's task machinery as gas-stamped state read through a
 // cutoff. Every piece of state a claim consults is either:
 //

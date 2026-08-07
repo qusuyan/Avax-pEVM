@@ -3,7 +3,7 @@ package parallel
 import "fmt"
 
 // NewDeterministicBlockSTMRuntime builds a Runtime backed by
-// StateDBDeterministicBlockSTMBlockState (doc/deterministic_block_stm_design.md).
+// StateDBDeterministicBlockSTMBlockState (doc/done/deterministic_block_stm_design.md).
 //
 // This method deliberately lives in its own file and is NOT part of the
 // RuntimeBuilder interface: widening the interface would break existing

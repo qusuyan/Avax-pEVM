@@ -18,7 +18,7 @@ import (
 )
 
 // DeterministicBlockSTMExecutor implements the deterministic BlockSTM design
-// (doc/deterministic_block_stm_design.md): BlockSTM's optimistic
+// (doc/done/deterministic_block_stm_design.md): BlockSTM's optimistic
 // publish-at-execution model with a fully deterministic schedule. The three
 // changes relative to BlockSTMExecutor are the least-gas claim gate for
 // every task, per-worker gas admission with monotone budgets (credited only

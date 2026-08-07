@@ -15,7 +15,7 @@ import (
 
 // The deterministic BlockSTM store separates the two roles the original
 // BlockSTM store packed into one version number (see
-// doc/deterministic_block_stm_design.md):
+// doc/done/deterministic_block_stm_design.md):
 //
 //   - Entry IDENTITY reuses BlockSTMVersion(txIndex, incarnation) unchanged.
 //     It names which publication a reader observed; read sets record it and
@@ -385,7 +385,7 @@ type detRecordedReadSet struct {
 }
 
 // StateDBDeterministicBlockSTMBlockState is the multi-version store for the
-// deterministic-block-stm executor (doc/deterministic_block_stm_design.md).
+// deterministic-block-stm executor (doc/done/deterministic_block_stm_design.md).
 // It is append-only: publications, estimate marks, and retraction marks are
 // all appended entries; history is never mutated, which is what makes reads
 // at any gas cutoff well-defined for the whole run.

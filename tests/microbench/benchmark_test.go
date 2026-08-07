@@ -222,7 +222,7 @@ func buildExecutorCases() []executorCase {
 		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		blockSTMDelta := executorCase{name: fmt.Sprintf("block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		// Like BlockSTM, the deterministic BlockSTM store accepts both Base and
-		// Delta txn states (see doc/deterministic_block_stm_design.md).
+		// Delta txn states (see doc/done/deterministic_block_stm_design.md).
 		detBlockSTMBase := executorCase{name: fmt.Sprintf("deterministic-block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		detBlockSTMDelta := executorCase{name: fmt.Sprintf("deterministic-block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta, detBlockSTMBase, detBlockSTMDelta)

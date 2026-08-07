@@ -2,7 +2,12 @@
 
 ## Status
 
-Draft, revision 8. Extends `doc/done/block_stm_design.md` and
+Done, revision 9. Implemented and verified: unit + `-race` suites for the
+store, scheduler, and executor; schedule-determinism traces under
+hook-forced adversarial interleavings; sequential-equivalence end-to-end
+through the production `Process` path; reexecution presets and microbench
+wiring (Implementation Steps 1–8 all landed). The remaining follow-ups live
+in Open Questions. Extends `doc/done/block_stm_design.md` and
 `doc/done/block_stm_delta_design.md` with the scheduling-determinism properties
 of `doc/done/deterministic_parallel_evm_design.md`. New executor and block
 state live in new files; existing executors, block states, and transaction
@@ -94,6 +99,14 @@ Revision history:
   charged, absorbed by the per-worker BlockGasLimit headroom exactly as in
   the `deterministic` executor. The tx SENDER is only ever charged the
   final execution's gas via the receipts (unchanged).
+- Rev 9 (final alignment pass, doc marked done): doc aligned with the
+  landed implementation — `claimMu` documented as a TryLock-with-panic
+  gate-integrity assertion; scheduler slot bit widths (status 4 |
+  incarnation 16 | stamp 44, panic on overflow) recorded; the
+  check-then-store (not CAS) slot-transition discipline and the actual
+  worker shutdown defer (panic recovery + idle-then-done store order, no
+  BlockSTM `inFlight` counter) corrected in the step list; Step 8 updated
+  from a plan to the landed e2e/reexecution/microbench wiring.
 
 ## Goal
 
@@ -571,9 +584,14 @@ const (
 
 type detTxEntry struct {
     mu         sync.Mutex
-    slot       atomic.Uint64  // packed (status, incarnation, stampBits) —
+    slot       atomic.Uint64  // packed status(4) | incarnation(16) | stamp(44) —
                               // ONE atomic word so (status, stamp, incarnation)
-                              // publish together; no torn windows (review fix)
+                              // publish together; no torn windows (review fix).
+                              // Packing panics on overflow: live incarnation
+                              // counts are bounded at 2^16−1 and slot stamps at
+                              // 2^44 (entry-version identity keeps the full
+                              // 32-bit BlockSTMVersion incarnation; only this
+                              // live-slot encoding is narrower)
     publishLog []uint64       // append-only stamps of this tx's Record calls
                               //   (guarded by mu; see Dependencies)
     dependents map[int]uint64 // dependent tx -> registeredAtGas (guarded by mu)
@@ -693,12 +711,23 @@ func (s *scheduler) nextTask(w workerID) (task, bool):
         gosched
 ```
 
-Status CAS transitions remain mutual-exclusion safety nets; every
-eligibility decision goes through the effective-as-of-`p` interpretation.
-The quiescence branch is the **one deliberately unfiltered reader** (it
-inspects stamps ≥ `p` and live idle flags); its determinism rests on the
-store order's "idle flag strictly last" rule plus the fact that idle workers
-cannot start work while the claimer is least.
+Status transitions are mutex-guarded check-then-store writes whose status
+asserts serve as mutual-exclusion safety nets (there is no CAS retry loop);
+every eligibility decision goes through the effective-as-of-`p`
+interpretation. The quiescence branch is the **one deliberately unfiltered
+reader** (it inspects stamps ≥ `p` and live idle flags); its determinism
+rests on the store order's "idle flag strictly last" rule plus the fact that
+idle workers cannot start work while the claimer is least.
+
+`claimMu` — the claim-side serializer named in the pseudocode — is acquired
+with a **non-blocking TryLock that panics on contention**. The least-gas
+gate already guarantees at most one worker is inside a claim at any time, so
+the lock can never legitimately be contended: a failed TryLock means the
+gate or clock ordering is broken, and failing loudly beats silently
+serializing, which would mask the bug as an unexplained schedule fork. A
+successful TryLock/Unlock pair still provides the acquire/release edge that
+orders the plain (non-atomic) claim-side fields between consecutive
+claimers, independent of the worker-clock atomics.
 
 ### Fast-forward: reaching work stamped above an idle worker's clock
 
@@ -1046,9 +1075,12 @@ detection.
 - Worker loop and task bodies per the sketches; monotone per-worker
   budgeting (stipend and fast-forward refunds only); Recorded-TxnState
   immortality (only dependency-dropped attempts
-  are released); first-error-wins shutdown with the BlockSTM `inFlight`
-  defer discipline; finalization (exec.Err in tx order, cumulative cap,
-  `writeBack`); `RunResult` metrics.
+  are released); first-error-wins shutdown (atomic first-error pointer +
+  stop flag) with a worker defer that recovers panics into the run error
+  and stores `workerIdle` then `workerDone` strictly last, so a dying
+  worker never wedges peers' gate or quiescence checks (no BlockSTM-style
+  `inFlight` counter is needed); finalization (exec.Err in tx order,
+  cumulative cap, `writeBack`); `RunResult` metrics.
 - Constructor guards: worker/tx counts vs 2^16, non-nil `TxnStateFactory`
   (Base and Delta both accepted).
 
@@ -1077,11 +1109,26 @@ factory directly).
   receipt, same gas); deterministic worker-budget hard error; deterministic
   final-`exec.Err` failure; fast-forward liveness.
 
-### Step 8 — Bench wiring (optional, additive)
+### Step 8 — Bench and e2e wiring (done, additive)
 
-Microbench matrix + a `parallel-deterministic-block-stm` reexecution preset.
-Compare against `block-stm`, `sequential-validate`, and `deterministic`:
-re-execution counts vs claim-gate spin overhead.
+Landed:
+
+- End-to-end equivalence vs sequential through the production `Process`
+  path: `TestParallelExecutorsMatchSequentialEndToEnd` in
+  `graft/coreth/core/state_processor_test.go` (delta w1/w2/w4, base w4;
+  insertion validates state/receipts roots against serially-built headers).
+- Reexecution presets `parallel-deterministic-block-stm-base`/`-delta` in
+  `tests/reexecute/c/vm_reexecute.go`, plus the
+  `firewood+parallel-deterministic-block-stm-delta` config in
+  `scripts/reexec_repacked.sh` (replays sequential-fill blocks, like
+  `block-stm`).
+- Microbench matrix: `deterministic-block-stm_{base,delta}_w{1,2,4,6,8}`
+  executor cases in `tests/microbench/benchmark_test.go`, and the
+  per-packing executor map in `tests/microbench/repack_e2e_test.go`, where
+  it replays the cross-worker packings (`cross_worker_foldwaw`,
+  `cw_lazyopen75`) alongside `deterministic` and `deterministic-prebuilt` —
+  comparing re-execution counts and claim-gate spin overhead against those
+  and the `block-stm`/`sequential-validate`/serial cells.
 
 ## Open Questions
 

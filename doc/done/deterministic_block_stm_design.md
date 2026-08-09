@@ -2,7 +2,7 @@
 
 ## Status
 
-Done, revision 9. Implemented and verified: unit + `-race` suites for the
+Done, revision 10. Implemented and verified: unit + `-race` suites for the
 store, scheduler, and executor; schedule-determinism traces under
 hook-forced adversarial interleavings; sequential-equivalence end-to-end
 through the production `Process` path; reexecution presets and microbench
@@ -107,6 +107,25 @@ Revision history:
   worker shutdown defer (panic recovery + idle-then-done store order, no
   BlockSTM `inFlight` counter) corrected in the step list; Step 8 updated
   from a plan to the landed e2e/reexecution/microbench wiring.
+- Rev 10 (scheduler cost review, author-driven, after profiling against
+  `block-stm` on production traces): three claim-path costs eliminated.
+  (1) Rewind logs became a lock-free MPSC push (one CAS per publisher)
+  handed off to a claimer-private stamp-ordered min-heap: absorption pops
+  the `< p` prefix exactly once — claims are non-decreasing, so a
+  materialized operation never needs undoing — and the pending minimum is
+  an O(1) peek. (2) The validation cursor became a resumable frontier: it
+  advances permanently past ineligible indexes and past each consumed
+  candidate, its pending set tracks only points below it (batch-cleared
+  when overtaken), and the scan is bounded by the fresh-execution frontier
+  — an index never issued cannot be Executed — making the no-candidate
+  proof and sweep re-scans proportional to the in-flight window rather
+  than the block size. (3) The drained predicate's O(n) slot scan became
+  the live `executedCount` (+1 publish, −1 abort). Per-round costs are now
+  flat in block size and rewind backlog (~80–120ns; formerly up to
+  ~12.5µs), worth +16–18% end-to-end on wide multi-thousand-tx blocks at
+  16 workers; the remaining high-worker-count gap to `block-stm` is gate
+  hand-off wait, not claim logic. The validation-charging experiment is
+  summarized under open question 2.
 
 ## Goal
 
@@ -597,20 +616,43 @@ type detTxEntry struct {
     dependents map[int]uint64 // dependent tx -> registeredAtGas (guarded by mu)
 }
 
-type cursorRewind struct { stamp uint64; idx int; point bool }
+type detCursorRewind struct { stamp uint64; idx int; point bool }
 
-// Both cursors are versioned: a claim-side base advanced in claim order,
-// plus an append-only task-side rewind log. `point` rewinds enqueue a single
-// pending index (consumed once); sweep rewinds lower the cursor base.
-type versionedCursor struct {
-    mu      sync.Mutex
-    rewinds []cursorRewind
-    base    int
+// Rewind buffer (rev 10): a lock-free MPSC change log plus a claimer-private
+// min-heap. Producers (publish, wake, abort paths — concurrent) push with a
+// single CAS onto the append-only log; the claimer — serialized by the gate
+// — swaps the whole log out at claim time and routes each entry by
+// visibility: entries stamped < p are materialized directly (they never pay
+// heap maintenance), and only invisible (≥ p) entries are buffered in the
+// heap, whose visible prefix is popped first. Each entry is materialized
+// EXACTLY ONCE — claim positions are non-decreasing, so a materialized
+// operation never needs undoing — and the buffer's minimum stamp is an O(1)
+// peek. No mutex anywhere on the publish or claim path.
+type detRewindLog struct {
+    head atomic.Pointer[detRewindNode] // CAS push side (producers)
+    heap []detCursorRewind             // claimer-private; invisible entries only
 }
 
-executionCursor, validationCursor versionedCursor
-workerIdle     []atomic.Bool     // stored strictly last per task (store order)
-workerDone     []atomic.Bool
+// Cursor pairs (rev 10): a resumable scan frontier plus a pending set of
+// point rewinds strictly below it. The frontier advances permanently — past
+// ineligible indexes and past a consumed candidate (+1) — so a claim never
+// re-scans a finished segment; a sweep rewind lowers it to re-cover the
+// segment above the rewound index. Pending entries at or above the frontier
+// are dropped (batch-cleared at peek): the frontier covers those indexes
+// when it reaches them. The validation scan is additionally BOUNDED BY the
+// fresh-execution frontier: an index never issued cannot be Executed (and
+// the paper rule rejects it as a candidate anyway), so both the
+// "no candidate" proof and a sweep's re-scan cost are proportional to the
+// in-flight window (Executing/Blocked/aborted holes below execBase), not
+// the block size.
+execBase int;   execPending detIntSet // re-execution/wake points < execBase
+valBase  int;   valPending  detIntSet // re-validation points < valBase
+
+executedCount atomic.Int64 // live Executed slots: +1 on publish, −1 on
+                           // abort — the O(1) form of "every slot Executed"
+                           // in the derived done predicate
+workerIdle []atomic.Bool   // stored strictly last per task (store order)
+workerDone []atomic.Bool
 ```
 
 **Effective status as-of-`p`.** A claimer at `p` interprets the packed slot:
@@ -639,26 +681,27 @@ invisible. The `Blocked → ReadyW` pair can both be invisible to a low
 claimer, but both reconstruct to "ineligible", so the ambiguity is
 harmless.
 
-**Effective cursor as-of-`p`.** Sweep value = `min(base, min{r.idx : sweep r,
-r.stamp < p, unapplied})`; point rewinds with `stamp < p` feed claim-side
-pending sets (validation candidates / ready re-executions), each consumed
-exactly once. Equal-stamp rewinds commute (min / set-insert), so no
+**Effective cursor as-of-`p`.** Rewinds materialize at claim time, exactly
+once: entries stamped `< p` are popped from the buffer — a sweep lowers the
+frontier to `min(base, idx)`, a point feeds the pending set iff below the
+base — and entries stamped `≥ p` stay buffered and invisible. Equal-stamp
+rewinds commute (min / set-insert / drop-for-frontier-coverage), so no
 tie-break is needed. Every task-side transition is published together with
 the rewind that makes it reachable:
 
 - exec publish of `t` at `endGas`, `didNotWriteNewKeys == true` →
-  **point** `validationCursor.rewind(endGas, t)` — only `t` needs
+  **point** `valRewinds.push(endGas, t)` — only `t` needs
   (re)validation; successors that depended were already swept at abort time
   (author review: this restores the BlockSTM `didNotWriteNewKeys`
   optimization);
 - exec publish of `t` at `endGas`, new keys written →
-  **sweep** `validationCursor.rewind(endGas, t)` — successors may hold stale
+  **sweep** `valRewinds.push(endGas, t)` — successors may hold stale
   reads of the newly-written keys;
 - validation failure of `t` at its cutoff `p` →
-  **sweep** `validationCursor.rewind(p, t+1)` (successors revalidate past
-  the estimates) and **point** `executionCursor.rewind(p, t)` (the
+  **sweep** `valRewinds.push(p, t+1)` (successors revalidate past
+  the estimates) and **point** `execRewinds.push(p, t)` (the
   re-execution);
-- dependency wake of `d` → **point** `executionCursor.rewind(wakeStamp, d)`
+- dependency wake of `d` → **point** `execRewinds.push(wakeStamp, d)`
   (see Dependencies).
 
 These rewinds resolve the two claim races identified in review by
@@ -677,15 +720,18 @@ func (s *scheduler) nextTask(w workerID) (task, bool):
         if !leastGas(w, p): gosched; continue
         // No barrier (rev 8): every cutoff is strict at p, so the gate alone
         // guarantees all consumed (<p) facts have wall-landed.
-        apply rewinds with stamp < p          // sweep: lower bases; point: fill pending sets
-        // validation candidate: lowest of {pending point validations} ∪ {sweep cursor pos}
+        apply rewinds with stamp < p          // popped exactly once: sweep lowers the
+                                              // frontier; point feeds pending iff below it
+        // validation candidate: lowest pending point (< valBase), else the frontier
+        // scan — bounded by execBase, skips ineligible indexes permanently, resumes
+        // where the previous claim stopped
         v, hasV := lowestValidationCandidate(p)
         // paper rule (author review): validating an index that has not even been
         // issued for execution is pointless — prefer validation only below the
         // execution frontier.
-        if hasV && v < executionCursor.base:
+        if hasV && v < execBase:
             if entry[v].effectiveStatusAt(p) == Executed:
-                consume candidate
+                consume candidate             // pending: remove; frontier: valBase = v+1
                 return validate(v) @ cutoff p // strict, like execution snapshots (rev 8)
             consume candidate                 // not visibly executed; its own
                                               // publish rewind re-enqueues it later
@@ -707,7 +753,8 @@ func (s *scheduler) nextTask(w workerID) (task, bool):
         if allQuiescent():                    // every worker idle, no pending anything
             setDone; return none              // done predicate is DERIVED: quiescent
                                               // + cursors exhausted + no pending
-                                              // rewinds + every slot Executed
+                                              // rewinds + executedCount == txCount
+                                              // (the O(1) form of "every slot Executed")
         gosched
 ```
 
@@ -799,7 +846,7 @@ run execute(t) claimed at gas p by worker w:
         entry[t].slot = (Executed, inc, endGas)            // one atomic publish
         under entry[t].mu: publishLog = append(publishLog, endGas)
                           wake dependents (see Dependencies)
-        validationCursor.rewind(endGas, t, point: dnwk)
+        valRewinds.push(endGas, t, point: dnwk)
     core.AddTopLevelGas(w, 1)                              // end-of-task bump: w's own
     workerIdle[w] = true                                   // strictly last (store order)
 ```
@@ -815,8 +862,8 @@ run validate(t) at cutoff p by worker w:
         core.AddTopLevelGas(w, 1); retire; return
     blockState.AppendEstimates(t, abortedInc, p)    // estimates at the cutoff = clock
     entry[t].slot = (ReadyA, inc+1, p)              // one atomic publish
-    validationCursor.rewind(p, t+1, sweep)
-    executionCursor.rewind(p, t, point)
+    valRewinds.push(p, t+1, sweep)
+    execRewinds.push(p, t, point)
     // The aborted attempt's burn stays charged to its executing worker:
     // budgets are monotone (rev 8, deterministic-executor parity).
     core.AddTopLevelGas(w, 1)                       // uniform end bump: w's next
@@ -854,7 +901,7 @@ round's reconstructibility fix):
           if S := first publishLog stamp >= p; S exists:
               wake := max(S, endGas)
               entry[t].slot = (ReadyW, inc+1, wake)  // self-wake
-              executionCursor.rewind(wake, t, point)
+              execRewinds.push(wake, t, point)
           else:
               entry[blocker].dependents[t] = endGas  // delegate
 
@@ -862,7 +909,7 @@ round's reconstructibility fix):
   for dep, reg := range dependents:
       wake := max(endGas, reg)
       entry[dep].slot = (ReadyW, depInc, wake)
-      executionCursor.rewind(wake, dep, point)
+      execRewinds.push(wake, dep, point)
   clear dependents
   ```
 
@@ -886,9 +933,10 @@ round's reconstructibility fix):
 Done is declared claim-side. The predicate is **derived**, not stored
 (review round): the claimer is least, every worker is idle, both cursors are
 exhausted, no pending rewinds or point entries exist at any stamp, and every
-slot's live status is `Executed` — which together imply every claimed
-validation completed and none failed (a failure would have left `ReadyA`
-plus rewinds). The quiescence branch reads live state deliberately
+slot's live status is `Executed` — summarized by the O(1) `executedCount`
+(+1 on publish, −1 on abort; rev 10) rather than a slot scan — which
+together imply every claimed validation completed and none failed (a
+failure would have left `ReadyA` plus rewinds). The quiescence branch reads live state deliberately
 (unfiltered); the store order makes that sound. `stop`/`ctx` short-circuit
 every spin loop. After the workers join:
 
@@ -1048,12 +1096,15 @@ extension interface.
 `.../deterministic_block_stm_scheduler.go`
 
 - `detTxEntry` (packed atomic slot, publish log, dependents),
-  `versionedCursor` with point/sweep rewinds, effective-status/cursor
-  interpretation, `nextTask` (validation-below-execution-frontier rule,
-  strict claim-position cutoffs, admission check with pre-charge headroom,
-  relaxed fast-forward, derived done), lock-guarded status transitions,
-  `blockOnDependency` + publish-path wake, mandated store order ending with
-  the idle flag.
+  `detRewindLog` (lock-free MPSC push + claimer-private stamp-heap,
+  play-once absorption, O(1) min peek), frontier cursor pairs
+  (`execBase`/`execPending`, `valBase`/`valPending`; validation scan bounded
+  by the execution frontier, resumes past each consumed candidate),
+  `executedCount`, effective-status interpretation, `nextTask`
+  (validation-below-execution-frontier rule, strict claim-position cutoffs,
+  admission check with pre-charge headroom, relaxed fast-forward, derived
+  done), lock-guarded status transitions, `blockOnDependency` +
+  publish-path wake, mandated store order ending with the idle flag.
 
 Tests: single-worker sequential degeneration; claim serialization/tie-break;
 effective-status matrix incl. `ReadyA` vs `ReadyW` reconstruction and the
@@ -1132,14 +1183,33 @@ Landed:
 
 ## Open Questions
 
-1. **Claim-scan cost.** O(rewinds + cursor skips) per claim; fine for
-   realistic blocks, revisit with a hint structure if profiling demands.
+1. **Claim-scan cost.** RESOLVED (rev 10, profiling-driven): rewind
+   absorption is play-once out of a stamp-ordered buffer with an O(1) min
+   peek, the validation scan is bounded by the execution frontier and
+   resumes past each consumed candidate, and drained is an O(1) counter
+   check. Per-round cost is flat (~80–120ns) in block size and rewind
+   backlog — formerly up to ~12.5µs on pathological shapes — worth +16–18%
+   end-to-end on wide multi-thousand-tx blocks at 16 workers. The remaining
+   high-worker-count gap to `block-stm` is gate hand-off wait, not claim
+   logic.
 2. **Deterministic validation charging.** Charging validation reads to the
    clock (knob-on style) requires stamping failure publications at
    end-of-task clock rather than the claim cutoff, plus a per-incarnation
    validation-claim guard (concurrent validations become possible once the
-   gate un-pins mid-task). Sketched in review; needs its own design pass.
-   Until then the new state binds no meter and validation is clock-static.
+   gate un-pins mid-task). An experimental prototype exists behind the
+   `DET_BSTM_VAL_GAS_PER_READ` env knob (charge k gas per recorded read
+   BEFORE validating, via the store's `RecordedReadCountAt`; failure
+   publications are stamped at the post-charge clock, preserving
+   publish-while-clock==stamp; results stay exact but exact SCHEDULE
+   reproducibility is relaxed — duplicate re-validations become
+   interleaving-dependent). Measured: neutral-to-negative on conflict
+   workloads (un-pinning breaks the cheap same-worker validation cascade
+   and converts pinned time into gate hand-off wait) and first positive
+   only at very large read sets (~+4% at ~1000-entry validation walks,
+   16 workers, warm-SLOAD pricing; larger charges always hurt by inflating
+   clock spread). A production design needs the claim guard plus a
+   deterministic charge schedule; until then the new state binds no meter
+   and validation is clock-static by default.
 3. **Gate pinning by clock-static validations.** A claimed validation pins
    the gate for its wall duration. Accepted for v1; a validation pre-charge
    would change the version stream and belongs with open question 2.

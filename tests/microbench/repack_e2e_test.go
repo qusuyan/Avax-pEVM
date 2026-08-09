@@ -328,6 +328,35 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		}
 		base.TargetBlocks = n
 	}
+	// REPACK_KEYS_PER_TX / REPACK_HASH_ROUNDS / REPACK_OPERATION override the
+	// workload shape (means of the per-tx geometric distributions and the contract
+	// operation). Defaults are unchanged when unset. REPACK_OPERATION accepts
+	// "readonly" (readSlots: one SLOAD per key) or "readwrite" (hashSlots:
+	// SLOAD+KECCAK+SSTORE per key).
+	if v := os.Getenv("REPACK_KEYS_PER_TX"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			b.Fatalf("REPACK_KEYS_PER_TX: parse %q: %v", v, err)
+		}
+		base.KeysPerTx = n
+	}
+	if v := os.Getenv("REPACK_HASH_ROUNDS"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			b.Fatalf("REPACK_HASH_ROUNDS: parse %q: %v", v, err)
+		}
+		base.HashRounds = n
+	}
+	if v := os.Getenv("REPACK_OPERATION"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "readonly":
+			base.Operation = ReadOnly
+		case "readwrite":
+			base.Operation = ReadWrite
+		default:
+			b.Fatalf("REPACK_OPERATION: unknown value %q (want readonly|readwrite)", v)
+		}
+	}
 	zipfVals := []float64{0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0}
 	// REPACK_ZIPF (comma-separated floats) restricts the swept Zipf values. The
 	// worker sweep (x = worker count) fixes Zipf at a single value, so setting e.g.

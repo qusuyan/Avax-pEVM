@@ -97,50 +97,120 @@ type detCursorRewind struct {
 	point bool
 }
 
+// detRewindNode is one pushed rewind in the lock-free MPSC handoff list.
+type detRewindNode struct {
+	e    detCursorRewind
+	next *detRewindNode
+}
+
+// detRewindLog buffers task-side rewinds with a lock-free multi-producer
+// change log and a claimer-private min-heap:
+//
+//   - Producers (publish, wake, abort paths — concurrent) push with a single
+//     CAS onto the append-only change-log head. No mutex anywhere on the
+//     publish path.
+//   - The single consumer (the claimer, serialized by claimMu) swaps the
+//     whole log out at claim time and routes each entry by visibility:
+//     entries stamped < p join the take set directly — they never pay heap
+//     maintenance — and only invisible (>= p) entries are buffered in the
+//     private min-heap. The heap is touched only under claimMu, so it needs
+//     no lock.
+//
+// Claim positions are non-decreasing and claims are serialized, so a taken
+// entry never needs replaying; minStampLocked is an O(1) peek after a
+// drain. The CAS push publishes (release) and the Swap drain acquires, so
+// every entry pushed before a producer's end-of-task clock bump is visible
+// to any claimer admitted past that bump.
 type detRewindLog struct {
-	mu      sync.Mutex
-	entries []detCursorRewind
+	head atomic.Pointer[detRewindNode]
+	heap []detCursorRewind // claimer-private min-heap by stamp (claimMu);
+	// holds only entries that were invisible at their drain time
 }
 
 func (l *detRewindLog) append(stamp uint64, idx int, point bool) {
-	l.mu.Lock()
-	l.entries = append(l.entries, detCursorRewind{stamp: stamp, idx: idx, point: point})
-	l.mu.Unlock()
-}
-
-// takeBelow removes and returns every entry with stamp < p. The returned
-// order is arbitrary; consumers fold the entries through commutative
-// operations (min for sweeps, set-insert for points), so no tie-break rule
-// is needed.
-func (l *detRewindLog) takeBelow(p uint64) []detCursorRewind {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var taken []detCursorRewind
-	kept := l.entries[:0]
-	for _, e := range l.entries {
-		if e.stamp < p {
-			taken = append(taken, e)
-		} else {
-			kept = append(kept, e)
+	n := &detRewindNode{e: detCursorRewind{stamp: stamp, idx: idx, point: point}}
+	for {
+		old := l.head.Load()
+		n.next = old
+		if l.head.CompareAndSwap(old, n) {
+			return
 		}
 	}
-	l.entries = kept
+}
+
+// drainLocked folds every pushed entry into the private heap. claimMu only.
+func (l *detRewindLog) drainLocked() {
+	for n := l.head.Swap(nil); n != nil; n = n.next {
+		l.heap = append(l.heap, n.e)
+		// Sift up.
+		for i := len(l.heap) - 1; i > 0; {
+			parent := (i - 1) / 2
+			if l.heap[parent].stamp <= l.heap[i].stamp {
+				break
+			}
+			l.heap[parent], l.heap[i] = l.heap[i], l.heap[parent]
+			i = parent
+		}
+	}
+}
+
+// takeBelowLocked removes and returns every entry with stamp < p: first the
+// visible prefix of the heap, then the freshly-pushed change-log entries,
+// routed by visibility — a fresh entry stamped < p joins the return set
+// directly and never pays heap maintenance; only invisible (>= p) entries
+// are buffered. The returned order is arbitrary; consumers fold the entries
+// through commutative operations (point -> pending insert, sweep -> min on
+// the frontier), so no ordering or tie-break rule is needed. claimMu only.
+func (l *detRewindLog) takeBelowLocked(p uint64) []detCursorRewind {
+	var taken []detCursorRewind
+	for len(l.heap) > 0 && l.heap[0].stamp < p {
+		taken = append(taken, l.heap[0])
+		last := len(l.heap) - 1
+		l.heap[0] = l.heap[last]
+		l.heap = l.heap[:last]
+		// Sift down.
+		for i := 0; ; {
+			left, right := 2*i+1, 2*i+2
+			smallest := i
+			if left < last && l.heap[left].stamp < l.heap[smallest].stamp {
+				smallest = left
+			}
+			if right < last && l.heap[right].stamp < l.heap[smallest].stamp {
+				smallest = right
+			}
+			if smallest == i {
+				break
+			}
+			l.heap[i], l.heap[smallest] = l.heap[smallest], l.heap[i]
+			i = smallest
+		}
+	}
+	for n := l.head.Swap(nil); n != nil; n = n.next {
+		if n.e.stamp < p {
+			taken = append(taken, n.e)
+			continue
+		}
+		l.heap = append(l.heap, n.e)
+		// Sift up.
+		for i := len(l.heap) - 1; i > 0; {
+			parent := (i - 1) / 2
+			if l.heap[parent].stamp <= l.heap[i].stamp {
+				break
+			}
+			l.heap[parent], l.heap[i] = l.heap[i], l.heap[parent]
+			i = parent
+		}
+	}
 	return taken
 }
 
-func (l *detRewindLog) minStamp() (uint64, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.entries) == 0 {
+// minStampLocked reports the smallest buffered stamp. claimMu only.
+func (l *detRewindLog) minStampLocked() (uint64, bool) {
+	l.drainLocked()
+	if len(l.heap) == 0 {
 		return 0, false
 	}
-	min := l.entries[0].stamp
-	for _, e := range l.entries[1:] {
-		if e.stamp < min {
-			min = e.stamp
-		}
-	}
-	return min, true
+	return l.heap[0].stamp, true
 }
 
 // detIntSet is a small sorted set of transaction indexes (claim-side).
@@ -173,6 +243,7 @@ func (s *detIntSet) remove(v int) {
 }
 
 func (s *detIntSet) empty() bool { return len(s.items) == 0 }
+
 
 type detClaimKind uint8
 
@@ -221,11 +292,29 @@ type detBlockSTMScheduler struct {
 	// successful TryLock/Unlock pair still gives successive claimers a
 	// local happens-before edge for the plain claim-side fields below,
 	// independent of the executor's clock atomics.
-	claimMu     sync.Mutex
+	claimMu sync.Mutex
+
+	// Cursor pairs, one per task kind. The base is a resumable scan
+	// frontier: the scan advances it permanently — past ineligible indexes
+	// and past the returned candidate (+1) — so a claim never restarts an
+	// already-scanned segment; a sweep rewind lowers it to re-cover the
+	// segment above the rewound index. The pending set tracks point rewinds
+	// strictly BELOW the base (re-runs of already-passed indexes); points at
+	// or above the base are dropped, and any pending entry found at or above
+	// the base at peek time is pruned in batch — the frontier scan covers
+	// those indexes when it reaches them.
 	execBase    int       // next fresh transaction to issue
-	execPending detIntSet // absorbed re-execution/wake point rewinds
-	valBase     int       // sweep cursor
-	valPending  detIntSet // absorbed point validation rewinds
+	execPending detIntSet // re-execution/wake points below execBase
+	valBase     int       // validation scan frontier
+	valPending  detIntSet // re-validation points below valBase
+
+	// executedCount tracks how many transactions' LIVE status is Executed:
+	// +1 on every publication, -1 on every abort. drainedLocked compares it
+	// against txCount instead of scanning all n slots. It is the one
+	// deliberately unfiltered (live) datum in the done predicate, exactly as
+	// the slot scan it replaces; the executor's freeze-then-reconfirm
+	// quiescence protocol guards its races.
+	executedCount atomic.Int64
 
 	// Test-only observation hooks (nil in production). onValidateClaim runs
 	// under claimMu when a validation claim is issued; onAbort runs inside
@@ -301,11 +390,13 @@ func (s *detBlockSTMScheduler) claim(p uint64, canAfford func(txIndex int) bool)
 	// that has not been issued for execution is pointless, so validation
 	// wins only below the fresh-execution frontier. A candidate at or above
 	// the frontier is left unconsumed for a later claim.
-	if v, fromSweep, ok := s.peekValidationCandidateLocked(p); ok && v < s.execBase {
-		if fromSweep {
-			s.valBase++
+	if v, fromFrontier, ok := s.peekValidationCandidateLocked(p); ok && v < s.execBase {
+		if fromFrontier {
+			// Resume the scan past the consumed candidate on the next claim.
+			s.valBase = v + 1
+		} else {
+			s.valPending.remove(v)
 		}
-		s.valPending.remove(v)
 		status, inc := s.effectiveStatusAt(p, v)
 		if status != detStatusExecuted {
 			panic(fmt.Sprintf("det-block-stm: validation candidate %d in status %d", v, status))
@@ -358,63 +449,77 @@ func (s *detBlockSTMScheduler) claim(p uint64, canAfford func(txIndex int) bool)
 }
 
 // absorbLocked applies every task-side rewind stamped below p to the
-// claim-side cursors.
+// claim-side sets. Each rewind is materialized exactly once: claim positions
+// are non-decreasing, so a materialized operation never needs undoing.
 func (s *detBlockSTMScheduler) absorbLocked(p uint64) {
-	for _, r := range s.valRewinds.takeBelow(p) {
+	for _, r := range s.valRewinds.takeBelowLocked(p) {
 		if r.point {
-			s.valPending.insert(r.idx)
+			// Point re-validation. Only indexes behind the frontier need
+			// tracking: the frontier scan covers everything at or above
+			// valBase when it arrives there.
+			if r.idx < s.valBase {
+				s.valPending.insert(r.idx)
+			}
 		} else if r.idx < s.valBase {
+			// Sweep: revalidate the rewound index and everything above it.
+			// Lowering the frontier re-covers the already-scanned segment;
+			// pending entries now at or above the frontier are pruned in
+			// batch at peek time. (An abort's sweep at txIndex+1 == txCount
+			// is inert, as min(valBase, txCount) always was.)
 			s.valBase = r.idx
 		}
 	}
-	for _, r := range s.execRewinds.takeBelow(p) {
-		// Execution rewinds are always points (re-executions and wakes).
-		s.execPending.insert(r.idx)
+	for _, r := range s.execRewinds.takeBelowLocked(p) {
+		// Execution rewinds are always points (re-executions and wakes) and
+		// always target already-issued indexes, i.e. idx < execBase.
+		if r.idx < s.execBase {
+			s.execPending.insert(r.idx)
+		}
 	}
 }
 
-// peekValidationCandidateLocked returns the lowest index that is visibly
-// Executed among the pending set and the sweep cursor, WITHOUT consuming it
-// (the caller consumes only when the paper rule admits the claim). The sweep
-// skips ineligible indexes permanently — their own future publish rewinds
-// re-cover them, mirroring BlockSTM's validationIdx fetch-add skip — and
-// stale pending points are dropped eagerly for the same reason.
+// peekValidationCandidateLocked returns the next validation candidate,
+// WITHOUT consuming it (the caller consumes only when the paper rule admits
+// the claim; fromFrontier tells it how). Pending points below the frontier
+// go first, smallest to largest; stale points — indexes that have visibly
+// moved on since their enabling rewind was absorbed — are dropped eagerly
+// (later rewinds re-cover them). A pending entry at or above the frontier
+// means every remaining entry is too (the set is sorted), and the frontier
+// scan covers those indexes when it reaches them, so the set is cleared in
+// batch. The frontier scan advances valBase permanently past ineligible
+// indexes, mirroring BlockSTM's validationIdx fetch-add skip, and the caller
+// advances it past a consumed candidate — a claim never restarts an
+// already-scanned segment.
 func (s *detBlockSTMScheduler) peekValidationCandidateLocked(p uint64) (int, bool, bool) {
-	for s.valBase < s.txCount {
+	for {
+		v, ok := s.valPending.min()
+		if !ok {
+			break
+		}
+		if v >= s.valBase {
+			s.valPending.items = s.valPending.items[:0]
+			break
+		}
+		status, _ := s.effectiveStatusAt(p, v)
+		if status != detStatusExecuted {
+			s.valPending.remove(v)
+			continue
+		}
+		return v, false, true
+	}
+	// The scan never needs to pass the fresh-execution frontier: an index
+	// that has never been issued cannot be Executed, and the paper rule
+	// rejects candidates at or above execBase anyway. This bound is what
+	// keeps both the "no candidate" proof and a sweep's re-scan proportional
+	// to the in-flight window (Executing/Blocked/aborted holes below
+	// execBase), not the block size.
+	for s.valBase < s.execBase {
 		t := s.valBase
 		status, _ := s.effectiveStatusAt(p, t)
 		if status == detStatusExecuted {
-			break
+			return t, true, true
 		}
 		s.valBase++
-		s.valPending.remove(t)
-	}
-
-	sweep := s.valBase
-	hasSweep := sweep < s.txCount
-
-	for {
-		pending, hasPending := s.valPending.min()
-		if !hasPending {
-			break
-		}
-		if hasSweep && pending >= sweep {
-			// The sweep will cover it; drop the duplicate.
-			s.valPending.remove(pending)
-			continue
-		}
-		status, _ := s.effectiveStatusAt(p, pending)
-		if status != detStatusExecuted {
-			// Stale point (the tx moved on through a later cycle whose
-			// rewinds are not visible yet, or was aborted). Its enabling
-			// event was consumed; later rewinds re-cover it.
-			s.valPending.remove(pending)
-			continue
-		}
-		return pending, false, true
-	}
-	if hasSweep {
-		return sweep, true, true
 	}
 	return 0, false, false
 }
@@ -438,8 +543,8 @@ func (s *detBlockSTMScheduler) consumeExecutionCandidateLocked(t int, fromPendin
 }
 
 func (s *detBlockSTMScheduler) minPendingStamp() (uint64, bool) {
-	m1, ok1 := s.execRewinds.minStamp()
-	m2, ok2 := s.valRewinds.minStamp()
+	m1, ok1 := s.execRewinds.minStampLocked()
+	m2, ok2 := s.valRewinds.minStampLocked()
 	switch {
 	case ok1 && ok2:
 		if m2 < m1 {
@@ -456,22 +561,17 @@ func (s *detBlockSTMScheduler) minPendingStamp() (uint64, bool) {
 }
 
 // drainedLocked reports whether no work can ever appear again from the
-// claim-side view: cursors exhausted, no pending points, no unabsorbed
-// rewinds (the caller established that via minPendingStamp), and every
-// transaction's LIVE status is Executed. The live status read is the one
+// claim-side view: both scan frontiers exhausted, no pending points, no
+// unabsorbed rewinds (the caller established that via minPendingStamp), and
+// every transaction's LIVE status is Executed — summarized by executedCount
+// instead of an O(n) slot scan. The live counter read is the one
 // deliberately unfiltered read in the design; it is only meaningful once the
 // executor has additionally established that every other worker is idle.
 func (s *detBlockSTMScheduler) drainedLocked() bool {
 	if s.execBase < s.txCount || s.valBase < s.txCount || !s.execPending.empty() || !s.valPending.empty() {
 		return false
 	}
-	for i := range s.entries {
-		status, _, _ := unpackDetSlot(s.entries[i].slot.Load())
-		if status != detStatusExecuted {
-			return false
-		}
-	}
-	return true
+	return s.executedCount.Load() == int64(s.txCount)
 }
 
 // ============================ Task-side transitions ============================
@@ -492,6 +592,7 @@ func (s *detBlockSTMScheduler) finishExecutionPublish(txIndex int, incarnation u
 	deps := e.dependents
 	e.dependents = nil
 	e.mu.Unlock()
+	s.executedCount.Add(1)
 
 	for dep, registeredAtGas := range deps {
 		wake := endGas
@@ -590,6 +691,7 @@ func (s *detBlockSTMScheduler) tryAbort(txIndex int, expectedIncarnation uint32,
 	}
 	appendEstimates()
 	e.slot.Store(packDetSlot(detStatusReadyA, nextInc, cutoff))
+	s.executedCount.Add(-1)
 	if s.onAbort != nil {
 		s.onAbort(txIndex, expectedIncarnation, cutoff)
 	}
@@ -608,13 +710,18 @@ func (s *detBlockSTMScheduler) abortRewinds(txIndex int, cutoff uint64) {
 func (s *detBlockSTMScheduler) debugState(p uint64) string {
 	s.claimMu.Lock()
 	defer s.claimMu.Unlock()
-	out := fmt.Sprintf("p=%d execBase=%d valBase=%d execPending=%v valPending=%v", p, s.execBase, s.valBase, s.execPending.items, s.valPending.items)
-	s.execRewinds.mu.Lock()
-	out += fmt.Sprintf(" execRewinds=%v", s.execRewinds.entries)
-	s.execRewinds.mu.Unlock()
-	s.valRewinds.mu.Lock()
-	out += fmt.Sprintf(" valRewinds=%v", s.valRewinds.entries)
-	s.valRewinds.mu.Unlock()
+	out := fmt.Sprintf("p=%d execBase=%d execPending=%v valBase=%d valPending=%v executedCount=%d", p, s.execBase, s.execPending.items, s.valBase, s.valPending.items, s.executedCount.Load())
+	dumpLog := func(name string, l *detRewindLog) {
+		// Read-only under claimMu: the private heap plus a walk of the
+		// not-yet-drained MPSC list.
+		entries := append([]detCursorRewind(nil), l.heap...)
+		for n := l.head.Load(); n != nil; n = n.next {
+			entries = append(entries, n.e)
+		}
+		out += fmt.Sprintf(" %s=%v", name, entries)
+	}
+	dumpLog("execRewinds", &s.execRewinds)
+	dumpLog("valRewinds", &s.valRewinds)
 	for i := range s.entries {
 		st, inc, stamp := unpackDetSlot(s.entries[i].slot.Load())
 		s.entries[i].mu.Lock()

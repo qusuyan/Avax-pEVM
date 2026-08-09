@@ -820,6 +820,43 @@ func (b *StateDBDeterministicBlockSTMBlockState) ValidateReadSetAt(txIndex int, 
 	return b.validateReadSet(rs, cutoffGas, txIndex, workerID)
 }
 
+// RecordedReadCountAt counts the entries a validation of txIndex at
+// cutoffGas would re-check: each account's recorded existence read plus each
+// present field read (balance, nonce, code hash, code, extra) plus its
+// recorded storage-slot reads. Deterministic for a given (txIndex,
+// cutoffGas): the stamped-list rule selects the same publication.
+// Experimental hook for validation gas charging (DET_BSTM_VAL_GAS_PER_READ
+// in the deterministic-block-stm executor).
+func (b *StateDBDeterministicBlockSTMBlockState) RecordedReadCountAt(txIndex int, cutoffGas uint64) uint64 {
+	rs := b.selectRecordedReadSet(txIndex, cutoffGas)
+	if rs == nil {
+		return 0
+	}
+	var n uint64
+	for _, acct := range rs.accounts {
+		if acct.exists != nil {
+			n++
+		}
+		if acct.balance != nil {
+			n++
+		}
+		if acct.nonce != nil {
+			n++
+		}
+		if acct.codeHash != nil {
+			n++
+		}
+		if acct.code != nil {
+			n++
+		}
+		if acct.extra != nil {
+			n++
+		}
+		n += uint64(len(acct.storage))
+	}
+	return n
+}
+
 func (b *StateDBDeterministicBlockSTMBlockState) selectRecordedReadSet(txIndex int, cutoffGas uint64) *TxReadSet {
 	if txIndex < 0 || txIndex >= len(b.recordedReads) {
 		return nil

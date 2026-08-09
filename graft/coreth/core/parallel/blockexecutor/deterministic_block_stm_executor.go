@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,47 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 	ethparams "github.com/ava-labs/libevm/params"
 )
+
+// Experiment knobs (benchmarking only — default env-unset values reproduce
+// the shipped behavior exactly).
+//
+// DET_BSTM_VAL_GAS_PER_READ (uint, default 0): charge this much gas per
+// recorded read to the validating worker's clock BEFORE the validation runs.
+// A non-zero charge un-pins the least-gas gate for the validation's wall
+// duration, so other workers claim (and other validations run) concurrently.
+// The validation still checks reads at the STRICT claim cutoff; only failure
+// publications (estimates, ReadyA slot, abort rewinds) are stamped at the
+// post-charge clock, preserving the publish-while-clock==stamp availability
+// invariant. Trade-off: duplicate re-validations of an in-flight incarnation
+// become interleaving-dependent, so the exact SCHEDULE is no longer
+// reproducible run-to-run in this mode (tryAbort's incarnation check keeps
+// results exact). 100 = EIP-2929 warm-SLOAD cost, the natural starting point.
+//
+// DET_BSTM_SPIN_MODE (default "gosched"): what a worker does between failed
+// gate checks. "gosched" = runtime.Gosched() every iteration (shipped
+// behavior); "spin" = pure busy loop, never yields (only sensible while
+// workers < GOMAXPROCS — relies on Go's async preemption otherwise);
+// "hybrid" = yield every 64th pause.
+const (
+	detSpinGosched = iota
+	detSpinPure
+	detSpinHybrid
+)
+
+func detExperimentKnobs() (valGasPerRead uint64, spinMode int) {
+	if v := os.Getenv("DET_BSTM_VAL_GAS_PER_READ"); v != "" {
+		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+			valGasPerRead = n
+		}
+	}
+	switch os.Getenv("DET_BSTM_SPIN_MODE") {
+	case "spin":
+		spinMode = detSpinPure
+	case "hybrid":
+		spinMode = detSpinHybrid
+	}
+	return valGasPerRead, spinMode
+}
 
 // DeterministicBlockSTMExecutor implements the deterministic BlockSTM design
 // (doc/done/deterministic_block_stm_design.md): BlockSTM's optimistic
@@ -34,9 +77,29 @@ type DeterministicBlockSTMExecutor struct {
 
 	finalData []atomic.Pointer[txExecutionData]
 
+	// Experiment knobs — see detExperimentKnobs. Zero values reproduce the
+	// shipped behavior exactly.
+	valGasPerRead uint64
+	spinMode      int
+
 	// Test-only observation hook (nil in production): called after each
 	// fast-forward jump with the worker and its old/new clock.
 	onFastForward func(workerID int, from, to uint64)
+}
+
+// spinPause is one failed-gate (or empty-claim) wait iteration under the
+// configured spin mode.
+func (e *DeterministicBlockSTMExecutor) spinPause(spins *int) {
+	switch e.spinMode {
+	case detSpinPure:
+	case detSpinHybrid:
+		*spins++
+		if *spins%64 == 0 {
+			runtime.Gosched()
+		}
+	default:
+		runtime.Gosched()
+	}
 }
 
 func newDeterministicBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*DeterministicBlockSTMExecutor, error) {
@@ -65,13 +128,16 @@ func newDeterministicBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*Determi
 		return nil, err
 	}
 	txCount := core.txCount()
+	valGasPerRead, spinMode := detExperimentKnobs()
 	return &DeterministicBlockSTMExecutor{
-		cfg:       cfg,
-		core:      core,
-		mvmem:     mvmem,
-		scheduler: newDetBlockSTMScheduler(txCount),
-		workers:   workers,
-		finalData: make([]atomic.Pointer[txExecutionData], txCount),
+		cfg:           cfg,
+		core:          core,
+		mvmem:         mvmem,
+		scheduler:     newDetBlockSTMScheduler(txCount),
+		workers:       workers,
+		finalData:     make([]atomic.Pointer[txExecutionData], txCount),
+		valGasPerRead: valGasPerRead,
+		spinMode:      spinMode,
 	}, nil
 }
 
@@ -274,6 +340,7 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 	const unarmed = ^uint64(0)
 	armedFF := unarmed
 	armedQuiescent := false
+	spins := 0
 
 	for {
 		if stop.Load() || done.Load() {
@@ -292,7 +359,7 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 		}
 		if !least {
 			armedFF, armedQuiescent = unarmed, false
-			runtime.Gosched()
+			e.spinPause(&spins)
 			continue
 		}
 		// No barrier beyond the gate is needed: every cutoff in the system is
@@ -353,7 +420,7 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 				}
 				if !ok {
 					armedFF = unarmed
-					runtime.Gosched()
+					e.spinPause(&spins)
 					continue
 				}
 				if armedFF != gMin {
@@ -385,7 +452,7 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 			}
 			if !allIdle {
 				armedQuiescent = false
-				runtime.Gosched()
+				e.spinPause(&spins)
 				continue
 			}
 			if !armedQuiescent {
@@ -545,17 +612,36 @@ func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, work
 // publications, and so the gate always makes progress.
 func (e *DeterministicBlockSTMExecutor) runValidateTask(workerID int, task detTask, durations []slotDurations) error {
 	cutoff := task.claimGas
+	// Experimental validation charging (DET_BSTM_VAL_GAS_PER_READ): bill the
+	// clock per recorded read BEFORE validating, so the gate un-pins and
+	// other workers claim concurrently while the walk runs. The validation
+	// itself keeps the strict claim cutoff; failure publications move to the
+	// post-charge clock stamp so facts still publish while the producer's
+	// clock equals their stamp.
+	stampGas := cutoff
+	if e.valGasPerRead > 0 {
+		if charge := e.valGasPerRead * e.mvmem.RecordedReadCountAt(task.txIndex, cutoff); charge > 0 {
+			if err := e.core.AddTopLevelGas(workerID, charge); err != nil {
+				return &TxIndexedError{Index: task.txIndex, Err: err}
+			}
+			endGas, err := e.core.workerGasConsumed(workerID)
+			if err != nil {
+				return &TxIndexedError{Index: task.txIndex, Err: err}
+			}
+			stampGas = endGas
+		}
+	}
 	start := time.Now()
 	valid := e.mvmem.ValidateReadSetAt(task.txIndex, cutoff, workerID)
 	durations[task.txIndex].readSetValidation += time.Since(start)
 	if valid {
 		return e.core.AddTopLevelGas(workerID, 1)
 	}
-	aborted := e.scheduler.tryAbort(task.txIndex, task.incarnation, cutoff, func() {
-		e.mvmem.AppendEstimates(task.txIndex, task.incarnation, cutoff)
+	aborted := e.scheduler.tryAbort(task.txIndex, task.incarnation, stampGas, func() {
+		e.mvmem.AppendEstimates(task.txIndex, task.incarnation, stampGas)
 	})
 	if aborted {
-		e.scheduler.abortRewinds(task.txIndex, cutoff)
+		e.scheduler.abortRewinds(task.txIndex, stampGas)
 	}
 	// The aborted attempt's burn stays charged to its executing worker:
 	// budgets are monotone (deterministic-executor parity; only the

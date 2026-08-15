@@ -244,7 +244,13 @@ BLOCK_DIR_SRC=cchain-mainnet-blocks-10k-ldb CURRENT_STATE_DIR_SRC=cchain-current
 
 To support testing the VM in multiple configurations, the benchmark supports a set of pre-defined configs passed via the `CONFIG` environment variable.
 
-The currently supported options are: "default", "archive", and "firewood".
+The currently supported options are: "default", "archive", "firewood",
+"firewood-archive", "qmdb", "serial", and the "parallel-*" presets (see
+`predefinedConfigs` in `vm_reexecute.go`); presets compose with `+`.
+
+Note "qmdb" has no archive counterpart, and its state roots are opaque
+commitments rather than Ethereum MPT roots, so the state-root comparison in
+block validation is skipped under that scheme.
 
 To execute a benchmark with any of these options, you must use a compatible `CURRENT_STATE_DIR` or `CURRENT_STATE_DIR_SRC` or the VM will refuse to start with an incompatible existing database and newly provided config.
 

@@ -51,6 +51,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
 	"github.com/ava-labs/avalanchego/graft/evm/core/state/snapshot"
 	"github.com/ava-labs/avalanchego/graft/evm/firewood"
+	"github.com/ava-labs/avalanchego/graft/evm/qmdb"
 	"github.com/ava-labs/avalanchego/graft/evm/triedb/hashdb"
 	"github.com/ava-labs/avalanchego/graft/evm/triedb/pathdb"
 	"github.com/ava-labs/avalanchego/vms/evm/acp176"
@@ -687,6 +688,20 @@ func (c *CacheConfig) triedbConfig() *triedb.Config {
 			Archive:              !c.Pruning,
 		}.BackendConstructor
 	}
+	if c.StateScheme == customrawdb.QMDBScheme {
+		// ChainDataDir may not be set during some tests, where this path won't be called.
+		if c.ChainDataDir == "" {
+			log.Crit("Chain data directory must be specified for QMDB")
+		}
+
+		config.DBOverride = qmdb.TrieDBConfig{
+			DatabaseDir:       c.ChainDataDir,
+			CacheSizeBytes:    uint(c.TrieCleanLimit * 1024 * 1024),
+			RevisionsInMemory: uint(c.StateHistory), // must be at least 2
+			PruneInterval:     c.CommitInterval,
+			Archive:           !c.Pruning, // rejected by qmdb.New; plumbed so non-VM entry points fail too
+		}.BackendConstructor
+	}
 	return config
 }
 
@@ -711,9 +726,10 @@ var DefaultCacheConfig = &CacheConfig{
 func DefaultCacheConfigWithScheme(scheme string) *CacheConfig {
 	config := *DefaultCacheConfig
 	config.StateScheme = scheme
-	// TODO: remove this once if Firewood supports snapshots
-	if config.StateScheme == customrawdb.FirewoodScheme {
-		config.SnapshotLimit = 0 // no snapshot allowed for firewood
+	// TODO: remove this if Firewood supports snapshots
+	if config.StateScheme == customrawdb.FirewoodScheme || config.StateScheme == customrawdb.QMDBScheme {
+		// Neither backend can iterate the trie, so snapshots are impossible.
+		config.SnapshotLimit = 0
 	}
 	return &config
 }
@@ -841,6 +857,15 @@ func NewBlockChain(
 ) (*BlockChain, error) {
 	if cacheConfig == nil {
 		return nil, errCacheConfigNotSpecified
+	}
+	// Firewood and QMDB cannot iterate the trie, so snapshots are impossible
+	// for them. Enforce it on every constructor path, not just
+	// DefaultCacheConfigWithScheme: an enabled snapshot activates the trie
+	// prefetcher, whose trie swap in IntermediateRoot would discard the
+	// block's staged writes (both adapters keep them on the trie instance).
+	if cacheConfig.StateScheme == customrawdb.FirewoodScheme ||
+		cacheConfig.StateScheme == customrawdb.QMDBScheme {
+		cacheConfig.SnapshotLimit = 0
 	}
 	// Open trie database with provided config
 	triedb := triedb.NewDatabase(db, cacheConfig.triedbConfig())
@@ -2260,6 +2285,19 @@ func (bc *BlockChain) commitWithSnap(
 			return common.Hash{}, fmt.Errorf("failed to update trie for block %s: %w", current.Hash(), err)
 		}
 	}
+
+	// QMDB roots are opaque commitments rather than MPT roots, so the block's
+	// header root must be bound to the state the backend just produced. This
+	// is the only place holding the eth root, the block hash, and the backend
+	// root together; the mapping is persisted here, before any commit of this
+	// block can run (qmdb-ffi/docs/03-avax-integration.md P3 and section 1).
+	// Note qmdb roots are unique per commit, so the empty-block arm above can
+	// never apply: statedb.Commit always calls Update.
+	if q, ok := bc.triedb.Backend().(*qmdb.TrieDB); ok {
+		if err := q.RegisterRoot(current.Root(), current.Hash(), root); err != nil {
+			return common.Hash{}, fmt.Errorf("failed to register qmdb root for block %s: %w", current.Hash(), err)
+		}
+	}
 	return root, nil
 }
 
@@ -2316,6 +2354,9 @@ func (bc *BlockChain) reprocessState(current *types.Block, reexec uint64) error 
 		if t, ok := bc.triedb.Backend().(*firewood.TrieDB); ok {
 			t.SetHashAndHeight(current.Hash(), current.NumberU64())
 		}
+		if t, ok := bc.triedb.Backend().(*qmdb.TrieDB); ok {
+			t.SetHashAndHeight(current.Hash(), current.NumberU64())
+		}
 		log.Info("Skipping state reprocessing", "root", current.Root())
 		return nil
 	}
@@ -2368,6 +2409,12 @@ func (bc *BlockChain) reprocessState(current *types.Block, reexec uint64) error 
 	// Note: we add 1 since in each iteration, we attempt to re-execute the next block.
 	log.Info("Re-executing blocks to generate state for last accepted block", "from", current.NumberU64()+1, "to", origin)
 	if t, ok := bc.triedb.Backend().(*firewood.TrieDB); ok {
+		t.SetHashAndHeight(current.Hash(), current.NumberU64())
+	}
+	if t, ok := bc.triedb.Backend().(*qmdb.TrieDB); ok {
+		// Without this the proposal tree stays at height 0 and the first
+		// re-executed block fails Update's height check, so the node cannot
+		// open the chain after an unclean shutdown.
 		t.SetHashAndHeight(current.Hash(), current.NumberU64())
 	}
 	var roots []common.Hash
@@ -2431,8 +2478,11 @@ func (bc *BlockChain) reprocessState(current *types.Block, reexec uint64) error 
 	_, nodes, imgs := triedb.Size()
 	log.Info("Historical state regenerated", "block", current.NumberU64(), "elapsed", time.Since(start), "nodes", nodes, "preimages", imgs)
 
-	// Firewood requires processing each root individually.
-	if bc.CacheConfig().StateScheme == customrawdb.FirewoodScheme {
+	// Firewood and QMDB require processing each root individually. Note these
+	// are BACKEND roots (reprocessBlock returns statedb.Commit's result), which
+	// the qmdb adapter resolves through its native-root index.
+	scheme := bc.CacheConfig().StateScheme
+	if scheme == customrawdb.FirewoodScheme || scheme == customrawdb.QMDBScheme {
 		for _, root := range roots {
 			if err := triedb.Commit(root, true); err != nil {
 				return err

@@ -38,6 +38,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/upgrade/ap3"
+	"github.com/ava-labs/avalanchego/graft/evm/qmdb"
 	"github.com/ava-labs/avalanchego/graft/evm/triedb/pathdb"
 	"github.com/ava-labs/avalanchego/vms/evm/acp226"
 	"github.com/ava-labs/libevm/common"
@@ -272,6 +273,18 @@ func (g *Genesis) toBlock(db ethdb.Database, triedb *triedb.Database) *types.Blo
 	root := statedb.IntermediateRoot(false)
 	head.Root = root
 
+	// QMDB roots are opaque commitments, so stamping one into the genesis
+	// header would change the genesis BLOCK HASH and break the mainnet hash
+	// chain (block 1's ParentHash) and restart identity checks. Compute the
+	// canonical MPT root on an ephemeral hashdb state and stamp that
+	// instead; `root` stays in backend space for the commit below
+	// (qmdb-ffi/docs/03-avax-integration.md P5).
+	isQMDB := false
+	if _, ok := triedb.Backend().(*qmdb.TrieDB); ok {
+		isQMDB = true
+		head.Root = g.mptStateRoot()
+	}
+
 	if g.GasLimit == 0 {
 		head.GasLimit = ethparams.GenesisGasLimit
 	}
@@ -335,8 +348,18 @@ func (g *Genesis) toBlock(db ethdb.Database, triedb *triedb.Database) *types.Blo
 	block := types.NewBlock(head, nil, nil, nil, trie.NewStackTrie(nil))
 	triedbOpt := stateconf.WithTrieDBUpdatePayload(common.Hash{}, block.Hash())
 
-	if _, err := statedb.Commit(0, false, stateconf.WithTrieDBUpdateOpts(triedbOpt)); err != nil {
+	backendRoot, err := statedb.Commit(0, false, stateconf.WithTrieDBUpdateOpts(triedbOpt))
+	if err != nil {
 		panic(fmt.Sprintf("unable to commit genesis block to statedb: %v", err))
+	}
+	if isQMDB {
+		// Bind (and durably persist) the genesis header root before the only
+		// qmdb genesis commit that will ever run: restart never re-registers,
+		// because SetupGenesisBlock short-circuits once genesis is stored.
+		q := triedb.Backend().(*qmdb.TrieDB)
+		if err := q.RegisterRoot(head.Root, block.Hash(), backendRoot); err != nil {
+			panic(fmt.Sprintf("unable to register qmdb genesis root: %v", err))
+		}
 	}
 	// Commit newly generated states into disk if it's not empty.
 	if root != types.EmptyRootHash {
@@ -345,6 +368,33 @@ func (g *Genesis) toBlock(db ethdb.Database, triedb *triedb.Database) *types.Blo
 		}
 	}
 	return block
+}
+
+// mptStateRoot computes the genesis allocation's canonical Ethereum MPT root
+// on an ephemeral in-memory hashdb, independent of the live backend. Used to
+// keep genesis block hashes scheme-independent under QMDB.
+func (g *Genesis) mptStateRoot() common.Hash {
+	db := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(db, triedb.HashDefaults)
+	defer tdb.Close()
+
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseWithNodeDB(db, tdb), nil)
+	if err != nil {
+		panic(fmt.Sprintf("unable to open ephemeral genesis state: %v", err))
+	}
+	blockContext := NewBlockContext(new(big.Int).SetUint64(g.Number), g.Timestamp)
+	if err := ApplyPrecompileActivations(g.Config, nil, blockContext, statedb); err != nil {
+		panic(fmt.Sprintf("unable to configure precompiles for the genesis MPT root: %v", err))
+	}
+	for addr, account := range g.Alloc {
+		statedb.SetBalance(addr, uint256.MustFromBig(account.Balance))
+		statedb.SetCode(addr, account.Code)
+		statedb.SetNonce(addr, account.Nonce)
+		for key, value := range account.Storage {
+			statedb.SetState(addr, key, value)
+		}
+	}
+	return statedb.IntermediateRoot(false)
 }
 
 // Commit writes the block and state of a genesis specification to the database.

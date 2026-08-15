@@ -385,6 +385,10 @@ func (api *DebugAPI) GetAccessibleState(from, to rpc.BlockNumber) (uint64, error
 	return 0, errors.New("no state found")
 }
 
+// isFirewood reports whether a custom (non-MPT) state backend is installed.
+// QMDB has the same restrictions as Firewood for these APIs: neither can
+// iterate the trie or produce MPT witnesses.
 func (api *DebugAPI) isFirewood() bool {
-	return api.eth.blockchain.CacheConfig().StateScheme == customrawdb.FirewoodScheme
+	scheme := api.eth.blockchain.CacheConfig().StateScheme
+	return scheme == customrawdb.FirewoodScheme || scheme == customrawdb.QMDBScheme
 }

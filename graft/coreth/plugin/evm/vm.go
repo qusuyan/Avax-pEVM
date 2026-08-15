@@ -26,6 +26,7 @@ import (
 	"github.com/ava-labs/libevm/rlp"
 	"github.com/ava-labs/libevm/triedb"
 	"github.com/prometheus/client_golang/prometheus"
+	qmdbffi "github.com/qusuyan/qmdb-ffi"
 
 	// Force-load precompiles to trigger registration
 	_ "github.com/ava-labs/avalanchego/graft/coreth/precompile/registry"
@@ -144,6 +145,11 @@ var (
 	errFirewoodOfflinePruningUnsupported          = errors.New("offline pruning is not supported for Firewood")
 	errFirewoodStateSyncUnsupported               = errors.New("state sync is not yet supported for Firewood")
 	errFirewoodMissingTrieRepopulationUnsupported = errors.New("missing trie repopulation is not supported for Firewood")
+	errQMDBSnapshotCacheDisabled                  = errors.New("snapshot cache must be disabled for QMDB")
+	errQMDBOfflinePruningUnsupported              = errors.New("offline pruning is not supported for QMDB")
+	errQMDBStateSyncUnsupported                   = errors.New("state sync is not yet supported for QMDB")
+	errQMDBMissingTrieRepopulationUnsupported     = errors.New("missing trie repopulation is not supported for QMDB")
+	errQMDBArchiveUnsupported                     = errors.New("archive mode (pruning-enabled=false) is not supported for QMDB")
 )
 
 var originalStderr *os.File
@@ -410,6 +416,27 @@ func (vm *VM) Initialize(
 			return errFirewoodMissingTrieRepopulationUnsupported
 		}
 	}
+	if vm.ethConfig.StateScheme == customrawdb.QMDBScheme {
+		log.Warn("QMDB state scheme is enabled")
+		log.Warn("This is untested in production, use at your own risk")
+		// QMDB does not support iterators, so the snapshot cannot be constructed
+		if vm.config.SnapshotCache > 0 {
+			return errQMDBSnapshotCacheDisabled
+		}
+		if vm.config.OfflinePruning {
+			return errQMDBOfflinePruningUnsupported
+		}
+		if vm.config.StateSyncEnabled == nil || *vm.config.StateSyncEnabled {
+			return errQMDBStateSyncUnsupported
+		}
+		if vm.config.PopulateMissingTries != nil {
+			return errQMDBMissingTrieRepopulationUnsupported
+		}
+		// QMDB has no archive mode: the revision window is the only history.
+		if !vm.config.Pruning {
+			return errQMDBArchiveUnsupported
+		}
+	}
 	if vm.ethConfig.StateScheme == rawdb.PathScheme {
 		log.Warn("Path state scheme is not supported. Please use HashDB or Firewood state schemes instead")
 	}
@@ -520,6 +547,11 @@ func (vm *VM) initializeMetrics() error {
 			return fmt.Errorf("registering firewood metrics: %w", err)
 		}
 	}
+	if vm.config.StateScheme == customrawdb.QMDBScheme {
+		if err := vm.ctx.Metrics.Register(customrawdb.QMDBScheme, qmdbffi.Gatherer{}); err != nil {
+			return fmt.Errorf("registering qmdb metrics: %w", err)
+		}
+	}
 	return vm.ctx.Metrics.Register(sdkMetricsPrefix, vm.sdkMetrics)
 }
 
@@ -588,9 +620,11 @@ func (vm *VM) initializeStateSync(lastAcceptedHeight uint64) error {
 	// Create standalone EVM TrieDB (read only) for serving leafs requests.
 	// We create a standalone TrieDB here, so that it has a standalone cache from the one
 	// used by the node when processing blocks.
-	// However, Firewood does not support multiple TrieDBs, so we use the same one.
+	// However, neither Firewood nor QMDB supports multiple TrieDBs over one
+	// directory, so those schemes reuse the chain's.
 	evmTrieDB := vm.eth.BlockChain().TrieDB()
-	if vm.ethConfig.StateScheme != customrawdb.FirewoodScheme {
+	if vm.ethConfig.StateScheme != customrawdb.FirewoodScheme &&
+		vm.ethConfig.StateScheme != customrawdb.QMDBScheme {
 		evmTrieDB = triedb.NewDatabase(
 			vm.chaindb,
 			&triedb.Config{

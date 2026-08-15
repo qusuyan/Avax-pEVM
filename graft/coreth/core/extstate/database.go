@@ -9,22 +9,28 @@ import (
 	"github.com/ava-labs/libevm/triedb"
 
 	"github.com/ava-labs/avalanchego/graft/evm/firewood"
+	"github.com/ava-labs/avalanchego/graft/evm/qmdb"
 )
 
 func NewDatabaseWithConfig(db ethdb.Database, config *triedb.Config) state.Database {
 	coredb := state.NewDatabaseWithConfig(db, config)
-	return wrapIfFirewood(coredb)
+	return wrapForBackend(coredb)
 }
 
 func NewDatabaseWithNodeDB(db ethdb.Database, triedb *triedb.Database) state.Database {
 	coredb := state.NewDatabaseWithNodeDB(db, triedb)
-	return wrapIfFirewood(coredb)
+	return wrapForBackend(coredb)
 }
 
-func wrapIfFirewood(db state.Database) state.Database {
-	fw, ok := db.TrieDB().Backend().(*firewood.TrieDB)
-	if !ok {
+// wrapForBackend routes trie operations to a custom backend's accessor when
+// one is installed.
+func wrapForBackend(db state.Database) state.Database {
+	switch backend := db.TrieDB().Backend().(type) {
+	case *firewood.TrieDB:
+		return firewood.NewStateAccessor(db, backend)
+	case *qmdb.TrieDB:
+		return qmdb.NewStateAccessor(db, backend)
+	default:
 		return db
 	}
-	return firewood.NewStateAccessor(db, fw)
 }

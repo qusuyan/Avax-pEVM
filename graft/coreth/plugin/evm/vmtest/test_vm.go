@@ -109,8 +109,8 @@ func ResetMetrics(snowCtx *snow.Context) {
 }
 
 func OverrideSchemeConfig(scheme string, configJSON string) (string, error) {
-	// If the scheme is not Firewood, return the configJSON as is
-	if scheme != customrawdb.FirewoodScheme {
+	// Only the custom (non-MPT) schemes need injected companion flags.
+	if scheme != customrawdb.FirewoodScheme && scheme != customrawdb.QMDBScheme {
 		return configJSON, nil
 	}
 
@@ -122,10 +122,15 @@ func OverrideSchemeConfig(scheme string, configJSON string) (string, error) {
 		}
 	}
 
-	// Set Firewood-specific configuration flags (these will override any existing values)
-	configMap["state-scheme"] = customrawdb.FirewoodScheme
+	// Set the scheme's required companion flags (these override existing
+	// values): neither backend can build snapshots or serve state sync.
+	configMap["state-scheme"] = scheme
 	configMap["snapshot-cache"] = 0
 	configMap["state-sync-enabled"] = false
+	if scheme == customrawdb.QMDBScheme {
+		// QMDB has no archive mode; pruning must stay enabled.
+		configMap["pruning-enabled"] = true
+	}
 
 	// Marshal back to JSON
 	result, err := json.Marshal(configMap)

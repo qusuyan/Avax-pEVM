@@ -226,12 +226,15 @@ func (eth *Ethereum) pathState(block *types.Block) (*state.StateDB, func(), erro
 //     provided, it would be preferable to start from a fresh state, if we have it
 //     on disk.
 func (eth *Ethereum) stateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly bool, preferDisk bool) (statedb *state.StateDB, release tracers.StateReleaseFunc, err error) {
-	// Check if we're using firewood backend by typecasting
-	// firewoodDB.Scheme() == rawdb.HashScheme, so typecasting is necessary
-	isFirewood := eth.blockchain.CacheConfig().StateScheme == customrawdb.FirewoodScheme
+	// Custom backends report rawdb.HashScheme from Scheme() (a deliberate
+	// lie to avoid libevm's slow-deletion path), so the CacheConfig string is
+	// what identifies them. Neither Firewood nor QMDB can recompute historical
+	// state by replaying MPT nodes.
+	scheme := eth.blockchain.CacheConfig().StateScheme
+	customBackend := scheme == customrawdb.FirewoodScheme || scheme == customrawdb.QMDBScheme
 
 	// Use `hashState` if the state can be recomputed from the live database.
-	if eth.blockchain.TrieDB().Scheme() == rawdb.HashScheme && !isFirewood {
+	if eth.blockchain.TrieDB().Scheme() == rawdb.HashScheme && !customBackend {
 		return eth.hashState(ctx, block, reexec, base, readOnly, preferDisk)
 	}
 	return eth.pathState(block)

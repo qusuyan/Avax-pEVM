@@ -89,6 +89,17 @@ var (
 			"pruning-enabled": false,
 			"state-sync-enabled": false
 		}`,
+		// QMDB has no archive mode (its revision window is the only
+		// history), so there is no "qmdb-archive" counterpart. State roots
+		// under this scheme are opaque commitments rather than Ethereum MPT
+		// roots, so block validation skips the state-root comparison; see
+		// qmdb-ffi/docs/03-avax-integration.md.
+		"qmdb": `{
+			"state-scheme": "qmdb",
+			"snapshot-cache": 0,
+			"pruning-enabled": true,
+			"state-sync-enabled": false
+		}`,
 		"serial": `{}`,
 		"parallel-sequential-base": `{
 			"parallel-execution-type": "sequential",

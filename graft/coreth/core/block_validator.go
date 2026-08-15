@@ -34,6 +34,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/upgrade/ap0"
+	"github.com/ava-labs/avalanchego/vms/evm/sync/customrawdb"
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
 	ethparams "github.com/ava-labs/libevm/params"
@@ -58,6 +59,13 @@ func NewBlockValidator(config *params.ChainConfig, blockchain *BlockChain, engin
 		bc:     blockchain,
 	}
 	return validator
+}
+
+// isOpaqueRootScheme reports whether the state backend produces roots that
+// are not Ethereum MPT roots, in which case comparing against a header root
+// is meaningless. Nil-safe: some tests construct a validator without a chain.
+func (v *BlockValidator) isOpaqueRootScheme() bool {
+	return v.bc != nil && v.bc.CacheConfig().StateScheme == customrawdb.QMDBScheme
 }
 
 // ValidateBody validates the given block's uncles and verifies the block
@@ -139,7 +147,13 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	// }
 	// Validate the state root against the received state root and throw
 	// an error if they don't match.
-	if root := statedb.IntermediateRoot(v.config.IsEIP158(header.Number)); !SkipCoinbase && header.Root != root {
+	// IntermediateRoot must run for every scheme: for backends that compute
+	// roots by proposing (firewood, qmdb) this call is what creates the
+	// proposals. Under QMDB the resulting root is an opaque commitment, not
+	// an Ethereum MPT root, so it can never equal the historical header root
+	// and the comparison is skipped (qmdb-ffi/docs/03-avax-integration.md P4).
+	root := statedb.IntermediateRoot(v.config.IsEIP158(header.Number))
+	if !SkipCoinbase && !v.isOpaqueRootScheme() && header.Root != root {
 		return fmt.Errorf("invalid merkle root (remote: %x local: %x) dberr: %w", header.Root, root, statedb.Error())
 	}
 	return nil

@@ -59,8 +59,11 @@ type TrieDB interface {
 }
 
 func NewTrieWriter(db TrieDB, config *CacheConfig) TrieWriter {
-	// Firewood should only be used in pruning mode, but we shouldn't explicitly manage this.
-	if config.Pruning && config.StateScheme != customrawdb.FirewoodScheme {
+	// Firewood and QMDB self-manage persistence (one commit per accepted
+	// block), so they always take the no-pruning writer.
+	selfManaged := config.StateScheme == customrawdb.FirewoodScheme ||
+		config.StateScheme == customrawdb.QMDBScheme
+	if config.Pruning && !selfManaged {
 		cm := &cappedMemoryTrieWriter{
 			TrieDB:           db,
 			memoryCap:        common.StorageSize(config.TrieDirtyLimit) * 1024 * 1024,

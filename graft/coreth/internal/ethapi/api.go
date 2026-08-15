@@ -42,6 +42,7 @@ import (
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/customtypes"
 	"github.com/ava-labs/avalanchego/graft/evm/firewood"
+	"github.com/ava-labs/avalanchego/graft/evm/qmdb"
 	"github.com/ava-labs/avalanchego/graft/evm/rpc"
 	"github.com/ava-labs/libevm/accounts"
 	"github.com/ava-labs/libevm/accounts/keystore"
@@ -706,6 +707,11 @@ func (s *BlockChainAPI) GetProof(ctx context.Context, address common.Address, st
 	}
 	if _, ok := statedb.Database().TrieDB().Backend().(*firewood.TrieDB); ok {
 		return nil, errors.New("firewood database does not yet support getProof")
+	}
+	if _, ok := statedb.Database().TrieDB().Backend().(*qmdb.TrieDB); ok {
+		// QMDB proves current values with its own (non-MPT) proofs; an
+		// eth_getProof witness cannot be produced.
+		return nil, errors.New("qmdb database does not support getProof")
 	}
 	codeHash := statedb.GetCodeHash(address)
 	storageRoot := statedb.GetStorageRoot(address)

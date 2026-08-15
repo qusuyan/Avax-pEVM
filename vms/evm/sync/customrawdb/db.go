@@ -13,20 +13,23 @@ import (
 // FirewoodScheme is the scheme for the Firewood storage scheme.
 const FirewoodScheme = "firewood"
 
+// QMDBScheme is the scheme for the QMDB storage scheme.
+const QMDBScheme = "qmdb"
+
 // errStateSchemeConflict indicates the provided state scheme conflicts with
 // what is on disk.
 var errStateSchemeConflict = errors.New("state scheme conflict")
 
 // ParseStateScheme parses the state scheme from the provided string.
 func ParseStateScheme(provided string, db ethdb.Database) (string, error) {
-	// Check for custom scheme
-	if provided == FirewoodScheme {
+	// Check for custom schemes
+	if provided == FirewoodScheme || provided == QMDBScheme {
 		if diskScheme := rawdb.ReadStateScheme(db); diskScheme != "" {
 			// Valid scheme on db mismatched
 			return "", errStateSchemeConflict
 		}
 		// If no conflicting scheme is found, is valid.
-		return FirewoodScheme, nil
+		return provided, nil
 	}
 
 	// Check for valid eth scheme

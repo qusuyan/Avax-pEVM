@@ -97,6 +97,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/VictoriaMetrics/fastcache v1.12.1 // indirect
 	github.com/ava-labs/firewood-go-ethhash/ffi v0.1.0
+	github.com/qusuyan/qmdb-ffi v0.0.0-00010101000000-000000000000
 	github.com/ava-labs/simplex v0.0.0-20250919142550-9cdfff10fd19
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.20.0 // indirect
@@ -226,3 +227,5 @@ replace google.golang.org/genproto => google.golang.org/genproto v0.0.0-20240903
 replace github.com/ava-labs/libevm => ../libevm
 
 replace github.com/ava-labs/firewood-go-ethhash/ffi => ../firewood/ffi
+
+replace github.com/qusuyan/qmdb-ffi => ../qmdb-ffi

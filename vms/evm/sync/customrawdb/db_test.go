@@ -30,3 +30,18 @@ func TestParseStateScheme(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, rawdb.HashScheme, scheme)
 }
+
+func TestParseStateSchemeQMDB(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+
+	// Provided QMDB on empty disk -> allowed.
+	scheme, err := ParseStateScheme(QMDBScheme, db)
+	require.NoError(t, err)
+	require.Equal(t, QMDBScheme, scheme)
+
+	// Conflicting on-disk scheme -> rejected.
+	rawdb.WritePersistentStateID(db, 1)
+	scheme, err = ParseStateScheme(QMDBScheme, db)
+	require.ErrorIs(t, err, errStateSchemeConflict)
+	require.Empty(t, scheme)
+}

@@ -14,6 +14,7 @@ require (
 	github.com/gorilla/websocket v1.5.0
 	github.com/holiman/bloomfilter/v2 v2.0.3
 	github.com/holiman/uint256 v1.2.4
+	github.com/qusuyan/qmdb-ffi v0.0.0-00010101000000-000000000000
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/crypto v0.45.0
 	golang.org/x/exp v0.0.0-20241215155358-4a5509556b9e
@@ -101,3 +102,5 @@ require (
 )
 
 replace github.com/ava-labs/avalanchego => ../../
+
+replace github.com/qusuyan/qmdb-ffi => ../../../qmdb-ffi

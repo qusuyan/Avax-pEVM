@@ -99,6 +99,53 @@ EXECUTOR_LABELS = {
 }
 DEFAULT_WARMUP_ROWS = 1000
 
+# Worker-count suffix of a benchmark file stem, e.g. "...-delta-8" -> 8. Used to
+# locate the IBP metadata file for --voluntary-only; intentionally independent
+# of PARALLEL_FILE_RE so files whose executor is not in EXECUTORS (e.g.
+# deterministic-prebuilt) can still be joined to their IBP metadata.
+IBP_WORKERS_RE = re.compile(r"-(\d+)$")
+
+
+# IBP (in-block-parallelism) metadata join, mirroring reexec_repack_analysis.py.
+# reexec_repacked.sh's block_subdir_for_config decides which repacked-block
+# layout -- and therefore which IBP metadata file -- each config replays:
+# deterministic and deterministic-prebuilt replay the cross-worker layout; every
+# other config, including serial, replays sequential-fill. The IBP file's
+# `forced` column records whether each repacked block was emitted voluntarily
+# (forced=0) or cut under duress (forced=1, e.g. the packer ran out of
+# transactions at a batch boundary).
+def ibp_layout_for_stem(file_stem: str) -> str:
+    """'cross-worker' or 'sequential-fill' -- the repacked-block layout the given
+    run replayed, matching block_subdir_for_config in reexec_repacked.sh."""
+    if "deterministic-prebuilt" in file_stem or "deterministic-delta" in file_stem:
+        return "cross-worker"
+    return "sequential-fill"
+
+
+def ibp_path_for(file_stem: str, ibp_dir: Path) -> Path:
+    """Path to the IBP metadata CSV for a run. Serial replays sequential-fill-1."""
+    if file_stem.endswith("+serial"):
+        return ibp_dir / "sequential-fill-1-ibp.csv"
+    match = IBP_WORKERS_RE.search(file_stem)
+    if match is None:
+        raise ValueError(
+            f"cannot determine worker count from {file_stem!r} to locate its IBP metadata"
+        )
+    return ibp_dir / f"{ibp_layout_for_stem(file_stem)}-{match.group(1)}-ibp.csv"
+
+
+def load_ibp_forced(path: Path) -> pd.Series | None:
+    """The `forced` column of an IBP metadata file, positionally indexed by
+    block_index (blocks are logged one-per-row in execution order, from 0).
+    Returns None when the file has no `forced` column (e.g. the sequential-fill
+    IBP files are not always generated with it)."""
+    meta = pd.read_csv(path, usecols=lambda c: c in {"block_index", "forced"})
+    if "forced" not in meta.columns:
+        return None
+    if "block_index" in meta.columns:
+        meta = meta.sort_values("block_index")
+    return meta["forced"].reset_index(drop=True)
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -146,7 +193,28 @@ def parse_args() -> argparse.Namespace:
         default="speedup-cdf",
         help="Plot type to generate when --output-dir is set (default: %(default)s).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--ibp-dir",
+        type=Path,
+        default=None,
+        help="Directory containing the IBP (in-block-parallelism) metadata CSVs "
+        "({cross-worker,sequential-fill}-{workers}-ibp.csv). Consulted by "
+        "--voluntary-only to look up each block's `forced` flag "
+        "(default: <directory>/../ibp).",
+    )
+    parser.add_argument(
+        "--voluntary-only",
+        action="store_true",
+        help="Restrict the whole analysis to blocks the packer emitted "
+        "voluntarily -- i.e. forced=0 in the corresponding IBP metadata file. "
+        "Blocks forced out at a batch boundary (forced=1) are excluded. IBP "
+        "files without a `forced` column are treated as all-voluntary (a note "
+        "is printed).",
+    )
+    args = parser.parse_args()
+    if args.ibp_dir is None:
+        args.ibp_dir = args.directory.parent / "ibp"
+    return args
 
 
 def discover_files(directory: Path, pattern: str, recursive: bool) -> list[Path]:
@@ -157,7 +225,11 @@ def discover_files(directory: Path, pattern: str, recursive: bool) -> list[Path]
     return sorted(path for path in iterator if path.is_file())
 
 
-def read_benchmark(path: Path, warmup_rows: int = DEFAULT_WARMUP_ROWS) -> pd.DataFrame:
+def read_benchmark(
+    path: Path,
+    warmup_rows: int = DEFAULT_WARMUP_ROWS,
+    ibp_dir: Path | None = None,
+) -> pd.DataFrame:
     frame = pd.read_csv(path)
     frame = frame.rename(columns=COLUMN_ALIASES)
     missing = sorted(set(EXPECTED_COLUMNS) - set(frame.columns))
@@ -169,22 +241,63 @@ def read_benchmark(path: Path, warmup_rows: int = DEFAULT_WARMUP_ROWS) -> pd.Dat
             f"{path} has {len(frame)} rows, not enough after skipping {warmup_rows} warmup rows"
         )
 
+    # Row position within the raw file == the IBP block_index (one row per
+    # repacked block, execution order, from 0). Captured before the warmup slice
+    # so it still aligns with the IBP metadata afterwards.
+    frame["ibp_block_index"] = range(len(frame))
+
     frame = frame.iloc[warmup_rows:].reset_index(drop=True)
     for column in OPTIONAL_COLUMNS:
         if column not in frame.columns:
             frame[column] = pd.NA
 
-    frame = frame.loc[:, EXPECTED_COLUMNS + OPTIONAL_COLUMNS].copy()
+    frame = frame.loc[:, EXPECTED_COLUMNS + OPTIONAL_COLUMNS + ["ibp_block_index"]].copy()
     frame["source_file"] = path.name
     frame["file"] = path.stem
     frame["total_runtime_ns"] = (
         frame["exec_time_ns"] + frame["validation_time_ns"] + frame["commit_time_ns"]
     )
+
+    # Join the IBP `forced` flag by block_index so blocks can be split into
+    # voluntarily-emitted (forced=0) vs forced-out (forced=1). Only attempted
+    # when an IBP directory is supplied (i.e. under --voluntary-only); left NA
+    # otherwise so the default analysis is unchanged.
+    if ibp_dir is None:
+        frame["forced"] = pd.NA
+        frame["voluntary"] = pd.NA
+    else:
+        ibp_path = ibp_path_for(path.stem, ibp_dir)
+        if not ibp_path.is_file():
+            raise FileNotFoundError(
+                f"IBP metadata for {path.name} not found at {ibp_path}; "
+                "needed to resolve voluntarily-emitted blocks"
+            )
+        forced = load_ibp_forced(ibp_path)
+        if forced is None:
+            print(
+                f"Note: {ibp_path.name} has no 'forced' column; treating all "
+                f"{path.name} blocks as voluntarily emitted."
+            )
+            frame["forced"] = 0.0
+            frame["voluntary"] = True
+        else:
+            idx = frame["ibp_block_index"]
+            if int(idx.max()) >= len(forced):
+                raise ValueError(
+                    f"{path.name} has block_index up to {int(idx.max())} but "
+                    f"{ibp_path.name} only has {len(forced)} rows"
+                )
+            frame["forced"] = forced.iloc[idx].to_numpy()
+            frame["voluntary"] = frame["forced"] == 0
     return frame
 
 
-def load_benchmarks(files: list[Path], warmup_rows: int = DEFAULT_WARMUP_ROWS) -> pd.DataFrame:
-    frames = [read_benchmark(path, warmup_rows=warmup_rows) for path in files]
+def load_benchmarks(
+    files: list[Path],
+    warmup_rows: int = DEFAULT_WARMUP_ROWS,
+    ibp_dir: Path | None = None,
+) -> pd.DataFrame:
+    frames = [read_benchmark(path, warmup_rows=warmup_rows, ibp_dir=ibp_dir) for path in files]
     return pd.concat(frames, ignore_index=True)
 
 
@@ -1206,8 +1319,47 @@ def main() -> int:
             f"no files matched pattern {args.pattern!r} in directory {args.directory}"
         )
 
-    all_runs = load_benchmarks(files, warmup_rows=args.warmup_rows)
+    all_runs = load_benchmarks(
+        files,
+        warmup_rows=args.warmup_rows,
+        ibp_dir=args.ibp_dir if args.voluntary_only else None,
+    )
     all_runs = filter_to_delta_runs(all_runs)
+
+    # Restrict the whole analysis to voluntarily-emitted blocks (forced=0 in the
+    # IBP metadata). Blocks the packer was forced to cut -- e.g. batch-boundary
+    # tail blocks that ran out of transactions -- are excluded.
+    if args.voluntary_only:
+        if all_runs["voluntary"].isna().all():
+            raise ValueError(
+                "--voluntary-only was set but no IBP `forced` data could be "
+                f"joined (looked under {args.ibp_dir}); cannot resolve "
+                "voluntarily-emitted blocks."
+            )
+        mask = all_runs["voluntary"].fillna(False).astype(bool)
+        total = len(all_runs)
+        filtered = all_runs.loc[mask]
+        # A run whose blocks are ALL force-emitted would vanish from the
+        # analysis entirely; fall back to its first block (rows are in
+        # execution order) so the run still appears, and say so.
+        empty_files = sorted(set(all_runs["file"]) - set(filtered["file"]))
+        if empty_files:
+            print(
+                "WARNING: no voluntarily-emitted blocks in "
+                f"{', '.join(empty_files)}; including each run's first block "
+                "instead."
+            )
+            firsts = (
+                all_runs[all_runs["file"].isin(empty_files)]
+                .groupby("file", sort=False)
+                .head(1)
+            )
+            filtered = pd.concat([filtered, firsts])
+        all_runs = filtered.reset_index(drop=True)
+        print(
+            f"Voluntary-only: dropped {total - len(all_runs)} of {total} blocks "
+            "that were force-emitted (forced=1)."
+        )
     summary = sort_summary(build_summary(all_runs), args.sort_by)
     comparison = build_comparison(summary)
     if args.output_dir is not None:

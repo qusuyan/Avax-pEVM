@@ -2,17 +2,22 @@
 """Sweep-plot analysis for the repack microbenchmark CSV (repack_zipf_sweep.csv,
 produced by parse_repack_sweep.py from BenchmarkRepackEndToEndMicrobench output).
 
-It renders three sweeps x two comparison sets x nine metrics = 54 plots:
+It renders four sweeps x two comparison sets x the metrics below:
 
 Sweeps
-  workers_sweep_zipf1.25 : x = worker count {1,2,4,6,8}, zipf fixed at 1.25
-  workers_sweep_zipf1.5  : x = worker count {1,2,4,6,8}, zipf fixed at 1.5
-  zipf_sweep_w8          : x = zipf {0..2.0},            workers fixed at 8
+  workers_sweep_zipf1.0  : x = worker count {1..16}, zipf fixed at 1.0
+  workers_sweep_zipf1.25 : x = worker count {1..16}, zipf fixed at 1.25
+  workers_sweep_zipf1.5  : x = worker count {1..16}, zipf fixed at 1.5
+  zipf_sweep_w8          : x = zipf {0..2.0},        workers fixed at 8
+  zipf_sweep_w16         : x = zipf {0..2.0},        workers fixed at 16
+(A sweep position with no CSV row is simply skipped, so a partially populated
+grid renders with the points it has.)
 
-Comparison sets (which packing each executor is drawn from)
-  setA_best_packing     : serial / sequential-validate / block-stm on seqfill,
-                          deterministic / deterministic-prebuilt on cw_fillsender
-  setB_all_cwfillsender : all five executors on cw_fillsender
+Comparison sets: serial / sequential-validate / block-stm are always drawn from
+seqfill; the deterministic executors (deterministic, deterministic-prebuilt,
+deterministic-block-stm) are drawn from one per-worker packing per set
+  setA_det_cwlazyopen : deterministic executors on cwlazyopen
+  setB_det_cwfoldwaw  : deterministic executors on cwfoldwaw
 
 Metrics (one plot each)
   txnsPerSecExec, MgasPerSecExec, cpuUtilPct,
@@ -92,6 +97,7 @@ EXECUTOR_ORDER = [
     "block-stm",
     "deterministic",
     "deterministic-prebuilt",
+    "deterministic-block-stm",
 ]
 
 # Legend display name per executor (defaults to the executor key). sequential-validate
@@ -102,50 +108,76 @@ EXECUTOR_LABELS = {
     "block-stm": "RapidLane",
     "deterministic": "Deterministic",
     "deterministic-prebuilt": "Deterministic (Prebuilt)",
+    "deterministic-block-stm": "Deterministic (RapidLane)",
 }
 
-# (line color, marker) per executor, kept identical across every plot.
+# (line color, marker) per executor, kept identical across every plot (and in sync
+# with EXECUTOR_COLORS/EXECUTOR_MARKERS in reexec_repack_analysis.py).
 EXECUTOR_STYLE = {
     "serial": ("#444444", "o"),
     "sequential-validate": ("#1f77b4", "s"),
     "block-stm": ("#2ca02c", "^"),
     "deterministic": ("#ff7f0e", "D"),
     "deterministic-prebuilt": ("#d62728", "v"),
+    "deterministic-block-stm": ("#9467bd", "X"),
 }
 
-# Each set maps executor -> the packing policy it is drawn from.
+# Each set maps executor -> the packing policy it is drawn from. serial /
+# sequential-validate / block-stm always replay seqfill blocks; the two sets
+# differ only in which per-worker packing the deterministic executors use.
 SETS = {
-    "setA_best_packing": {
+    "setA_det_cwlazyopen": {
         "serial": "seqfill",
         "sequential-validate": "seqfill",
         "block-stm": "seqfill",
-        "deterministic": "cwfillsender",
-        "deterministic-prebuilt": "cwfillsender",
+        "deterministic": "cwlazyopen",
+        "deterministic-prebuilt": "cwlazyopen",
+        "deterministic-block-stm": "cwlazyopen",
     },
-    "setB_all_cwfillsender": {e: "cwfillsender" for e in EXECUTOR_ORDER},
+    "setB_det_cwfoldwaw": {
+        "serial": "seqfill",
+        "sequential-validate": "seqfill",
+        "block-stm": "seqfill",
+        "deterministic": "cwfoldwaw",
+        "deterministic-prebuilt": "cwfoldwaw",
+        "deterministic-block-stm": "cwfoldwaw",
+    },
 }
 SET_TITLE = {
-    "setA_best_packing": "best-packing mix (seqfill: serial/seq-val/block-stm; cw: deterministic[-prebuilt])",
-    "setB_all_cwfillsender": "all executors on cw_fillsender",
+    "setA_det_cwlazyopen": "seqfill: serial/seq-val/block-stm; cwlazyopen: deterministic[-prebuilt]",
+    "setB_det_cwfoldwaw": "seqfill: serial/seq-val/block-stm; cwfoldwaw: deterministic[-prebuilt]",
 }
 
 # axis: which column varies; fix: (column, value) held constant.
+WORKER_XVALS = [1, 2, 4, 6, 8, 10, 12, 14, 16]
 SWEEPS = {
+    "workers_sweep_zipf1.0": {
+        "axis": "workers",
+        "fix": ("zipf", 1.0),
+        "xvals": WORKER_XVALS,
+        "xlabel": "Workers",
+    },
     "workers_sweep_zipf1.25": {
         "axis": "workers",
         "fix": ("zipf", 1.25),
-        "xvals": [1, 2, 4, 6, 8],
-        "xlabel": "worker count",
+        "xvals": WORKER_XVALS,
+        "xlabel": "Workers",
     },
     "workers_sweep_zipf1.5": {
         "axis": "workers",
         "fix": ("zipf", 1.5),
-        "xvals": [1, 2, 4, 6, 8],
-        "xlabel": "worker count",
+        "xvals": WORKER_XVALS,
+        "xlabel": "Workers",
     },
     "zipf_sweep_w8": {
         "axis": "zipf",
         "fix": ("workers", 8),
+        "xvals": [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
+        "xlabel": "Zipf",
+    },
+    "zipf_sweep_w16": {
+        "axis": "zipf",
+        "fix": ("workers", 16),
         "xvals": [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0],
         "xlabel": "Zipf",
     },
@@ -182,15 +214,28 @@ METRIC_SCALE = {"txnsPerSecExec": 1e-3, "reexec": 1e-3}
 # IBP is a property of the packed block (i.e. the packing policy), not the executor: a
 # block built with a given packing has the same IBP regardless of which executor runs it.
 # So IBP plots show one line per *packing* used in the set, labeled by its block-building
-# mechanism. Each packing borrows a fixed representative executor's color/marker so the
-# lines stay consistent across sets. A set that never uses a packing (e.g. cwfillsender
+# mechanism. Each packing renders in its own fixed (color, marker) from PACKING_STYLE,
+# deliberately DISJOINT from EXECUTOR_STYLE so a packing-policy line can never be
+# mistaken for an executor line. A set that never uses a packing (e.g. cwfoldwaw
 # everywhere) simply omits that line rather than mislabeling another packing's data.
 IBP_KEYS = {"ibpAvg", "ibpGasAvg", "ibpTimeAvg"}
 IBP_PACKINGS = [
-    # (packing, representative executor for style, legend label)
+    # (packing, representative executor for data lookup, legend label). The two
+    # per-worker packings share one label and style: only one of them appears in
+    # any given set, and either way the line is "the per-worker policy" of that
+    # set (the set name in the output path says which).
     ("seqfill", "sequential-validate", "Block-level Gas Limit"),
-    ("cwfillsender", "deterministic", "Per-worker Gas Limit"),
+    ("cwlazyopen", "deterministic-prebuilt", "Per-worker Gas Limit"),
+    ("cwfoldwaw", "deterministic-prebuilt", "Per-worker Gas Limit"),
 ]
+# (line color, marker) per packing policy, kept in sync with POLICY_STYLE in
+# repack_ibp_analysis.py so a policy reads the same across the synthetic-sweep and
+# production-trace IBP figures.
+PACKING_STYLE = {
+    "seqfill": ("tab:cyan", "X"),       # Block-level Gas Limit
+    "cwlazyopen": ("tab:brown", "p"),   # Per-worker Gas Limit (cw-lazyopen)
+    "cwfoldwaw": ("tab:brown", "p"),    # Per-worker Gas Limit (cw-foldwaw)
+}
 # Metrics that are a property of the packed block (not the executor), so plotted as one
 # line per packing via IBP_PACKINGS. IBP_KEYS additionally get the IBP axis styling
 # (log/0-4 range, "# workers" reference line); avgTxnsPerBlock uses a normal linear axis.
@@ -284,9 +329,11 @@ def _executor_lines(rows, sweep, mix, col, scale):
 
 
 def _packing_lines(rows, sweep, mix, col, scale):
-    """[(rep_executor, packing, xs, ys, label)] for a per-packing metric (IBP,
-    txsPerBlock): one line per packing used in the set, styled by a representative
-    executor (see IBP_PACKINGS)."""
+    """[(packing, packing, xs, ys, label)] for a per-packing metric (IBP,
+    txsPerBlock): one line per packing used in the set. The data is read via the
+    packing's representative executor (see IBP_PACKINGS), but the line is styled by
+    the packing itself (PACKING_STYLE) so packing lines never look like executor
+    lines."""
     used = {mix[e] for e in EXECUTOR_ORDER}
     plotted = []
     for packing, rep, label in IBP_PACKINGS:
@@ -296,7 +343,7 @@ def _packing_lines(rows, sweep, mix, col, scale):
         if xs:
             if scale != 1.0:
                 ys = [y * scale for y in ys]
-            plotted.append((rep, packing, xs, ys, label))
+            plotted.append((packing, packing, xs, ys, label))
     return plotted
 
 
@@ -310,11 +357,15 @@ def _packing_lines(rows, sweep, mix, col, scale):
 # "plot these series" step; everything tunable (limits, scale, ticks) is inline.
 
 
-def _line(ax, plotted):
+def _line(ax, plotted, styles=None):
     """Plot each collected series: a marked line per executor/packing, with serial
-    (if present) drawn as a markerless horizontal dashed reference."""
+    (if present) drawn as a markerless horizontal dashed reference. ``styles`` maps
+    the series key to (color, marker); defaults to EXECUTOR_STYLE (per-packing
+    metrics pass PACKING_STYLE instead)."""
+    if styles is None:
+        styles = EXECUTOR_STYLE
     for e, pk, xs, ys, label in plotted:
-        color, marker = EXECUTOR_STYLE[e]
+        color, marker = styles[e]
         if e == "serial":
             ax.axhline(sum(ys) / len(ys), color=color, linestyle="--",
                        linewidth=1.8, label=label)
@@ -327,29 +378,28 @@ def _ibp_worker_refline(ax, sweep):
     """The '# workers' reference line for IBP plots (diagonal on the worker sweep,
     horizontal on the zipf sweep): IBP above it is parallelism workers can't exploit."""
     if sweep["axis"] == "workers":
-        ax.plot(sweep["xvals"], sweep["xvals"], color="#888888", linestyle=":",
+        ax.plot(sweep["xvals"], sweep["xvals"], color="#888888", linestyle="--",
                 linewidth=1.5, label="# workers")
     else:
-        ax.axhline(sweep["fix"][1], color="#888888", linestyle=":",
+        ax.axhline(sweep["fix"][1], color="#888888", linestyle="--",
                    linewidth=1.5, label="# workers")
 
 
 def draw_txns_per_sec(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(2.5, 1))
     _line(ax, plotted)
-    ax.set_xlabel(sweep["xlabel"])
-    ax.set_ylabel(ylabel)
+    ax.set_xlabel(sweep["xlabel"], labelpad=0)
+    ax.set_ylabel("Tput (ktps)", labelpad=0)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
-    ax.legend(fontsize=7)
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
 
 def draw_mgas_per_sec(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
     _line(ax, plotted)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
@@ -363,21 +413,20 @@ def draw_mgas_per_sec(plotted, sweep, ylabel, out_path):
 
 
 def draw_reexec(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(2.5, 1))
     _line(ax, plotted)
-    ax.set_xlabel(sweep["xlabel"])
-    ax.set_ylabel(ylabel)
+    ax.set_xlabel(sweep["xlabel"], labelpad=0)
+    ax.set_ylabel("Count (×10³)", labelpad=0)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
-    ax.legend(fontsize=7)
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
 
 def draw_cpu_util(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
     _line(ax, plotted)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
@@ -391,7 +440,7 @@ def draw_cpu_util(plotted, sweep, ylabel, out_path):
 
 
 def draw_disk_mbs(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
     _line(ax, plotted)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
@@ -405,7 +454,7 @@ def draw_disk_mbs(plotted, sweep, ylabel, out_path):
 
 
 def draw_disk_iops(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
     _line(ax, plotted)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
@@ -419,8 +468,8 @@ def draw_disk_iops(plotted, sweep, ylabel, out_path):
 
 
 def draw_txs_per_block(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
-    _line(ax, plotted)
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
+    _line(ax, plotted, styles=PACKING_STYLE)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
     if sweep["axis"] == "workers":
@@ -433,14 +482,17 @@ def draw_txs_per_block(plotted, sweep, ylabel, out_path):
 
 
 def draw_ibp_avg(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
-    _line(ax, plotted)
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
+    _line(ax, plotted, styles=PACKING_STYLE)
     _ibp_worker_refline(ax, sweep)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
-        ax.set_ylim(0, 4)
+        # Zoom to the data (plus the # workers refline): IBP spans ~2 at high
+        # zipf to hundreds at zipf 0, so a fixed range fits neither.
+        data_max = max(max(ys) for _, _, _, ys, _ in plotted)
+        ax.set_ylim(0, 1.1 * max(data_max, max(sweep["xvals"])))
     else:
         ax.set_yscale("log")  # zipf sweep spans a wide IBP range
     ax.legend(fontsize=7)
@@ -450,31 +502,33 @@ def draw_ibp_avg(plotted, sweep, ylabel, out_path):
 
 
 def draw_ibp_gas_avg(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
-    _line(ax, plotted)
+    fig, ax = plt.subplots(figsize=(2.5, 1))
+    _line(ax, plotted, styles=PACKING_STYLE)
     _ibp_worker_refline(ax, sweep)
-    ax.set_xlabel(sweep["xlabel"])
-    ax.set_ylabel(ylabel)
+    ax.set_xlabel(sweep["xlabel"], labelpad=0)
+    ax.set_ylabel("IBP", labelpad=-0.5)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
-        ax.set_ylim(0, 10)  # gas-weighted IBP runs higher than the unweighted one
+        ax.set_ylim(bottom=0)  # gas-weighted IBP runs higher than the unweighted one
+        plt.subplots_adjust(left=0.12, right=0.99, top=0.99, bottom=0.27)
     else:
         ax.set_yscale("log")
-    ax.legend(fontsize=7)
-    fig.tight_layout()
+        plt.subplots_adjust(left=0.15, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
 
 def draw_ibp_time_avg(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(3.5, 2))
-    _line(ax, plotted)
+    fig, ax = plt.subplots(figsize=(4.5, 2.3))
+    _line(ax, plotted, styles=PACKING_STYLE)
     _ibp_worker_refline(ax, sweep)
     ax.set_xlabel(sweep["xlabel"])
     ax.set_ylabel(ylabel)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
-        ax.set_ylim(0, 4)
+        # Zoom to the data (plus the # workers refline); see draw_ibp_avg.
+        data_max = max(max(ys) for _, _, _, ys, _ in plotted)
+        ax.set_ylim(0, 1.1 * max(data_max, max(sweep["xvals"])))
     else:
         ax.set_yscale("log")
     ax.legend(fontsize=7)

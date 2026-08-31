@@ -22,10 +22,13 @@ Each row is one block. It renders these overhead figures into <datadir>/overhead
         omitted.
   3. worker_time_breakdown
         Per-block worker time split into {txn exec, read-set validate, write-set
-        commit, re-execution, spin-wait, other}, stacked so the segments sum to
-        worker_run_time_ns ("other" = worker_run_time - sum of the five named
-        parts). Restricted to deterministic and deterministic-prebuilt (the
-        executors whose logs carry the full worker-timing schema).
+        commit, re-execution, scheduler, idle}, stacked so the segments sum to
+        exec_time_ns * workers ("scheduler" = worker_run_time - sum of the four
+        named parts, i.e. recorded spin-wait plus uninstrumented scheduling;
+        "idle" = exec_time * workers - worker_run_time, i.e. worker capacity
+        never used). The y-axis is cut off just above the tallest busy stack;
+        clipped bars carry their true total at the top. Covers
+        BREAKDOWN_EXECUTORS at the BREAKDOWN_WORKER_COUNTS subset of counts.
   4. throughput_vs_workers
         Aggregate execution throughput (total txns / total exec_time over the run)
         vs worker count (one line per executor; serial drawn as a worker-independent
@@ -59,18 +62,27 @@ import os
 import re
 import sys
 
-WORKER_COUNTS = [1, 2, 4, 6, 8]
+# Fallback worker counts; main() replaces this with the counts actually present
+# in the data dir, so figures extend automatically as experiments grow.
+WORKER_COUNTS = [1, 2, 4, 6, 8, 10, 12, 14, 16]
 
 # Executor plotting order. Labels/colors are kept in sync with
 # reexec_repack_analysis.py and repack_sweep_analysis.py so an executor reads and
 # renders the same across every figure.
-EXECUTORS = ["sequential-validate", "block-stm", "deterministic", "deterministic-prebuilt"]
+EXECUTORS = [
+    "sequential-validate",
+    "block-stm",
+    "deterministic",
+    "deterministic-block-stm",
+    "deterministic-prebuilt",
+]
 EXECUTOR_LABELS = {
     "serial": "Serial",
     "sequential-validate": "OCC",
     "block-stm": "RapidLane",
-    "deterministic": "Deterministic",
-    "deterministic-prebuilt": "Deterministic (Prebuilt)",
+    "deterministic": "Det-OCC",
+    "deterministic-block-stm": "Det-BlockSTM",
+    "deterministic-prebuilt": "Det-Prebuilt",
 }
 EXECUTOR_COLORS = {
     "serial": "#444444",
@@ -78,36 +90,68 @@ EXECUTOR_COLORS = {
     "block-stm": "#2ca02c",
     "deterministic": "#ff7f0e",
     "deterministic-prebuilt": "#d62728",
+    "deterministic-block-stm": "#9467bd",
 }
 # Per-executor marker, matching EXECUTOR_STYLE in repack_sweep_analysis.py.
+# deterministic-block-stm takes the next unused slot ("X"), as in
+# EXECUTOR_MARKERS in reexec_repack_analysis.py.
 EXECUTOR_MARKER = {
     "serial": "o",
     "sequential-validate": "s",
     "block-stm": "^",
     "deterministic": "D",
     "deterministic-prebuilt": "v",
+    "deterministic-block-stm": "X",
 }
 
 # Worker-time breakdown is only meaningful for the executors whose logs carry the
-# full worker-timing schema (worker_run_time_ns / worker_spin_wait_time_ns).
-BREAKDOWN_EXECUTORS = ["deterministic", "deterministic-prebuilt"]
-# (column, label); "other" (worker_run - sum) is appended at render time. Order is
+# full worker-timing schema (worker_run_time_ns). sequential-validate and
+# block-stm are included for comparison: they don't instrument per-worker
+# read-set validation (validation happens at block level), so that segment
+# renders as zero and the cost lands in "Scheduler".
+BREAKDOWN_EXECUTORS = [
+    "sequential-validate",
+    "block-stm",
+    "deterministic",
+    "deterministic-block-stm",
+    "deterministic-prebuilt",
+]
+# The breakdown figure plots this subset of worker counts (those present in the
+# data); the other figures use every count found.
+BREAKDOWN_WORKER_COUNTS = [4, 8, 12, 16]
+# Compact group labels for the breakdown figure only: five groups share one
+# column-width figure, so the full EXECUTOR_LABELS collide.
+BREAKDOWN_GROUP_LABELS = {
+    "sequential-validate": "OCC",
+    "block-stm": "RapidLane",
+    "deterministic": "Det-OCC",
+    "deterministic-block-stm": "Det-BlockSTM",
+    "deterministic-prebuilt": "Det-Prebuilt",
+}
+# (column, label); "scheduler" and "idle" are appended at render time. Order is
 # bottom-to-top stacking order.
 BREAKDOWN = [
-    ("first_execution_time_ns", "Txn exec"),
-    ("readset_validation_time_ns", "Read-set validate"),
-    ("write_set_commit_time_ns", "Write-set commit"),
-    ("reexecution_time_ns", "Re-execution"),
-    ("worker_spin_wait_time_ns", "Spin-wait"),
+    ("first_execution_time_ns", "Execution Tasks"),
+    ("readset_validation_time_ns", "Read-set Validate"),
+    ("write_set_commit_time_ns", "Write-set Commit"),
+    ("reexecution_time_ns", "Reexecution"),
 ]
-BREAKDOWN_OTHER = "Other"
+# Scheduler time: worker_run_time - the named parts above, i.e. everything the
+# workers ran that isn't transaction work — recorded spin-wait plus whatever the
+# executor didn't instrument (block-stm's spin-waiting in particular).
+BREAKDOWN_SCHEDULER = "Scheduler"
+# Idle worker capacity: the block ran for exec_time_ns with `workers` workers
+# available, so exec_time_ns * workers - worker_run_time_ns is time workers
+# spent not running at all (as opposed to spinning). Stacked on top, taking the
+# total bar height to exec_time * workers.
+BREAKDOWN_IDLE = "Idle"
 BREAKDOWN_COLORS = {
-    "Txn exec": "#4c78a8",
-    "Read-set validate": "#72b7b2",
-    "Write-set commit": "#54a24b",
-    "Re-execution": "#eeca3b",
-    "Spin-wait": "#e45756",
-    "Other": "#b0b0b0",
+    "Execution Tasks": "#4c78a8",
+    "Read-set Validate": "#72b7b2",
+    "Write-set Commit": "#54a24b",
+    "Reexecution": "#eeca3b",
+    "Scheduler": "#e45756",
+    "Idle": "#b0b0b0",
 }
 
 # Columns the aggregator needs (sum-of-column / count = per-block mean).
@@ -160,12 +204,13 @@ def ibp_path_for(executor, workers, ibp_dir):
     """Path to the cross-worker IBP metadata CSV for a config. Serial has no worker
     count of its own, so it joins to the 1-worker cross-worker build."""
     w = 1 if executor == "serial" else workers
-    return os.path.join(ibp_dir, f"cross-worker-{w}-ibp.csv")
+    return os.path.join(ibp_dir, f"cw-lazyopen75-{w}-ibp.csv")
 
 
 def load_ibp_forced(path):
     """The `forced` column of an IBP metadata CSV as a list of floats indexed by
-    block_index (blocks are logged one-per-row in execution order, from 0)."""
+    block_index (blocks are logged one-per-row in execution order, from 0), or
+    None if the file carries no `forced` column."""
     with open(path, newline="") as fh:
         reader = csv.reader(fh)
         try:
@@ -174,7 +219,7 @@ def load_ibp_forced(path):
             raise ValueError(f"{path} is empty")
         idx = {name: i for i, name in enumerate(header)}
         if "forced" not in idx:
-            raise ValueError(f"{path} has no 'forced' column")
+            return None
         fi, bi = idx["forced"], idx.get("block_index")
         rows = []
         for row in reader:
@@ -196,7 +241,10 @@ def load_file(path, warmup, forced=None):
 
     When `forced` (an IBP `forced` array indexed by block_index) is supplied, only
     voluntarily-emitted blocks (forced=0) are counted; force-emitted blocks
-    (forced=1) are skipped -- this is how --voluntary-only restricts the aggregates."""
+    (forced=1) are skipped -- this is how --voluntary-only restricts the aggregates.
+    If that filter would leave no blocks at all, the file's first (post-warmup)
+    block is counted instead, with a warning, so the config still appears in the
+    voluntary figures."""
     sums = {c: 0.0 for c in SUM_COLS}
     n = 0
     tput = []
@@ -212,16 +260,8 @@ def load_file(path, warmup, forced=None):
         # Row position within the file == the IBP block_index (one row per repacked
         # block, execution order, from 0). enumerate counts every data row, so it
         # stays aligned across warmup/malformed rows we skip below.
-        for row_no, row in enumerate(reader):
-            if row_no < warmup or len(row) < len(header):
-                continue
-            if forced is not None:
-                if row_no >= len(forced):
-                    raise ValueError(
-                        f"{os.path.basename(path)} has block_index {row_no} but its "
-                        f"IBP metadata only has {len(forced)} rows")
-                if forced[row_no] != 0:
-                    continue
+        def accumulate(row):
+            nonlocal n
             for c in present:
                 v = _f(row[idx[c]])
                 if v is not None:
@@ -231,6 +271,27 @@ def load_file(path, warmup, forced=None):
                 t, e = _f(row[ti]), _f(row[ei])
                 if t is not None and e is not None and e > 0:
                     tput.append(t / (e / NS_PER_S))
+
+        first_row = None
+        for row_no, row in enumerate(reader):
+            if row_no < warmup or len(row) < len(header):
+                continue
+            if first_row is None:
+                first_row = row
+            if forced is not None:
+                if row_no >= len(forced):
+                    raise ValueError(
+                        f"{os.path.basename(path)} has block_index {row_no} but its "
+                        f"IBP metadata only has {len(forced)} rows")
+                if forced[row_no] != 0:
+                    continue
+            accumulate(row)
+    if n == 0 and forced is not None and first_row is not None:
+        # Every block was force-emitted; keep the file's first block so the
+        # config still appears in the voluntary figures.
+        warn(f"no voluntarily-emitted blocks in {os.path.basename(path)}; "
+             "including its first block in the voluntary figures instead.")
+        accumulate(first_row)
     if n == 0:
         return None
     means = {c: (sums[c] / n if c in present else None) for c in SUM_COLS}
@@ -259,6 +320,9 @@ def discover(datadir, warmup, ibp_dir=None):
                     f"IBP metadata for {fname} not found at {ibp_path}; needed by "
                     "--voluntary-only to resolve voluntarily-emitted blocks")
             forced = load_ibp_forced(ibp_path)
+            if forced is None:
+                print(f"Note: {os.path.basename(ibp_path)} has no 'forced' column; "
+                      f"treating all {fname} blocks as voluntarily emitted.")
         loaded = load_file(os.path.join(datadir, fname), warmup, forced)
         if loaded is None:
             continue
@@ -357,13 +421,13 @@ def disk_iops(m):
 
 
 def fig_resource_cpu(agg, outdir, fmt, dry):
-    series, serial_v = _collect(agg, lambda m: m.get("cpu_utilization_percent"))
+    series, serial_v = _collect(agg, lambda m: m.get("cpu_utilization_percent") / 100)
     if not series and serial_v is None:
         return []
     if dry:
         return _dump("resource_cpu", series, serial_v)
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
@@ -374,11 +438,10 @@ def fig_resource_cpu(agg, outdir, fmt, dry):
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
                    linewidth=1.8, label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
-    ax.set_xlabel("Number of Workers", labelpad=0)
-    ax.set_ylabel("CPU Utilization (%)")
-    ax.set_ylim(bottom=0, top=700)
-    ax.legend()
-    fig.tight_layout()
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("CPU (×100%)", labelpad=0)
+    ax.set_ylim(bottom=0, top=11)
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     p = save(fig, outdir, "resource_cpu", fmt)
     plt.close(fig)
     return [p]
@@ -391,7 +454,7 @@ def fig_resource_disk_mbs(agg, outdir, fmt, dry):
     if dry:
         return _dump("resource_disk_mbs", series, serial_v)
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
@@ -402,11 +465,10 @@ def fig_resource_disk_mbs(agg, outdir, fmt, dry):
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
                    linewidth=1.8, label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
-    ax.set_xlabel("Number of Workers", labelpad=0)
-    ax.set_ylabel("Disk Bandwidth (MB/s)")
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Disk (MB/s)", labelpad=0)
     ax.set_ylim(bottom=0)
-    ax.legend()
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.15, right=0.99, top=0.99, bottom=0.27)
     p = save(fig, outdir, "resource_disk_mbs", fmt)
     plt.close(fig)
     return [p]
@@ -419,7 +481,7 @@ def fig_resource_disk_iops(agg, outdir, fmt, dry):
     if dry:
         return _dump("resource_disk_iops", series, serial_v)
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
@@ -430,11 +492,10 @@ def fig_resource_disk_iops(agg, outdir, fmt, dry):
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
                    linewidth=1.8, label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
-    ax.set_xlabel("Number of Workers", labelpad=0)
-    ax.set_ylabel("Disk IOPS (k op/s)")
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Disk (k IO/s)", labelpad=0)
     ax.set_ylim(bottom=0)
-    ax.legend()
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     p = save(fig, outdir, "resource_disk_iops", fmt)
     plt.close(fig)
     return [p]
@@ -460,7 +521,7 @@ def fig_first_exec_time(agg, outdir, fmt, dry):
     if dry:
         return _dump("first_exec_time", series, serial_v)
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
@@ -471,11 +532,11 @@ def fig_first_exec_time(agg, outdir, fmt, dry):
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
                    linewidth=1.8, label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
-    ax.set_xlabel("Number of Workers", labelpad=0)
-    ax.set_ylabel("Txn Exec Time (us)", labelpad=1)
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Exec Task (μs)", labelpad=1, loc='top')
     ax.set_ylim(bottom=0)
-    ax.legend()
-    fig.tight_layout()
+    ax.tick_params(axis='y', pad=1, labelrotation=90, labelrotation_mode='ytick')
+    plt.subplots_adjust(left=0.15, right=0.99, top=0.99, bottom=0.27)
     p = save(fig, outdir, "first_exec_time", fmt)
     plt.close(fig)
     return [p]
@@ -491,8 +552,8 @@ def reexec_speedup(m):
     return first / re
 
 
-def reexec_first_exec_us_per_tx(m):
-    """Average first-execution time (us) of the transactions that get re-executed:
+def reexec_first_exec_ms_per_tx(m):
+    """Average first-execution time (ms) of the transactions that get re-executed:
     reexecution_first_execution_time_ns / `reexecuted_txns`.
 
     The denominator is `reexecuted_txns` (DISTINCT txns re-executed) and not
@@ -505,7 +566,7 @@ def reexec_first_exec_us_per_tx(m):
     first, cnt = m.get("reexecution_first_execution_time_ns"), m.get("reexecuted_txns")
     if first is None or cnt is None or cnt <= 0:
         return None
-    return first / cnt / 1e3  # ns/distinct reexec'd txn -> us
+    return first / cnt / 1e6  # ns/distinct reexec'd txn -> ms
 
 
 def fig_reexec_speedup(agg, outdir, fmt, dry):
@@ -515,7 +576,7 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
     # Companion bars: mean first-exec time of the re-executed txns (right y-axis),
     # for every executor that re-executes. Now that the per-txn average divides by
     # the distinct-txn count (reexec_first_exec_us_per_tx), block-stm is included too.
-    bar_series, _ = _collect(agg, reexec_first_exec_us_per_tx, include_serial=False)
+    bar_series, _ = _collect(agg, reexec_first_exec_ms_per_tx, include_serial=False)
     if not series:
         return []
     if dry:
@@ -523,7 +584,8 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
         return _dump("reexec_reexecuted_txn_exec_us", bar_series, None)
     plt = _plt()
     from matplotlib.patches import Patch
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    from matplotlib.lines import Line2D
+    fig, ax = plt.subplots(figsize=(2.5, 1))
 
     # Secondary axis carries the bars. Draw it *underneath* the speedup lines:
     # give the line axis a higher z-order and hide its (opaque) background patch so
@@ -542,16 +604,14 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
     # deterministic re-execute many cheap ones (~0.7ms), spanning >1 order of
     # magnitude, so the bar axis is log-scaled. Anchor bars at a power-of-10 floor
     # just below the smallest value so each spans a visible, non-negative height.
-    all_vals = [y for ex in bar_execs for y in bar_series[ex][1]]
-    floor = 10 ** (math.ceil(math.log10(min(all_vals))) - 1) if all_vals else 1.0
-    ax2.set_yscale("log")
     for j, ex in enumerate(bar_execs):
         xs, ys = bar_series[ex]
         offs = (j - (n - 1) / 2) * bw
-        ax2.bar([x + offs for x in xs], [y - floor for y in ys], bw, bottom=floor,
+        ax2.bar([x + offs for x in xs], ys, bw,
                 color=EXECUTOR_COLORS[ex], alpha=0.5, edgecolor="none", zorder=1)
-    ax2.set_ylabel("Reexec'd Txn Exec Time (us)", labelpad=1)
-    ax2.set_ylim(bottom=floor)
+    ax2.set_ylabel("Exec Task (ms)", labelpad=1, loc='top')
+    ax2.set_ylim(bottom=0, top=1.12)
+    ax2.set_yticks([0,1])
 
     for ex in EXECUTORS:
         if ex not in series:
@@ -560,22 +620,23 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
                 linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
     ax.set_xticks(WORKER_COUNTS)
-    ax.set_xlabel("Number of Workers", labelpad=0)
-    ax.set_ylabel("Reexec Speedup (x)")
-    ax.set_ylim(bottom=0)
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Speedup (x)", labelpad=0)
+    ax.set_ylim(bottom=0, top=2.5)
     # Lines are per-executor; the faint bar shares each executor's color, so one
     # neutral proxy explains the bars rather than doubling every legend entry.
-    handles, labels = ax.get_legend_handles_labels()
-    handles.append(Patch(facecolor="#888888", alpha=0.5, edgecolor="none"))
-    labels.append("Reexec'd txn exec")
-    ax.legend(handles, labels)
-    fig.tight_layout()
+    handles = [
+        Line2D([], [], color="black", linewidth=1.8, label="Speedup"),
+        Patch(facecolor="black", alpha=0.5, edgecolor="none", label="Exec Task")
+    ]
+    ax.legend(handles=handles, ncols=2, loc=(0.02,0.75), columnspacing=0.8, handlelength=0.8, handletextpad=0.3)
+    plt.subplots_adjust(left=0.1, right=0.90, top=0.99, bottom=0.27)
     p = save(fig, outdir, "reexec_speedup", fmt)
     plt.close(fig)
     return [p]
 
 
-# --- figure 3: worker time breakdown (deterministic + prebuilt) --------------
+# --- figure 3: worker time breakdown (OCC + block-stm + deterministic family)
 
 
 def grouped_positions(n_groups, n_per_group, width=0.8):
@@ -584,13 +645,14 @@ def grouped_positions(n_groups, n_per_group, width=0.8):
 
 
 def fig_worker_breakdown(agg, outdir, fmt, dry):
-    required = [col for col, _ in BREAKDOWN] + ["worker_run_time_ns"]
-    labels = [lab for _, lab in BREAKDOWN] + [BREAKDOWN_OTHER]
+    required = [col for col, _ in BREAKDOWN] + ["worker_run_time_ns", "exec_time_ns"]
+    labels = [lab for _, lab in BREAKDOWN] + [BREAKDOWN_SCHEDULER, BREAKDOWN_IDLE]
+    wcs = [w for w in WORKER_COUNTS if w in BREAKDOWN_WORKER_COUNTS]
     skipped = []
     data = {}
     for ex in BREAKDOWN_EXECUTORS:
         rows = []
-        for w in WORKER_COUNTS:
+        for w in wcs:
             m = agg.get((ex, w))
             if m is None:
                 continue
@@ -599,12 +661,17 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
                 continue
             parts = {lab: m[col] for col, lab in BREAKDOWN}
             run = m["worker_run_time_ns"]
-            other = run - sum(parts.values())
-            if other < -1e-6 * max(run, 1):
+            scheduler = run - sum(parts.values())
+            if scheduler < -1e-6 * max(run, 1):
                 warn(f"worker_time_breakdown: {ex}/w{w} named parts exceed worker_run_time "
-                     f"by {-other / NS_PER_MS:.1f}ms; 'other' clamped to 0.")
-            parts[BREAKDOWN_OTHER] = max(0.0, other)
-            rows.append((w, {lab: parts[lab] / NS_PER_MS for lab in labels}))
+                     f"by {-scheduler / NS_PER_MS:.1f}ms; 'scheduler' clamped to 0.")
+            parts[BREAKDOWN_SCHEDULER] = max(0.0, scheduler)
+            idle = m["exec_time_ns"] * w - run
+            if idle < -1e-6 * max(run, 1):
+                warn(f"worker_time_breakdown: {ex}/w{w} worker_run_time exceeds "
+                     f"exec_time * workers by {-idle / NS_PER_MS:.1f}ms; 'idle' clamped to 0.")
+            parts[BREAKDOWN_IDLE] = max(0.0, idle)
+            rows.append((w, {lab: parts[lab] / NS_PER_S for lab in labels}))
         if rows:
             data[ex] = rows
     execs = [ex for ex in BREAKDOWN_EXECUTORS if ex in data]
@@ -615,7 +682,7 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
         return []
 
     if dry:
-        print("\n[worker_time_breakdown] mean ms/block, segments sum to worker_run_time")
+        print("\n[worker_time_breakdown] mean sec/block, segments sum to exec_time * workers")
         for ex in execs:
             for w, parts in data[ex]:
                 seg = " ".join(f"{lab.split()[0]}={parts[lab]:.0f}" for lab in labels)
@@ -623,13 +690,21 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
         return ["worker_time_breakdown"]
 
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(4.5, 2.4))
-    pos, bw = grouped_positions(len(execs), len(WORKER_COUNTS))
+    # Width scales with the executor-group count (2 groups -> the original 4.5).
+    width = 0.9
+    fig, ax = plt.subplots(figsize=(5.0, 1))
+    pos, bw = grouped_positions(len(execs), len(wcs), width)
+    # Idle capacity dwarfs the busy segments at high worker counts, so cap the
+    # y-axis just above the tallest busy (non-idle) stack; clipped bars get
+    # their true total printed at the top.
+    busy_max = max(sum(parts[lab] for lab in labels if lab != BREAKDOWN_IDLE)
+                   for rows in data.values() for _, parts in rows)
+    cutoff = busy_max * 1.2
     legend_done = False
     tick_x, tick_lab = [], []
     for gi, ex in enumerate(execs):
         for w, parts in data[ex]:
-            x = pos[gi][WORKER_COUNTS.index(w)]
+            x = pos[gi][wcs.index(w)]
             tick_x.append(x)
             tick_lab.append(str(w))
             bottom = 0.0
@@ -638,16 +713,20 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
                        label=lab if not legend_done else None)
                 bottom += parts[lab]
             legend_done = True
+            if bottom > cutoff:
+                ax.text(x, cutoff * 0.97, f"{bottom:.1f}", ha="center", va="top", fontsize=6, color="black")
     ax.set_xticks(tick_x)
     ax.set_xticklabels(tick_lab)
+    ax.set_ylim(bottom=0, top=cutoff)
+    ax.set_xlim(left=-0.55, right=len(execs) - 1 + .55)
     # Executor group labels under the worker ticks.
     for gi, ex in enumerate(execs):
-        ax.text(gi, -0.1, EXECUTOR_LABELS[ex], transform=ax.get_xaxis_transform(),
-                ha="center", va="top")
-    ax.set_ylabel("Worker Time (ms)")
-    ax.set_ylim(bottom=0)
-    ax.legend(ncol=2)
-    fig.tight_layout()
+        ax.text(gi, -0.24, BREAKDOWN_GROUP_LABELS.get(ex, EXECUTOR_LABELS[ex]),
+                transform=ax.get_xaxis_transform(), ha="center", va="top")
+    ax.set_ylabel("Worker Time (s)", labelpad=0, loc='top')
+    ax.legend(ncol=1, handlelength=0.8, handletextpad=0.3, loc=(1.0, -0.1),
+              fontsize=6.5, labelspacing=0.25, handleheight=0.7)
+    plt.subplots_adjust(left=0.05, right=0.81, top=0.99, bottom=0.27)
     p = save(fig, outdir, "worker_time_breakdown", fmt)
     plt.close(fig)
     return [p]
@@ -673,7 +752,7 @@ def fig_throughput_vs_workers(agg, outdir, fmt, dry):
     if dry:
         return _dump("throughput_vs_workers", series, serial_v)
     plt = _plt()
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
@@ -684,11 +763,10 @@ def fig_throughput_vs_workers(agg, outdir, fmt, dry):
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
                    linewidth=1.8, label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
-    ax.set_xlabel("Number of Workers", labelpad=0)
-    ax.set_ylabel("Throughput (ktps)")
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Tput (ktps)", labelpad=0)
     ax.set_ylim(bottom=0)
-    ax.legend()
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     p = save(fig, outdir, "throughput_vs_workers", fmt)
     plt.close(fig)
     return [p]
@@ -759,9 +837,10 @@ def main():
     ap = argparse.ArgumentParser(description="repack overhead analysis")
     ap.add_argument("--datadir", default=default_datadir, help="dir of per-block CSVs (default: %(default)s)")
     ap.add_argument("--outdir", default=None, help="output dir (default: <datadir>/overhead_plots)")
-    ap.add_argument("--format", choices=["pdf", "png"], default="png")
+    ap.add_argument("--format", choices=["pdf", "png"], default="pdf")
     ap.add_argument("--warmup", type=int, default=100, help="skip the first N blocks per file (default: 100)")
-    ap.add_argument("--cdf-workers", type=int, default=8, help="worker count for the throughput CDF (default: 8)")
+    ap.add_argument("--cdf-workers", type=int, default=None,
+                    help="worker count for the throughput CDF (default: max available)")
     ap.add_argument("--dry-run", action="store_true", help="print aggregates instead of rendering")
     ap.add_argument("--voluntary-only", action="store_true",
                     help="also render a second figure set (in a voluntary/ subdir) "
@@ -788,11 +867,21 @@ def main():
                         for ex, w in sorted(agg, key=lambda c: (c[0], c[1] or 0)))
     print(f"loaded {len(agg)} configs ({configs})")
 
+    # Restrict the figures' worker axis to the counts actually present, so the
+    # plots extend automatically as experiments grow (and stay tidy on older,
+    # smaller datasets).
+    global WORKER_COUNTS
+    present = sorted({w for _ex, w in agg if w is not None})
+    if present:
+        WORKER_COUNTS = present
+    cdf_workers = args.cdf_workers if args.cdf_workers is not None else (
+        max(WORKER_COUNTS) if present else 8)
+
     if not args.dry_run:
         os.makedirs(outdir, exist_ok=True)
         print(f"rendering {args.format.upper()} -> {outdir}")
 
-    made = render_all(agg, tput, outdir, args.format, args.dry_run, args.cdf_workers)
+    made = render_all(agg, tput, outdir, args.format, args.dry_run, cdf_workers)
     print(f"\n{'(dry-run) ' if args.dry_run else ''}{len(made)} figures.")
 
     # Second figure set restricted to voluntarily-emitted blocks (forced=0 in the
@@ -810,7 +899,7 @@ def main():
               f"{'dumping aggregates' if args.dry_run else 'writing plots to ' + vsub}")
         if not args.dry_run:
             os.makedirs(vsub, exist_ok=True)
-        vmade = render_all(vagg, vtput, vsub, args.format, args.dry_run, args.cdf_workers)
+        vmade = render_all(vagg, vtput, vsub, args.format, args.dry_run, cdf_workers)
         print(f"{'(dry-run) ' if args.dry_run else ''}{len(vmade)} voluntary figures.")
 
 

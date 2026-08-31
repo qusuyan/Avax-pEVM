@@ -35,7 +35,9 @@ import numpy as np
 import pandas as pd
 
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 
 # Figure style aligned with scripts/analysis/repack_overhead_analysis.py so the
 # macrobench figures match the overhead figures (compact, frameless legend, thin
@@ -84,22 +86,23 @@ OPTIONAL_COLUMNS = [
 EXECUTORS = (
     "sequential-validate",
     "deterministic-prebuilt",
-    "deterministic-shared-gas",
+    "deterministic-block-stm",
     "deterministic",
     "block-stm",
 )
 # Canonical plotting/legend order for the parallel engines, matching EXECUTOR_ORDER in
 # repack_sweep_analysis.py and EXECUTORS in repack_overhead_analysis.py so an executor
 # appears in the same position across every production-trace figure: OCC, RapidLane,
-# Deterministic, Deterministic (Prebuilt), then Deterministic (Shared Gas) (which has no
-# sweep/overhead counterpart, so it is appended to the deterministic group). serial is
-# drawn separately as a reference, so it is not listed here.
+# Deterministic, Deterministic (Prebuilt), then Deterministic (Shared Gas) and
+# Deterministic (RapidLane), which have no sweep counterpart and are appended to the
+# deterministic group. serial is drawn separately as a reference, so it is not
+# listed here.
 EXECUTOR_ORDER = (
     "sequential-validate",
     "block-stm",
     "deterministic",
+    "deterministic-block-stm",
     "deterministic-prebuilt",
-    "deterministic-shared-gas",
 )
 PARALLEL_FILE_RE = re.compile(
     r".*\+parallel-(?P<executor>"
@@ -111,15 +114,13 @@ PARALLEL_FILE_RE = re.compile(
 # repack_sweep_analysis.py so an executor reads the same across both the
 # synthetic-microbench and production-trace figures. sequential-validate is
 # optimistic-concurrency-control validation, shown as "OCC".
-# deterministic-shared-gas has no counterpart in the synthetic sweep; it follows
-# the same naming style.
 EXECUTOR_LABELS = {
     "serial": "Serial",
     "sequential-validate": "OCC",
     "block-stm": "RapidLane",
-    "deterministic": "Deterministic",
-    "deterministic-prebuilt": "Deterministic (Prebuilt)",
-    "deterministic-shared-gas": "Deterministic (Shared Gas)",
+    "deterministic": "Det-OCC",
+    "deterministic-block-stm": "Det-BlockSTM",
+    "deterministic-prebuilt": "Det-Prebuilt",
 }
 # Per-executor colors and markers. Each executor renders in ONE fixed
 # (color, marker) in every figure it appears in, matching executor_style() in
@@ -129,15 +130,13 @@ EXECUTOR_LABELS = {
 # COLOR_CYCLE and their marker from microbench's MARKERS in list order
 # ("o","s","^","D","v","P"). Also kept in sync with EXECUTOR_STYLE in
 # repack_sweep_analysis.py and EXECUTOR_MARKER in repack_overhead_analysis.py.
-# deterministic-shared-gas has no microbench/sweep counterpart, so it takes the
-# next unused COLOR_CYCLE/MARKERS slot (#9467bd, "P").
 EXECUTOR_COLORS = {
     "serial": "#444444",
     "sequential-validate": "#1f77b4",
     "block-stm": "#2ca02c",
     "deterministic": "#ff7f0e",
     "deterministic-prebuilt": "#d62728",
-    "deterministic-shared-gas": "#9467bd",
+    "deterministic-block-stm": "#9467bd",
 }
 EXECUTOR_MARKERS = {
     "serial": "o",
@@ -145,8 +144,27 @@ EXECUTOR_MARKERS = {
     "block-stm": "^",
     "deterministic": "D",
     "deterministic-prebuilt": "v",
-    "deterministic-shared-gas": "P",
+    "deterministic-block-stm": "X",
 }
+def worker_shades(base_color: str, workers: list[int]) -> dict[int, tuple]:
+    """Map each worker count to a shade of ``base_color``: the lowest count renders
+    as a light tint and the highest count as EXACTLY ``base_color``. Used by the
+    per-executor CDF panels so every curve in a panel keeps the executor's hue
+    (all-OCC-blue, all-Deterministic-orange, ...) while worker counts stay
+    distinguishable -- and the max-workers curve matches the executor's canonical
+    color in every other figure (which draw each executor at its max worker
+    count, e.g. the cross-executor CDF overlays)."""
+    base = np.array(mcolors.to_rgb(base_color))
+    white = np.ones(3)
+    light = white + (base - white) * 0.35  # 35% of the way from white to base
+    ordered = sorted(workers)
+    n = len(ordered)
+    return {
+        w: tuple(light + (base - light) * (i / (n - 1) if n > 1 else 1.0))
+        for i, w in enumerate(ordered)
+    }
+
+
 # Color cycle used to distinguish worker counts inside a per-executor panel.
 WORKER_COLOR_CYCLE = [
     "#1f77b4",
@@ -207,7 +225,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--format",
-        choices=["pdf", "png"],
+        choices=["pdf", "png", "pgf"],
         default="pdf",
         help="Output image format (default: %(default)s).",
     )
@@ -215,10 +233,10 @@ def parse_args() -> argparse.Namespace:
         "--ibp-dir",
         type=Path,
         default=None,
-        help="Directory containing the IBP (in-block-parallelism) metadata CSVs "
-        "(cross-worker-{w}.csv, sequential-fill-{w}.csv). Consulted by "
-        "--voluntary-only to look up each block's `forced` flag "
-        "(default: <directory>/../ibp).",
+        help="Directory containing the IBP (in-block-parallelism) metadata CSVs. "
+        "Consulted by --voluntary-only to look up each block's `forced` flag; "
+        "runs whose IBP file has no `forced` column are treated as "
+        "all-voluntary, with a note (default: <directory>/../ibp).",
     )
     parser.add_argument(
         "--voluntary-only",
@@ -226,13 +244,22 @@ def parse_args() -> argparse.Namespace:
         help="Also emit a second plot set (in a voluntary/ subdir) restricted to "
         "blocks the packer emitted voluntarily -- i.e. forced=0 in the "
         "corresponding IBP metadata file. Blocks forced out at a batch boundary "
-        "(forced=1) are excluded.",
+        "(forced=1) are excluded. Only blocks from IBP files without a `forced` "
+        "column are treated as all voluntarily emitted.",
     )
     args = parser.parse_args()
     if args.output_dir is None:
         args.output_dir = args.directory / "analysis"
     if args.ibp_dir is None:
         args.ibp_dir = args.directory.parent / "ibp"
+    if args.format == "pgf":
+        matplotlib.use("pgf")
+        matplotlib.rcParams.update({
+            "pgf.texsystem": "pdflatex",    # Use pdflatex, xelatex, or lualatex
+            "font.family": "serif",         # Match document font family
+            "text.usetex": True,            # Process text/math via LaTeX
+            "pgf.rcfonts": False,           # Prevent Matplotlib from forcing its own fonts
+        })
     return args
 
 
@@ -257,18 +284,26 @@ def parse_metadata(file_stem: str) -> dict[str, object]:
 
 # IBP (in-block-parallelism) metadata join. reexec_repacked.sh's
 # block_subdir_for_config decides which repacked-block layout -- and therefore
-# which IBP metadata file -- each config replays: deterministic and
-# deterministic-prebuilt replay the cross-worker layout; every other config,
+# which IBP metadata file -- each config replays: deterministic,
+# deterministic-prebuilt, and deterministic-block-stm replay the cross-worker
+# layout; every other config,
 # including serial, replays sequential-fill. We mirror that mapping here so a
 # benchmark run can be joined, row-for-row, to the IBP file whose `forced`
 # column records whether each repacked block was emitted voluntarily (forced=0)
 # or cut under duress (forced=1, e.g. the packer ran out of transactions at a
-# batch boundary).
+# batch boundary). Every run is joined to its layout's IBP file; only when that
+# file carries no `forced` column (older sequential-fill IBP files don't
+# instrument forced emission) are the run's blocks all treated as voluntarily
+# emitted, with a note.
 def ibp_layout_for_stem(file_stem: str) -> str:
     """'cross-worker' or 'sequential-fill' -- the repacked-block layout the given
     run replayed, matching block_subdir_for_config in reexec_repacked.sh."""
-    if "deterministic-prebuilt" in file_stem or "deterministic-delta" in file_stem:
-        return "cross-worker"
+    if (
+        "deterministic-prebuilt" in file_stem
+        or "deterministic-delta" in file_stem
+        or "deterministic-block-stm" in file_stem
+    ):
+        return "cw-lazyopen75"
     return "sequential-fill"
 
 
@@ -279,12 +314,13 @@ def ibp_path_for(file_stem: str, workers: int, ibp_dir: Path) -> Path:
     return ibp_dir / f"{ibp_layout_for_stem(file_stem)}-{workers}-ibp.csv"
 
 
-def load_ibp_forced(path: Path) -> np.ndarray:
+def load_ibp_forced(path: Path) -> np.ndarray | None:
     """The `forced` column of an IBP metadata file as a float array indexed by
-    block_index (blocks are logged one-per-row in execution order, from 0)."""
+    block_index (blocks are logged one-per-row in execution order, from 0), or
+    None if the file carries no `forced` column."""
     meta = pd.read_csv(path, usecols=lambda c: c in {"block_index", "forced"})
     if "forced" not in meta.columns:
-        raise ValueError(f"{path} has no 'forced' column")
+        return None
     if "block_index" in meta.columns:
         meta = meta.sort_values("block_index")
     return meta["forced"].to_numpy(dtype="float64")
@@ -335,14 +371,24 @@ def read_benchmark(path: Path, warmup_rows: int, ibp_dir: Path | None = None) ->
                 "needed to resolve voluntarily-emitted blocks"
             )
         forced = load_ibp_forced(ibp_path)
-        idx = frame["ibp_block_index"].to_numpy()
-        if idx.max(initial=-1) >= len(forced):
-            raise ValueError(
-                f"{path.name} has block_index up to {int(idx.max())} but "
-                f"{ibp_path.name} only has {len(forced)} rows"
+        if forced is None:
+            # No `forced` column (older sequential-fill IBP files don't
+            # instrument forced emission): treat every block as voluntary.
+            print(
+                f"Note: {ibp_path.name} has no 'forced' column; treating all "
+                f"{path.name} blocks as voluntarily emitted."
             )
-        frame["forced"] = forced[idx]
-        frame["voluntary"] = frame["forced"] == 0
+            frame["forced"] = 0.0
+            frame["voluntary"] = True
+        else:
+            idx = frame["ibp_block_index"].to_numpy()
+            if idx.max(initial=-1) >= len(forced):
+                raise ValueError(
+                    f"{path.name} has block_index up to {int(idx.max())} but "
+                    f"{ibp_path.name} only has {len(forced)} rows"
+                )
+            frame["forced"] = forced[idx]
+            frame["voluntary"] = frame["forced"] == 0
 
     # Per-block latency (ns) and throughput (transactions per second).
     frame["block_latency_ns"] = (
@@ -485,29 +531,45 @@ def fig_block_latency_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> No
         return
     serial = all_runs.loc[all_runs["executor"] == "serial"]
     workers = sorted(w for w in all_runs["workers"].unique() if w > 0)
-    wcolors = {w: WORKER_COLOR_CYCLE[i % len(WORKER_COLOR_CYCLE)] for i, w in enumerate(workers)}
 
-    fig, axes = plt.subplots(1, len(executors), figsize=(2.4 * len(executors), 2.0), sharey=True)
+    fig, axes = plt.subplots(1, len(executors), figsize=(7.5, 1), sharey=True)
     if len(executors) == 1:
         axes = [axes]
     for ax, executor in zip(axes, executors):
         subset = all_runs.loc[all_runs["executor"] == executor]
+        # Every curve in this panel is a shade of the executor's own color
+        # (light = few workers, dark = many), so the panel reads as one executor
+        # at a glance while worker counts remain distinguishable.
+        wcolors = worker_shades(EXECUTOR_COLORS.get(executor, "#888888"), workers)
         for wv, group in subset.groupby("workers", sort=True):
             xs, cdf = _cdf(group[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+                label = f"{wv} worker" if wv == 1 else f"{wv} workers"
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=label)
         if not serial.empty:
             xs, cdf = _cdf(serial[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="serial")
-        ax.set_title(EXECUTOR_LABELS.get(executor, executor))
-        ax.set_xlabel(x_label)
+                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor), fontsize=8, pad=0)
+        ax.set_xlabel(x_label, labelpad=0)
         ax.set_xlim(left=0, right=x_right)
         ax.set_ylim(bottom=0, top=1)
-        if ax.get_legend_handles_labels()[0]:
-            ax.legend()
-    axes[0].set_ylabel("CDF")
-    fig.tight_layout()
+    # One legend stands in for all panels, so its handles are grayscale (the same
+    # light-to-dark ramp as the panels, on a neutral gray) rather than the last
+    # panel's hue: only the light-to-dark ordering carries meaning.
+    gray_shades = worker_shades("#333333", workers)
+    handles = [
+        Line2D([], [], color=gray_shades[w], linewidth=1.8,
+               label=f"{w} worker" if w == 1 else f"{w} workers")
+        for w in workers
+    ]
+    if not serial.empty:
+        handles.append(Line2D([], [], color=EXECUTOR_COLORS["serial"], linestyle="--",
+                              linewidth=1.5, label="Serial"))
+    axes[-1].legend(handles=handles, loc=(1, -0.32), handlelength=1.2)
+    axes[0].set_ylabel("ECDF", labelpad=0)
+    axes[0].set_yticks([0, 0.5, 1])
+    plt.subplots_adjust(left=0.048, right=0.894, top=0.89, bottom=0.28, wspace=0.04)
     _save(fig, out_dir, name, fmt)
 
 
@@ -675,6 +737,29 @@ def fig_block_throughput_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: s
     _save(fig, out_dir, name, fmt)
 
 
+def fig_executor_legend(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Standalone legend-only strip shared by the executor figures (the vs-workers
+    plots carry no in-plot legend to save space): one marked-line entry per parallel
+    engine present, in canonical order, plus the dashed Serial reference."""
+    executors = [e for e in EXECUTOR_ORDER if e in set(all_runs["executor"].unique())]
+    if not executors:
+        return
+    handles = [
+        Line2D([], [], color=EXECUTOR_COLORS.get(e, "#888888"),
+               marker=EXECUTOR_MARKERS.get(e, "o"), linewidth=1.8,
+               label=EXECUTOR_LABELS.get(e, e))
+        for e in executors
+    ]
+    if (all_runs["executor"] == "serial").any():
+        handles.append(Line2D([], [], color=EXECUTOR_COLORS["serial"], linestyle="--",
+                              linewidth=1.5, label="Serial"))
+    fig = plt.figure(figsize=(5.0, 0.1))
+    fig.legend(handles=handles,  loc="lower right", bbox_to_anchor=(0.96, -0.6), ncol=len(handles), 
+               handletextpad=0.2, handlelength=1.1, columnspacing=0.8, fontsize=8,
+               borderaxespad=0)
+    _save(fig, out_dir, "executor-legend", fmt)
+
+
 def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     """One line per parallel engine: aggregate throughput vs worker count; serial as
     a horizontal dashed reference."""
@@ -682,7 +767,7 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     if parallel.empty:
         return
     serial_value = serial_aggregate_tps(all_runs)
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(2.5, 1))
     for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
         xs, ys = [], []
@@ -690,20 +775,20 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
             tps = aggregate_tps(group)
             if np.isfinite(tps):
                 xs.append(int(wv))
-                ys.append(tps)
+                ys.append(tps/1000.0)
         if xs:
             ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
                     marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
                     label=EXECUTOR_LABELS.get(executor, executor))
     if serial_value is not None and np.isfinite(serial_value):
-        ax.axhline(serial_value, color=EXECUTOR_COLORS["serial"], linestyle="--",
+        ax.axhline(serial_value/1000.0, color=EXECUTOR_COLORS["serial"], linestyle="--",
                    linewidth=1.5, label="Serial")
     ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
-    ax.set_xlabel("worker count")
-    ax.set_ylabel("Throughput (tps)")
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Tput (ktps)", labelpad=0.5)
     ax.set_ylim(bottom=0)
-    ax.legend()
-    fig.tight_layout()
+    # ax.legend()
+    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
     _save(fig, out_dir, "throughput-vs-workers", fmt)
 
 
@@ -714,7 +799,7 @@ def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     parallel = all_runs.loc[all_runs["executor"] != "serial"]
     if parallel.empty or parallel["reexecutes"].dropna().empty:
         return
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(2.5, 1.0))
     for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
         xs, ys = [], []
@@ -722,18 +807,16 @@ def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
             mean_reexec = group["reexecutes"].mean()
             if np.isfinite(mean_reexec):
                 xs.append(int(wv))
-                ys.append(float(mean_reexec))
+                ys.append(float(mean_reexec) / 1000)
         if xs:
             ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
                     marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
                     label=EXECUTOR_LABELS.get(executor, executor))
     ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
-    ax.set_xlabel("worker count")
-    ax.set_ylabel("Reexecutions per block")
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Count (×10³)", labelpad=0.5)
     ax.set_ylim(bottom=0)
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend()
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.1, right=0.99, top=0.99, bottom=0.27)
     _save(fig, out_dir, "reexecutes-vs-workers", fmt)
 
 
@@ -888,14 +971,15 @@ def make_plots(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     self-contained (its own layout/limits) so it can be tuned independently."""
     out_dir.mkdir(parents=True, exist_ok=True)
     fig_block_latency_cdf(all_runs, out_dir, fmt)
-    fig_block_throughput_cdf(all_runs, out_dir, fmt)
-    fig_block_latency_cdf_cross(all_runs, out_dir, fmt)
-    fig_block_throughput_cdf_cross(all_runs, out_dir, fmt)
+    # fig_block_throughput_cdf(all_runs, out_dir, fmt)
+    # fig_block_latency_cdf_cross(all_runs, out_dir, fmt)
+    # fig_block_throughput_cdf_cross(all_runs, out_dir, fmt)
+    fig_executor_legend(all_runs, out_dir, fmt)
     fig_throughput_vs_workers(all_runs, out_dir, fmt)
-    fig_speedup_vs_workers(all_runs, out_dir, fmt)
+    # fig_speedup_vs_workers(all_runs, out_dir, fmt)
     fig_reexecutes_vs_workers(all_runs, out_dir, fmt)
-    fig_reexecutes_cdf(all_runs, out_dir, fmt)
-    fig_reexec_time_ratio_cdf(all_runs, out_dir, fmt)
+    # fig_reexecutes_cdf(all_runs, out_dir, fmt)
+    # fig_reexec_time_ratio_cdf(all_runs, out_dir, fmt)
 
 
 def main() -> int:
@@ -934,7 +1018,24 @@ def main() -> int:
                 "voluntarily-emitted blocks."
             )
         mask = all_runs["voluntary"].fillna(False).astype(bool)
-        filtered = all_runs.loc[mask].reset_index(drop=True)
+        filtered = all_runs.loc[mask]
+        # A run whose blocks are ALL force-emitted would vanish from the
+        # voluntary plot set entirely; fall back to its first block (rows are
+        # in execution order) so the run still appears, and say so.
+        empty_files = sorted(set(all_runs["file"]) - set(filtered["file"]))
+        if empty_files:
+            print(
+                "WARNING: no voluntarily-emitted blocks in "
+                f"{', '.join(empty_files)}; including each run's first block "
+                "in the voluntary plot set instead."
+            )
+            firsts = (
+                all_runs[all_runs["file"].isin(empty_files)]
+                .groupby("file", sort=False)
+                .head(1)
+            )
+            filtered = pd.concat([filtered, firsts])
+        filtered = filtered.reset_index(drop=True)
         dropped = len(all_runs) - len(filtered)
         sub = args.output_dir / "voluntary"
         print(

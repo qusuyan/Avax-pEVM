@@ -51,10 +51,10 @@ from matplotlib.lines import Line2D
 
 # Figure style aligned with scripts/analysis/repack_overhead_analysis.py (and
 # reexec_repack_analysis.py): compact, frameless legend, thin ticks. Saved at SAVE_DPI.
-SAVE_DPI = 130
+SAVE_DPI = 300
 plt.rcParams["font.size"] = "8"
 plt.rcParams["lines.markersize"] = 4
-plt.rcParams["axes.linewidth"] = 0.6
+plt.rcParams["lines.linewidth"] = 1.2
 plt.rcParams["xtick.major.size"] = 2
 plt.rcParams["ytick.major.size"] = 2
 plt.rcParams["xtick.major.width"] = 0.6
@@ -66,6 +66,8 @@ plt.rcParams["legend.handlelength"] = 1.4
 plt.rcParams["legend.handletextpad"] = 0.5
 plt.rcParams["legend.labelspacing"] = 0.2
 plt.rcParams["legend.columnspacing"] = 1.5
+plt.rcParams['axes.spines.top'] = False
+plt.rcParams['axes.spines.right'] = False
 
 # The gas-weighted IBP column. `forced` is loaded too so --voluntary-only can keep
 # only blocks the packer emitted voluntarily (forced=0); tx_count is retained for
@@ -171,7 +173,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--format",
-        choices=["pdf", "png"],
+        choices=["pdf", "png", "pgf"],
         default="pdf",
         help="Output image format (default: %(default)s).",
     )
@@ -183,7 +185,16 @@ def parse_args() -> argparse.Namespace:
         "metadata. Blocks forced out at a batch boundary (forced=1) are skipped. "
         "sequential-fill blocks are always treated as voluntarily emitted.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.format == "pgf":
+        matplotlib.use("pgf")
+        matplotlib.rcParams.update({
+            "pgf.texsystem": "pdflatex",    # Use pdflatex, xelatex, or lualatex
+            "font.family": "serif",         # Match document font family
+            "text.usetex": True,            # Process text/math via LaTeX
+            "pgf.rcfonts": False,           # Prevent Matplotlib from forcing its own fonts
+        })
+    return args
 
 
 def policy_label(policy: str) -> str:
@@ -296,19 +307,16 @@ def fig_policy_legend(
     handles = []
     for i, policy in enumerate(by_policy):
         color, marker = policy_style(policy, i)
-        handles.append(Line2D([], [], color=color, marker=marker, linewidth=1.8,
-                              markersize=6, label=policy_label(policy)))
-    handles.append(Line2D([], [], color="#888888", linestyle="--", linewidth=1.5,
-                          label="Workers"))
+        handles.append(Line2D([], [], color=color, marker=marker, label=policy_label(policy)))
+    handles.append(Line2D([], [], color="#888888", linestyle="--", label="Workers"))
     fig = plt.figure(figsize=(2.5, 0.1))
     # loc="lower right" + bbox_to_anchor pins the legend's lower-RIGHT corner to
     # the anchor, so the strip sits flush with the figure's right edge (x=1)
     # regardless of how wide the legend renders. borderaxespad=0 keeps the pin
     # exact: the default pad would nudge the legend up-and-left, clipping its
     # top (only the legend's own padding may overflow the figure bounds).
-    fig.legend(handles=handles, loc="lower right", bbox_to_anchor=(1.0, -0.6),
-               ncol=len(handles), handletextpad=0.2, handlelength=1.1, columnspacing=0.8, fontsize=8,
-               borderaxespad=0)
+    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.53, -0.6),
+               ncol=len(handles), handletextpad=0.2, handlelength=1.1, columnspacing=0.8, borderaxespad=0)
     _save(fig, out_dir, "ibp-policy-legend", fmt)
 
 
@@ -322,15 +330,13 @@ def fig_mean_ibp_vs_workers(
         workers = sorted(by_workers)
         means = [float(by_workers[w][IBP_COLUMN].mean()) for w in workers]
         color, marker = policy_style(policy, i)
-        ax.plot(workers, means, color=color, marker=marker, linewidth=1.8,
-                markersize=6, label=policy_label(policy))
+        ax.plot(workers, means, color=color, marker=marker, label=policy_label(policy))
 
     all_workers = sorted({w for wk in by_policy.values() for w in wk})
     # Reference line y = x (IBP equal to the worker count), as in
     # repack_sweep_analysis.py: IBP above it is parallelism the workers cannot
     # exploit; below it the workers are underutilized.
-    ax.plot(all_workers, all_workers, color="#888888", linestyle="--",
-            linewidth=1.5, label="# workers")
+    ax.plot(all_workers, all_workers, color="#888888", linestyle="--", label="# workers")
     ax.set_xticks(all_workers)
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("IBP", labelpad=0)
@@ -360,7 +366,7 @@ def fig_ibp_over_blocks(
     color, _ = policy_style(policy, list(by_policy).index(policy))
 
     fig, ax = plt.subplots(figsize=(2.5, 1.2))
-    ax.plot(window["block_index"], window[IBP_COLUMN], color=color, linewidth=1.0,
+    ax.plot(window["block_index"], window[IBP_COLUMN], color=color,
             label=f"{policy_label(policy)} {w}w")
     ax.set_xlabel("block index")
     ax.set_ylabel("IBP (gas)")
@@ -407,7 +413,7 @@ def fig_ibp_distribution(
                 continue
             values = np.sort(by_workers[w][IBP_COLUMN].to_numpy())
             cdf = np.arange(1, len(values) + 1) / len(values)
-            ax.plot(values, cdf, color=colors[w], linewidth=1.5, label=f"{w}w")
+            ax.plot(values, cdf, color=colors[w], label=f"{w}w")
         ax.set_title(policy_label(policy))
         ax.set_xlabel("IBP (gas)")
         ax.set_xlim(left=0, right=xmax)

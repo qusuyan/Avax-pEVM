@@ -75,7 +75,7 @@ import matplotlib.pyplot as plt
 
 plt.rcParams["font.size"] = "8"
 plt.rcParams["lines.markersize"] = 4
-plt.rcParams["axes.linewidth"] = 0.6
+plt.rcParams["lines.linewidth"] = 1.2
 plt.rcParams["xtick.major.size"] = 2
 plt.rcParams["ytick.major.size"] = 2
 plt.rcParams["xtick.major.width"] = 0.6
@@ -88,6 +88,8 @@ plt.rcParams["legend.columnspacing"] = 1.5
 plt.rcParams["legend.handlelength"] = 1.4
 plt.rcParams["legend.handletextpad"] = 0.5
 plt.rcParams["legend.labelspacing"] = 0.2
+plt.rcParams['axes.spines.top'] = False
+plt.rcParams['axes.spines.right'] = False
 
 # --- experiment layout -------------------------------------------------------
 
@@ -194,9 +196,9 @@ METRICS = [
     ("cpuUtilPct", "cpuUtilPct", "CPU Utilization (%)"),
     ("diskMBs", ("diskReadMBs", "diskWriteMBs"), "disk MB/s (read+write)"),
     ("diskIOPS", ("diskReadIOPS", "diskWriteIOPS"), "disk IOPS (read+write)"),
-    ("ibpAvg", "ibpAvg", "intra-block parallelism (avg)"),
+    # ("ibpAvg", "ibpAvg", "intra-block parallelism (avg)"),
     ("ibpGasAvg", "ibpGasAvg", "IBP"),
-    ("ibpTimeAvg", "ibpTimeAvg", "IBP weighted by exec time (avg)"),
+    # ("ibpTimeAvg", "ibpTimeAvg", "IBP weighted by exec time (avg)"),
     # Average txns actually included per block, counted directly from the emitted
     # blocks by the benchmark (totalBenchmarkTxs / numBenchmarkBlocks) and reported as
     # the txsPerBlock column. NOTE: this is NOT (txnsFed - txnsDropped)/blocks —
@@ -219,6 +221,7 @@ METRIC_SCALE = {"txnsPerSecExec": 1e-3, "reexec": 1e-3}
 # mistaken for an executor line. A set that never uses a packing (e.g. cwfoldwaw
 # everywhere) simply omits that line rather than mislabeling another packing's data.
 IBP_KEYS = {"ibpAvg", "ibpGasAvg", "ibpTimeAvg"}
+IBP_KEYS = {"ibpGasAvg"}
 IBP_PACKINGS = [
     # (packing, representative executor for data lookup, legend label). The two
     # per-worker packings share one label and style: only one of them appears in
@@ -367,22 +370,18 @@ def _line(ax, plotted, styles=None):
     for e, pk, xs, ys, label in plotted:
         color, marker = styles[e]
         if e == "serial":
-            ax.axhline(sum(ys) / len(ys), color=color, linestyle="--",
-                       linewidth=1.8, label=label)
+            ax.axhline(sum(ys) / len(ys), color=color, linestyle="--", label=label)
             continue
-        ax.plot(xs, ys, marker=marker, color=color, linestyle="-",
-                linewidth=1.8, markersize=6, label=label)
+        ax.plot(xs, ys, marker=marker, color=color, linestyle="-", label=label)
 
 
 def _ibp_worker_refline(ax, sweep):
     """The '# workers' reference line for IBP plots (diagonal on the worker sweep,
     horizontal on the zipf sweep): IBP above it is parallelism workers can't exploit."""
     if sweep["axis"] == "workers":
-        ax.plot(sweep["xvals"], sweep["xvals"], color="#888888", linestyle="--",
-                linewidth=1.5, label="# workers")
+        ax.plot(sweep["xvals"], sweep["xvals"], color="#888888", linestyle="--", label="# workers")
     else:
-        ax.axhline(sweep["fix"][1], color="#888888", linestyle="--",
-                   linewidth=1.5, label="# workers")
+        ax.axhline(sweep["fix"][1], color="#888888", linestyle="--", label="# workers")
 
 
 def draw_txns_per_sec(plotted, sweep, ylabel, out_path):
@@ -476,7 +475,7 @@ def draw_txs_per_block(plotted, sweep, ylabel, out_path):
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
     ax.legend(fontsize=7)
-    fig.tight_layout()
+    # fig.tight_layout()
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
@@ -584,6 +583,7 @@ def render_case(rows, header, sweep_key, set_key, outdir, skipped, dry_run, fmt)
             continue
 
         out = os.path.join(case_dir, f"{mkey}.{fmt}")
+        print(f"({mkey}: {ylabel})")
         DRAW[mkey](plotted, sweep, ylabel, out)
         made.append(mkey)
 
@@ -599,7 +599,7 @@ def main():
     ap.add_argument("--csv", default=default_csv, help="sweep CSV (default: %(default)s)")
     ap.add_argument("--outdir", default=None, help="output dir (default: <csv dir>/repack_sweep_plots)")
     ap.add_argument("--dry-run", action="store_true", help="print series instead of rendering")
-    ap.add_argument("--format", choices=["pdf", "png"], default="pdf",
+    ap.add_argument("--format", choices=["pdf", "png", "pgf"], default="pdf",
                     help="output format rendered via matplotlib (default: pdf)")
     args = ap.parse_args()
 
@@ -608,6 +608,15 @@ def main():
     outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(args.csv)), "repack_sweep_plots")
 
     fmt = args.format
+    if fmt == "pgf":
+        matplotlib.use("pgf")
+        matplotlib.rcParams.update({
+            "pgf.texsystem": "pdflatex",    # Use pdflatex, xelatex, or lualatex
+            "font.family": "serif",         # Match document font family
+            "text.usetex": True,            # Process text/math via LaTeX
+            "pgf.rcfonts": False,           # Prevent Matplotlib from forcing its own fonts
+        })
+
     if not args.dry_run:
         print(f"rendering {fmt.upper()} -> {outdir}")
 

@@ -42,10 +42,10 @@ from matplotlib.lines import Line2D
 # Figure style aligned with scripts/analysis/repack_overhead_analysis.py so the
 # macrobench figures match the overhead figures (compact, frameless legend, thin
 # ticks). Output is saved at SAVE_DPI.
-SAVE_DPI = 130
+SAVE_DPI = 300
 plt.rcParams["font.size"] = "8"
 plt.rcParams["lines.markersize"] = 4
-plt.rcParams["axes.linewidth"] = 0.6
+plt.rcParams["lines.linewidth"] = 1.2
 plt.rcParams["xtick.major.size"] = 2
 plt.rcParams["ytick.major.size"] = 2
 plt.rcParams["xtick.major.width"] = 0.6
@@ -57,6 +57,8 @@ plt.rcParams["legend.handlelength"] = 1.4
 plt.rcParams["legend.handletextpad"] = 0.5
 plt.rcParams["legend.labelspacing"] = 0.2
 plt.rcParams["legend.columnspacing"] = 1.5
+plt.rcParams['axes.spines.top'] = False
+plt.rcParams['axes.spines.right'] = False
 
 # Columns we rely on for latency/throughput derivation. The reexecution and
 # resource-utilization plots/tables ask for additional columns; we read those
@@ -545,12 +547,12 @@ def fig_block_latency_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> No
             xs, cdf = _cdf(group[metric])
             if len(xs):
                 label = f"{wv} worker" if wv == 1 else f"{wv} workers"
-                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=label)
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), label=label)
         if not serial.empty:
             xs, cdf = _cdf(serial[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
-        ax.set_title(EXECUTOR_LABELS.get(executor, executor), fontsize=8, pad=0)
+                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", label="Serial")
+        ax.set_title(EXECUTOR_LABELS.get(executor, executor), pad=0)
         ax.set_xlabel(x_label, labelpad=0)
         ax.set_xlim(left=0, right=x_right)
         ax.set_ylim(bottom=0, top=1)
@@ -559,13 +561,13 @@ def fig_block_latency_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> No
     # panel's hue: only the light-to-dark ordering carries meaning.
     gray_shades = worker_shades("#333333", workers)
     handles = [
-        Line2D([], [], color=gray_shades[w], linewidth=1.8,
+        Line2D([], [], color=gray_shades[w], 
                label=f"{w} worker" if w == 1 else f"{w} workers")
         for w in workers
     ]
     if not serial.empty:
         handles.append(Line2D([], [], color=EXECUTOR_COLORS["serial"], linestyle="--",
-                              linewidth=1.5, label="Serial"))
+                              label="Serial"))
     axes[-1].legend(handles=handles, loc=(1, -0.32), handlelength=1.2)
     axes[0].set_ylabel("ECDF", labelpad=0)
     axes[0].set_yticks([0, 0.5, 1])
@@ -593,11 +595,11 @@ def fig_block_throughput_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) ->
         for wv, group in subset.groupby("workers", sort=True):
             xs, cdf = _cdf(group[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), label=f"{wv}w")
         if not serial.empty:
             xs, cdf = _cdf(serial[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="serial")
+                ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", label="serial")
         ax.set_title(EXECUTOR_LABELS.get(executor, executor))
         ax.set_xlabel(x_label)
         ax.set_xlim(left=0, right=x_right)
@@ -628,7 +630,7 @@ def fig_reexecutes_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
         for wv, group in subset.groupby("workers", sort=True):
             xs, cdf = _cdf(group[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), label=f"{wv}w")
         ax.set_title(EXECUTOR_LABELS.get(executor, executor))
         ax.set_xlabel(x_label)
         ax.set_xlim(left=0, right=x_right)
@@ -661,7 +663,7 @@ def fig_reexec_time_ratio_cdf(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
         for wv, group in subset.groupby("workers", sort=True):
             xs, cdf = _cdf(group[metric])
             if len(xs):
-                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), linewidth=1.8, label=f"{wv}w")
+                ax.plot(xs, cdf, color=wcolors.get(wv, "#888888"), label=f"{wv}w")
         ax.set_title(EXECUTOR_LABELS.get(executor, executor))
         ax.set_xlabel(x_label)
         ax.set_xlim(left=0, right=x_right)
@@ -694,12 +696,12 @@ def fig_block_latency_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str)
         mw = int(subset["workers"].max())
         xs, cdf = _cdf(subset.loc[subset["workers"] == mw][metric])
         if len(xs):
-            ax.plot(xs, cdf, color=EXECUTOR_COLORS.get(executor, "#888888"), linewidth=1.8,
+            ax.plot(xs, cdf, color=EXECUTOR_COLORS.get(executor, "#888888"), 
                     label=f"{EXECUTOR_LABELS.get(executor, executor)} ({mw}w)")
     serial = all_runs.loc[all_runs["executor"] == "serial"]
     if not serial.empty:
         xs, cdf = _cdf(serial[metric])
-        ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
+        ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", label="Serial")
     ax.set_xlabel(x_label)
     ax.set_ylabel("CDF")
     ax.set_xlim(left=0, right=x_right)
@@ -722,12 +724,12 @@ def fig_block_throughput_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: s
         mw = int(subset["workers"].max())
         xs, cdf = _cdf(subset.loc[subset["workers"] == mw][metric])
         if len(xs):
-            ax.plot(xs, cdf, color=EXECUTOR_COLORS.get(executor, "#888888"), linewidth=1.8,
+            ax.plot(xs, cdf, color=EXECUTOR_COLORS.get(executor, "#888888"),
                     label=f"{EXECUTOR_LABELS.get(executor, executor)} ({mw}w)")
     serial = all_runs.loc[all_runs["executor"] == "serial"]
     if not serial.empty:
         xs, cdf = _cdf(serial[metric])
-        ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
+        ax.plot(xs, cdf, color=EXECUTOR_COLORS["serial"], linestyle="--", label="Serial")
     ax.set_xlabel(x_label)
     ax.set_ylabel("CDF")
     ax.set_xlim(left=0, right=x_right)
@@ -746,17 +748,16 @@ def fig_executor_legend(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None
         return
     handles = [
         Line2D([], [], color=EXECUTOR_COLORS.get(e, "#888888"),
-               marker=EXECUTOR_MARKERS.get(e, "o"), linewidth=1.8,
+               marker=EXECUTOR_MARKERS.get(e, "o"), 
                label=EXECUTOR_LABELS.get(e, e))
         for e in executors
     ]
     if (all_runs["executor"] == "serial").any():
         handles.append(Line2D([], [], color=EXECUTOR_COLORS["serial"], linestyle="--",
-                              linewidth=1.5, label="Serial"))
+                              label="Serial"))
     fig = plt.figure(figsize=(5.0, 0.1))
-    fig.legend(handles=handles,  loc="lower right", bbox_to_anchor=(0.96, -0.6), ncol=len(handles), 
-               handletextpad=0.2, handlelength=1.1, columnspacing=0.8, fontsize=8,
-               borderaxespad=0)
+    fig.legend(handles=handles,  loc="lower center", bbox_to_anchor=(0.53, -0.6), ncol=len(handles), 
+               handletextpad=0.2, handlelength=1.1, columnspacing=0.8, borderaxespad=0)
     _save(fig, out_dir, "executor-legend", fmt)
 
 
@@ -778,11 +779,11 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
                 ys.append(tps/1000.0)
         if xs:
             ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
-                    marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
+                    marker=EXECUTOR_MARKERS.get(executor, "o"), 
                     label=EXECUTOR_LABELS.get(executor, executor))
     if serial_value is not None and np.isfinite(serial_value):
         ax.axhline(serial_value/1000.0, color=EXECUTOR_COLORS["serial"], linestyle="--",
-                   linewidth=1.5, label="Serial")
+                   label="Serial")
     ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("Tput (ktps)", labelpad=0.5)
@@ -810,7 +811,7 @@ def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
                 ys.append(float(mean_reexec) / 1000)
         if xs:
             ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
-                    marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
+                    marker=EXECUTOR_MARKERS.get(executor, "o"), 
                     label=EXECUTOR_LABELS.get(executor, executor))
     ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
     ax.set_xlabel("Workers", labelpad=0)
@@ -838,9 +839,9 @@ def fig_speedup_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> N
                 ys.append(tps / serial_value)
         if xs:
             ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
-                    marker=EXECUTOR_MARKERS.get(executor, "o"), linewidth=1.8,
+                    marker=EXECUTOR_MARKERS.get(executor, "o"), 
                     label=EXECUTOR_LABELS.get(executor, executor))
-    ax.axhline(1.0, color=EXECUTOR_COLORS["serial"], linestyle="--", linewidth=1.5, label="Serial")
+    ax.axhline(1.0, color=EXECUTOR_COLORS["serial"], linestyle="--", label="Serial")
     ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
     ax.set_xlabel("worker count")
     ax.set_ylabel("Speedup x")

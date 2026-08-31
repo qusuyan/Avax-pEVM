@@ -62,6 +62,28 @@ import os
 import re
 import sys
 
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+plt.rcParams["font.size"] = "8"
+plt.rcParams["lines.markersize"] = 4
+plt.rcParams["lines.linewidth"] = 1.0
+plt.rcParams["xtick.major.size"] = 2
+plt.rcParams["ytick.major.size"] = 2
+plt.rcParams["xtick.major.width"] = 0.6
+plt.rcParams["ytick.major.width"] = 0.6
+plt.rcParams["xtick.major.pad"] = 2
+plt.rcParams["ytick.major.pad"] = 2
+plt.rcParams["legend.frameon"] = False
+plt.rcParams["legend.labelspacing"] = 0.5
+plt.rcParams["legend.columnspacing"] = 1.5
+plt.rcParams["legend.handlelength"] = 1.4
+plt.rcParams["legend.handletextpad"] = 0.5
+plt.rcParams["legend.labelspacing"] = 0.2
+plt.rcParams['axes.spines.top'] = False
+plt.rcParams['axes.spines.right'] = False
+
 # Fallback worker counts; main() replaces this with the counts actually present
 # in the data dir, so figures extend automatically as experiments grow.
 WORKER_COUNTS = [1, 2, 4, 6, 8, 10, 12, 14, 16]
@@ -336,32 +358,9 @@ def warn(msg):
 
 # --- matplotlib (lazy so --dry-run needs no matplotlib) ----------------------
 
-
-def _plt():
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    plt.rcParams["font.size"] = "8"
-    plt.rcParams["lines.markersize"] = 4
-    plt.rcParams["axes.linewidth"] = 0.6
-    plt.rcParams["xtick.major.size"] = 2
-    plt.rcParams["ytick.major.size"] = 2
-    plt.rcParams["xtick.major.width"] = 0.6
-    plt.rcParams["ytick.major.width"] = 0.6
-    plt.rcParams["xtick.major.pad"] = 2
-    plt.rcParams["ytick.major.pad"] = 2
-    plt.rcParams["legend.frameon"] = False
-    plt.rcParams["legend.labelspacing"] = 0.5
-    plt.rcParams["legend.columnspacing"] = 1.5
-    plt.rcParams["legend.handlelength"] = 1.4
-    plt.rcParams["legend.handletextpad"] = 0.5
-    plt.rcParams["legend.labelspacing"] = 0.2
-    return plt
-
-
 def save(fig, outdir, name, fmt):
     path = os.path.join(outdir, f"{name}.{fmt}")
-    fig.savefig(path, dpi=130)
+    fig.savefig(path, dpi=300)
     return path
 
 
@@ -426,17 +425,16 @@ def fig_resource_cpu(agg, outdir, fmt, dry):
         return []
     if dry:
         return _dump("resource_cpu", series, serial_v)
-    plt = _plt()
     fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
         xs, ys = series[ex]
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
-                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+                linestyle="-", label=EXECUTOR_LABELS[ex])
     if serial_v is not None:
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
-                   linewidth=1.8, label=EXECUTOR_LABELS["serial"])
+                   label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("CPU (×100%)", labelpad=0)
@@ -453,17 +451,16 @@ def fig_resource_disk_mbs(agg, outdir, fmt, dry):
         return []
     if dry:
         return _dump("resource_disk_mbs", series, serial_v)
-    plt = _plt()
     fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
         xs, ys = series[ex]
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
-                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+                linestyle="-", label=EXECUTOR_LABELS[ex])
     if serial_v is not None:
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
-                   linewidth=1.8, label=EXECUTOR_LABELS["serial"])
+                   label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("Disk (MB/s)", labelpad=0)
@@ -480,17 +477,16 @@ def fig_resource_disk_iops(agg, outdir, fmt, dry):
         return []
     if dry:
         return _dump("resource_disk_iops", series, serial_v)
-    plt = _plt()
     fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
         xs, ys = series[ex]
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
-                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+                linestyle="-", label=EXECUTOR_LABELS[ex])
     if serial_v is not None:
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
-                   linewidth=1.8, label=EXECUTOR_LABELS["serial"])
+                   label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("Disk (k IO/s)", labelpad=0)
@@ -520,20 +516,19 @@ def fig_first_exec_time(agg, outdir, fmt, dry):
         return []
     if dry:
         return _dump("first_exec_time", series, serial_v)
-    plt = _plt()
     fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
         xs, ys = series[ex]
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
-                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+                linestyle="-", label=EXECUTOR_LABELS[ex])
     if serial_v is not None:
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
-                   linewidth=1.8, label=EXECUTOR_LABELS["serial"])
+                   label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Workers", labelpad=0)
-    ax.set_ylabel("Exec Task (μs)", labelpad=1, loc='top')
+    ax.set_ylabel("Exec Task (us)", labelpad=1, loc='top')
     ax.set_ylim(bottom=0)
     ax.tick_params(axis='y', pad=1, labelrotation=90, labelrotation_mode='ytick')
     plt.subplots_adjust(left=0.15, right=0.99, top=0.99, bottom=0.27)
@@ -582,7 +577,6 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
     if dry:
         _dump("reexec_speedup", series, serial_v)
         return _dump("reexec_reexecuted_txn_exec_us", bar_series, None)
-    plt = _plt()
     from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
     fig, ax = plt.subplots(figsize=(2.5, 1))
@@ -618,15 +612,16 @@ def fig_reexec_speedup(agg, outdir, fmt, dry):
             continue
         xs, ys = series[ex]
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
-                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+                linestyle="-", label=EXECUTOR_LABELS[ex])
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("Speedup (x)", labelpad=0)
     ax.set_ylim(bottom=0, top=2.5)
+    ax.spines["right"].set_visible(True) 
     # Lines are per-executor; the faint bar shares each executor's color, so one
     # neutral proxy explains the bars rather than doubling every legend entry.
     handles = [
-        Line2D([], [], color="black", linewidth=1.8, label="Speedup"),
+        Line2D([], [], color="black", label="Speedup"),
         Patch(facecolor="black", alpha=0.5, edgecolor="none", label="Exec Task")
     ]
     ax.legend(handles=handles, ncols=2, loc=(0.02,0.75), columnspacing=0.8, handlelength=0.8, handletextpad=0.3)
@@ -689,10 +684,9 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
                 print(f"    {EXECUTOR_LABELS[ex]:24} w{w}: {seg}  (run={sum(parts.values()):.0f})")
         return ["worker_time_breakdown"]
 
-    plt = _plt()
     # Width scales with the executor-group count (2 groups -> the original 4.5).
     width = 0.9
-    fig, ax = plt.subplots(figsize=(5.0, 1))
+    fig, ax = plt.subplots(figsize=(5, 1))
     pos, bw = grouped_positions(len(execs), len(wcs), width)
     # Idle capacity dwarfs the busy segments at high worker counts, so cap the
     # y-axis just above the tallest busy (non-idle) stack; clipped bars get
@@ -717,16 +711,19 @@ def fig_worker_breakdown(agg, outdir, fmt, dry):
                 ax.text(x, cutoff * 0.97, f"{bottom:.1f}", ha="center", va="top", fontsize=6, color="black")
     ax.set_xticks(tick_x)
     ax.set_xticklabels(tick_lab)
+    tick_locations = ax.get_yticks()
+    ax.set_yticks([t for t in tick_locations if t.is_integer()])
     ax.set_ylim(bottom=0, top=cutoff)
     ax.set_xlim(left=-0.55, right=len(execs) - 1 + .55)
+    ax.tick_params(axis='x', labelsize=7)
     # Executor group labels under the worker ticks.
     for gi, ex in enumerate(execs):
         ax.text(gi, -0.24, BREAKDOWN_GROUP_LABELS.get(ex, EXECUTOR_LABELS[ex]),
                 transform=ax.get_xaxis_transform(), ha="center", va="top")
     ax.set_ylabel("Worker Time (s)", labelpad=0, loc='top')
     ax.legend(ncol=1, handlelength=0.8, handletextpad=0.3, loc=(1.0, -0.1),
-              fontsize=6.5, labelspacing=0.25, handleheight=0.7)
-    plt.subplots_adjust(left=0.05, right=0.81, top=0.99, bottom=0.27)
+              fontsize=7, labelspacing=0.25, handleheight=0.7)
+    plt.subplots_adjust(left=0.05, right=0.80, top=0.99, bottom=0.27)
     p = save(fig, outdir, "worker_time_breakdown", fmt)
     plt.close(fig)
     return [p]
@@ -751,17 +748,16 @@ def fig_throughput_vs_workers(agg, outdir, fmt, dry):
         return []
     if dry:
         return _dump("throughput_vs_workers", series, serial_v)
-    plt = _plt()
     fig, ax = plt.subplots(figsize=(1.875, 1))
     for ex in EXECUTORS:
         if ex not in series:
             continue
         xs, ys = series[ex]
         ax.plot(xs, ys, color=EXECUTOR_COLORS[ex], marker=EXECUTOR_MARKER[ex],
-                linestyle="-", linewidth=1.8, markersize=6, label=EXECUTOR_LABELS[ex])
+                linestyle="-", label=EXECUTOR_LABELS[ex])
     if serial_v is not None:
         ax.axhline(serial_v, color=EXECUTOR_COLORS["serial"], linestyle="--",
-                   linewidth=1.8, label=EXECUTOR_LABELS["serial"])
+                   label=EXECUTOR_LABELS["serial"])
     ax.set_xticks(WORKER_COUNTS)
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("Tput (ktps)", labelpad=0)
@@ -793,7 +789,6 @@ def fig_throughput_cdf(tput, outdir, fmt, dry, cdf_workers):
             print(f"    {EXECUTOR_LABELS[ex]:24} n={n} p50={v[n // 2]:.0f} p90={v[min(n - 1, int(0.9 * n))]:.0f}")
         return ["throughput_cdf"]
 
-    plt = _plt()
     fig, ax = plt.subplots(figsize=(3.5, 2))
     order = EXECUTORS + ["serial"]
     for ex in order:
@@ -803,7 +798,7 @@ def fig_throughput_cdf(tput, outdir, fmt, dry, cdf_workers):
         n = len(v)
         ys = [(i + 1) / n for i in range(n)]
         style = "--" if ex == "serial" else "-"
-        ax.plot(v, ys, color=EXECUTOR_COLORS[ex], linewidth=1.8, linestyle=style,
+        ax.plot(v, ys, color=EXECUTOR_COLORS[ex], linestyle=style,
                 label=EXECUTOR_LABELS[ex])
     ax.set_xlabel(f"Throughput (ktps)", labelpad=0)
     ax.set_ylabel("CDF")
@@ -837,7 +832,7 @@ def main():
     ap = argparse.ArgumentParser(description="repack overhead analysis")
     ap.add_argument("--datadir", default=default_datadir, help="dir of per-block CSVs (default: %(default)s)")
     ap.add_argument("--outdir", default=None, help="output dir (default: <datadir>/overhead_plots)")
-    ap.add_argument("--format", choices=["pdf", "png"], default="pdf")
+    ap.add_argument("--format", choices=["pdf", "png", "pgf"], default="pdf")
     ap.add_argument("--warmup", type=int, default=100, help="skip the first N blocks per file (default: 100)")
     ap.add_argument("--cdf-workers", type=int, default=None,
                     help="worker count for the throughput CDF (default: max available)")
@@ -852,6 +847,15 @@ def main():
                          "(default: <datadir>/../../ibp)")
     args = ap.parse_args()
 
+    if args.format == "pgf":
+        matplotlib.use("pgf")
+        matplotlib.rcParams.update({
+            "pgf.texsystem": "pdflatex",    # Use pdflatex, xelatex, or lualatex
+            "font.family": "serif",         # Match document font family
+            "text.usetex": True,            # Process text/math via LaTeX
+            "pgf.rcfonts": False,           # Prevent Matplotlib from forcing its own fonts
+        })
+        
     if not os.path.isdir(args.datadir):
         sys.exit(f"datadir not found: {args.datadir}")
     outdir = args.outdir or os.path.join(args.datadir, "overhead_plots")

@@ -82,6 +82,12 @@ type DeterministicBlockSTMExecutor struct {
 	valGasPerRead uint64
 	spinMode      int
 
+	// tracer collects per-task gas/time traces when
+	// CORETH_PARALLEL_TASK_TRACE_FILE is set; nil otherwise (see
+	// task_trace.go). Purely observational: it never feeds back into
+	// scheduling decisions.
+	tracer *taskTracer
+
 	// Test-only observation hook (nil in production): called after each
 	// fast-forward jump with the worker and its old/new clock.
 	onFastForward func(workerID int, from, to uint64)
@@ -169,6 +175,7 @@ func (e *DeterministicBlockSTMExecutor) Run(ctx context.Context) (RunResult, err
 
 	durations := make([]slotDurations, txCount)
 	blockStart := time.Now()
+	e.tracer = newTaskTracerIfEnabled(workers, txCount, func() int64 { return int64(time.Since(blockStart)) })
 	var (
 		runErr           atomic.Pointer[error]
 		stop             atomic.Bool
@@ -213,7 +220,8 @@ func (e *DeterministicBlockSTMExecutor) Run(ctx context.Context) (RunResult, err
 			// is scheduler wait, not tx work.
 			spinStart := time.Now()
 			task, err := e.acquireNextTask(ctx, workerID, &stop, &done, workerIdle, workerDone)
-			spinNanos += int64(time.Since(spinStart))
+			waitNs := int64(time.Since(spinStart))
+			spinNanos += waitNs
 			if err != nil {
 				storeErr(err)
 				return
@@ -222,12 +230,12 @@ func (e *DeterministicBlockSTMExecutor) Run(ctx context.Context) (RunResult, err
 			case detTaskStop:
 				return
 			case detTaskExecute:
-				if err := e.runExecuteTask(workerCtx, workerID, task, durations, blockStart); err != nil {
+				if err := e.runExecuteTask(workerCtx, workerID, task, durations, blockStart, waitNs); err != nil {
 					storeErr(err)
 					return
 				}
 			case detTaskValidate:
-				if err := e.runValidateTask(workerID, task, durations); err != nil {
+				if err := e.runValidateTask(workerID, task, durations, waitNs); err != nil {
 					storeErr(err)
 					return
 				}
@@ -311,6 +319,7 @@ func (e *DeterministicBlockSTMExecutor) Run(ctx context.Context) (RunResult, err
 		ReadSetValidationTimes: readSetValidationTimes,
 		TotalWorkerRunTime:     time.Duration(totalWorkerNanos.Load()),
 		TotalSpinWaitTime:      time.Duration(totalSpinNanos.Load()),
+		TaskTraces:             e.tracer.merge(),
 	}, nil
 }
 
@@ -439,6 +448,18 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 				if e.onFastForward != nil {
 					e.onFastForward(workerID, p, gMin+1)
 				}
+				if e.tracer != nil {
+					now := e.tracer.rel()
+					e.tracer.add(workerID, TaskTrace{
+						Kind:     TaskTraceKindFastForward,
+						TxIndex:  -1,
+						ClaimGas: p,
+						EndGas:   gMin + 1,
+						StartNs:  now,
+						EndNs:    now,
+						Flag:     TaskTraceFlagFF,
+					})
+				}
 				armedFF = unarmed
 				continue
 			}
@@ -525,9 +546,13 @@ func (e *DeterministicBlockSTMExecutor) othersPastOrIdle(workerID int, gMin uint
 // path, and it hard-errors the run; Recorded states are immortal); on
 // success it publishes through Record + finishExecutionPublish in the
 // mandated store order.
-func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, task detTask, durations []slotDurations, blockStart time.Time) error {
+func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, task detTask, durations []slotDurations, blockStart time.Time, waitNs int64) error {
 	p := task.claimGas
 	startVersion := parallel.DetBlockSTMSnapshotVersion(p, task.txIndex)
+	traceStartNs := int64(0)
+	if e.tracer != nil {
+		traceStartNs = e.tracer.rel()
+	}
 	start := time.Now()
 	data, err := e.core.executeTx(ctx, workerID, task.txIndex, startVersion)
 	if err != nil {
@@ -566,6 +591,32 @@ func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, work
 		// The attempt read an estimate: drop it (never Recorded, so the
 		// TxnState is safely recyclable) and hand the dependency to the
 		// scheduler, which produces the deterministic wake stamp.
+		if e.tracer != nil {
+			gasUsed := uint64(0)
+			if data.exec != nil {
+				gasUsed = data.exec.GasUsed
+			}
+			rAccts, rObjs, rCode := summarizeReadSet(bts.ReadSet())
+			wAccts, wObjs := summarizeWriteSet(bts.WriteSet())
+			e.tracer.add(workerID, TaskTrace{
+				Kind:        TaskTraceKindExecute,
+				TxIndex:     task.txIndex,
+				Incarnation: task.incarnation,
+				ClaimGas:    p,
+				EndGas:      endGas,
+				GasUsed:     gasUsed,
+				StartNs:     traceStartNs,
+				EndNs:       e.tracer.rel(),
+				WaitNs:      waitNs,
+				Flag:        TaskTraceFlagBlocked,
+				DataLen:     len(e.core.txs[task.txIndex].Data()),
+				ReadAccts:   rAccts,
+				ReadObjs:    rObjs,
+				CodeAccts:   rCode,
+				WriteAccts:  wAccts,
+				WriteObjs:   wObjs,
+			})
+		}
 		e.core.releaseExecutionData(data)
 		// The dropped attempt's clock burn stays charged against the worker
 		// budget: budgets are monotone (deterministic-executor parity) and
@@ -595,6 +646,33 @@ func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, work
 			durations[task.txIndex].reExecCount++
 		}
 		durations[task.txIndex].lastExecutionDuration = executionDuration
+
+		if e.tracer != nil {
+			gasUsed := uint64(0)
+			if data.exec != nil {
+				gasUsed = data.exec.GasUsed
+			}
+			rAccts, rObjs, rCode := summarizeReadSet(bts.ReadSet())
+			wAccts, wObjs := summarizeWriteSet(bts.WriteSet())
+			e.tracer.add(workerID, TaskTrace{
+				Kind:        TaskTraceKindExecute,
+				TxIndex:     task.txIndex,
+				Incarnation: task.incarnation,
+				ClaimGas:    p,
+				EndGas:      endGas,
+				GasUsed:     gasUsed,
+				StartNs:     traceStartNs,
+				EndNs:       e.tracer.rel(),
+				WaitNs:      waitNs,
+				Flag:        TaskTraceFlagOK,
+				DataLen:     len(e.core.txs[task.txIndex].Data()),
+				ReadAccts:   rAccts,
+				ReadObjs:    rObjs,
+				CodeAccts:   rCode,
+				WriteAccts:  wAccts,
+				WriteObjs:   wObjs,
+			})
+		}
 	}
 
 	// End-of-task bump: the worker's own next claim (cutoff endGas+1) sees
@@ -610,8 +688,16 @@ func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, work
 // failure rewinds. Every outcome ends with the uniform +1 bump so the
 // worker's own next claim (position cutoff+1) sees this task's
 // publications, and so the gate always makes progress.
-func (e *DeterministicBlockSTMExecutor) runValidateTask(workerID int, task detTask, durations []slotDurations) error {
+func (e *DeterministicBlockSTMExecutor) runValidateTask(workerID int, task detTask, durations []slotDurations, waitNs int64) error {
 	cutoff := task.claimGas
+	traceStartNs := int64(0)
+	var traceReads uint64
+	if e.tracer != nil {
+		traceStartNs = e.tracer.rel()
+		// O(#accounts) count of the read set this validation walks; outside
+		// the validation timer so the measured duration is unperturbed.
+		traceReads = e.mvmem.RecordedReadCountAt(task.txIndex, cutoff)
+	}
 	// Experimental validation charging (DET_BSTM_VAL_GAS_PER_READ): bill the
 	// clock per recorded read BEFORE validating, so the gate un-pins and
 	// other workers claim concurrently while the walk runs. The validation
@@ -634,7 +720,25 @@ func (e *DeterministicBlockSTMExecutor) runValidateTask(workerID int, task detTa
 	start := time.Now()
 	valid := e.mvmem.ValidateReadSetAt(task.txIndex, cutoff, workerID)
 	durations[task.txIndex].readSetValidation += time.Since(start)
+	traceValidate := func(flag string) {
+		if e.tracer == nil {
+			return
+		}
+		e.tracer.add(workerID, TaskTrace{
+			Kind:        TaskTraceKindValidate,
+			TxIndex:     task.txIndex,
+			Incarnation: task.incarnation,
+			ClaimGas:    cutoff,
+			EndGas:      stampGas,
+			Reads:       traceReads,
+			StartNs:     traceStartNs,
+			EndNs:       e.tracer.rel(),
+			WaitNs:      waitNs,
+			Flag:        flag,
+		})
+	}
 	if valid {
+		traceValidate(TaskTraceFlagOK)
 		return e.core.AddTopLevelGas(workerID, 1)
 	}
 	aborted := e.scheduler.tryAbort(task.txIndex, task.incarnation, stampGas, func() {
@@ -642,6 +746,9 @@ func (e *DeterministicBlockSTMExecutor) runValidateTask(workerID int, task detTa
 	})
 	if aborted {
 		e.scheduler.abortRewinds(task.txIndex, stampGas)
+		traceValidate(TaskTraceFlagAbort)
+	} else {
+		traceValidate(TaskTraceFlagStale)
 	}
 	// The aborted attempt's burn stays charged to its executing worker:
 	// budgets are monotone (deterministic-executor parity; only the

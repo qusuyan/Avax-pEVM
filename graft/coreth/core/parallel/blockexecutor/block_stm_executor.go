@@ -332,6 +332,12 @@ type BlockSTMExecutor struct {
 	scheduler *BlockSTMScheduler
 	workers   int
 	finalData []atomic.Pointer[txExecutionData]
+
+	// tracer collects per-task time traces when
+	// CORETH_PARALLEL_TASK_TRACE_FILE is set; nil otherwise (see
+	// task_trace.go). Purely observational. BlockSTM has no per-worker gas
+	// clock, so ClaimGas/EndGas are zero in its trace rows.
+	tracer *taskTracer
 }
 
 func newBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*BlockSTMExecutor, error) {
@@ -375,6 +381,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 
 	durations := make([]slotDurations, txCount)
 	blockStart := time.Now()
+	e.tracer = newTaskTracerIfEnabled(workers, txCount, func() int64 { return int64(time.Since(blockStart)) })
 	var (
 		runErr           atomic.Pointer[error]
 		stop             atomic.Bool
@@ -421,11 +428,14 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 			}
 
 			var task blockSTMTask
+			var waitNs int64
 			if havePending {
 				task = pending
 				havePending = false
 			} else {
+				spinStart := time.Now()
 				next, ok := e.scheduler.nextTask(ctx, &stop)
+				waitNs = int64(time.Since(spinStart))
 				if !ok {
 					return
 				}
@@ -438,9 +448,9 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 			var err error
 			switch task.kind {
 			case blockSTMTaskExecute:
-				followUp, hasFollowUp, err = e.runExecuteTask(workerCtx, workerID, task, durations, blockStart)
+				followUp, hasFollowUp, err = e.runExecuteTask(workerCtx, workerID, task, durations, blockStart, waitNs)
 			case blockSTMTaskValidate:
-				followUp, hasFollowUp, err = e.runValidateTask(task)
+				followUp, hasFollowUp, err = e.runValidateTask(workerID, task, waitNs)
 			default:
 				err = fmt.Errorf("block-stm: unknown task kind %d", task.kind)
 			}
@@ -518,6 +528,7 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 		ReexecCounts:        reexecCounts,
 		LastExecutionTimes:  lastExecTimes,
 		TotalWorkerRunTime:  time.Duration(totalWorkerNanos.Load()),
+		TaskTraces:          e.tracer.merge(),
 	}, nil
 }
 
@@ -525,7 +536,11 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 // catches estimate-dependency reads via the txState's pendingDep field,
 // publishes the read+write set on success, and returns any follow-up task
 // produced by the scheduler.
-func (e *BlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, task blockSTMTask, durations []slotDurations, blockStart time.Time) (blockSTMTask, bool, error) {
+func (e *BlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, task blockSTMTask, durations []slotDurations, blockStart time.Time, waitNs int64) (blockSTMTask, bool, error) {
+	traceStartNs := int64(0)
+	if e.tracer != nil {
+		traceStartNs = e.tracer.rel()
+	}
 	start := time.Now()
 	snapshot := parallel.BlockSTMSnapshotVersion(task.txIndex)
 	data, err := e.core.executeTx(ctx, workerID, task.txIndex, snapshot)
@@ -546,6 +561,22 @@ func (e *BlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, tas
 		// Drop the speculative attempt: an earlier transaction's writes are
 		// estimates so the read set we just collected may be wrong. Re-drive
 		// after the blocker publishes.
+		if e.tracer != nil {
+			gasUsed := uint64(0)
+			if data.exec != nil {
+				gasUsed = data.exec.GasUsed
+			}
+			e.tracer.add(workerID, TaskTrace{
+				Kind:        TaskTraceKindExecute,
+				TxIndex:     task.txIndex,
+				Incarnation: task.incarnation,
+				GasUsed:     gasUsed,
+				StartNs:     traceStartNs,
+				EndNs:       e.tracer.rel(),
+				WaitNs:      waitNs,
+				Flag:        TaskTraceFlagBlocked,
+			})
+		}
 		e.core.releaseExecutionData(data)
 		if e.scheduler.addDependency(task.txIndex, blockingTx) {
 			return blockSTMTask{}, false, nil
@@ -586,6 +617,23 @@ func (e *BlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, tas
 	// duration.
 	durations[task.txIndex].lastExecutionDuration = executionDuration
 
+	if e.tracer != nil {
+		gasUsed := uint64(0)
+		if data.exec != nil {
+			gasUsed = data.exec.GasUsed
+		}
+		e.tracer.add(workerID, TaskTrace{
+			Kind:        TaskTraceKindExecute,
+			TxIndex:     task.txIndex,
+			Incarnation: task.incarnation,
+			GasUsed:     gasUsed,
+			StartNs:     traceStartNs,
+			EndNs:       e.tracer.rel(),
+			WaitNs:      waitNs,
+			Flag:        TaskTraceFlagOK,
+		})
+	}
+
 	follow, ok := e.scheduler.finishExecution(task.txIndex, task.incarnation, didNotWriteNewKeys)
 	return follow, ok, nil
 }
@@ -593,16 +641,37 @@ func (e *BlockSTMExecutor) runExecuteTask(ctx context.Context, workerID int, tas
 // runValidateTask validates a previously-executed incarnation's read set. On
 // failure it converts that incarnation's writes into estimates and asks the
 // scheduler to schedule re-execution.
-func (e *BlockSTMExecutor) runValidateTask(task blockSTMTask) (blockSTMTask, bool, error) {
+func (e *BlockSTMExecutor) runValidateTask(workerID int, task blockSTMTask, waitNs int64) (blockSTMTask, bool, error) {
+	traceStartNs := int64(0)
+	if e.tracer != nil {
+		traceStartNs = e.tracer.rel()
+	}
+	traceValidate := func(flag string) {
+		if e.tracer == nil {
+			return
+		}
+		e.tracer.add(workerID, TaskTrace{
+			Kind:        TaskTraceKindValidate,
+			TxIndex:     task.txIndex,
+			Incarnation: task.incarnation,
+			StartNs:     traceStartNs,
+			EndNs:       e.tracer.rel(),
+			WaitNs:      waitNs,
+			Flag:        flag,
+		})
+	}
 	valid := e.mvmem.ValidateReadSetAt(task.txIndex, 0)
 	if valid {
+		traceValidate(TaskTraceFlagOK)
 		return blockSTMTask{}, false, nil
 	}
 	if !e.scheduler.tryValidationAbort(task.txIndex, task.incarnation) {
+		traceValidate(TaskTraceFlagStale)
 		return blockSTMTask{}, false, nil
 	}
 	prev := e.mvmem.ConvertWritesToEstimates(task.txIndex)
 	follow, ok := e.scheduler.finishValidationAbort(task.txIndex, prev)
+	traceValidate(TaskTraceFlagAbort)
 	return follow, ok, nil
 }
 

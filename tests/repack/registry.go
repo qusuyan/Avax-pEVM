@@ -63,12 +63,12 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// from the original chain) semantics: keep only per-sender nonce order, let
 	// cross-sender state conflicts reorder. Recovers most of the fill gain that
 	// the conflict-safe probe loses to hot-contract cascades.
-	"cw_fillsender":     {PolicyName: "cw_fillsender", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender},
+	"cw_fillsender": {PolicyName: "cw_fillsender", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender},
 	// cw_fillsender_foldwaw is cw_fillsender but WAW-respecting (commutative deltas
 	// gated as ordinary writes), for A/B-ing the deterministic executor on
 	// skip-WAW vs respect-WAW blocks in the e2e benchmark.
 	"cw_fillsender_foldwaw": {PolicyName: "cw_fillsender_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 21_000, ProbeTaint: ProbeTaintSender, FoldCommutative: true},
-	"cw_fillsender100k": {PolicyName: "cw_fillsender100k", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 100_000, ProbeTaint: ProbeTaintSender},
+	"cw_fillsender100k":     {PolicyName: "cw_fillsender100k", Exec: ExecMinGap, Val: ValSameWorkerPreferred, MarkFullProbeGas: 100_000, ProbeTaint: ProbeTaintSender},
 
 	// cross_worker is the recommended improved configuration the goal command
 	// targets (-policy cross_worker). Currently Knob B (validation-local); the
@@ -104,4 +104,18 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// gated as ordinary writes). Used to A/B the deterministic executor on
 	// skip-WAW (cross_worker) vs respect-WAW (this) blocks.
 	"cross_worker_foldwaw": {PolicyName: "cross_worker_foldwaw", Exec: ExecMinGap, Val: ValSameWorkerPreferred, FoldCommutative: true},
+
+	// --- premature-seal investigation (2026-07) ---
+	// cw_lazyopen keeps still-empty lanes in reserve for large-reservation
+	// singletons: placement prefers already-opened lanes (earliest feasible
+	// start) and opens the next empty lane only on a no-fit. See
+	// doc/premature_seal_investigation.md.
+	"cw_lazyopen": {PolicyName: "cw_lazyopen", Exec: ExecLazyOpen, Val: ValSameWorkerPreferred},
+	// cw_lazyopen75 warm-starts the lazy opening with ceil(3W/4) lanes already
+	// open, reserving the remaining quarter for large singletons — at W=2 all
+	// lanes are open (no reserve).
+	"cw_lazyopen75": {PolicyName: "cw_lazyopen75", Exec: ExecLazyOpen, Val: ValSameWorkerPreferred, LazyOpenWarmFrac: 0.75},
+	// cw_lazyopen80 is the ceil(4W/5) warm start: one reserve lane fewer than
+	// cw_lazyopen75 at W=8/12/16, and no reserve at all at W<=4.
+	"cw_lazyopen80": {PolicyName: "cw_lazyopen80", Exec: ExecLazyOpen, Val: ValSameWorkerPreferred, LazyOpenWarmFrac: 0.80},
 }

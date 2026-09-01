@@ -510,3 +510,166 @@ func GenerateBadBlock(parent *types.Block, engine consensus.Engine, txs types.Tr
 	// Assemble and return the final block for sealing
 	return types.NewBlock(header, txs, nil, receipts, trie.NewStackTrie(nil))
 }
+
+// TestParallelExecutorsMatchSequentialEndToEnd generates a conflict-heavy
+// chain with the serial pipeline and re-executes it through the full
+// production path (NewBlockChain -> InsertChain -> Process) under each
+// parallel executor configuration. Successful insertion is itself the
+// equivalence proof: ValidateState checks the state root, receipts root,
+// bloom, and used gas of every block against the serially-generated
+// headers. Receipts and logs are additionally compared field by field.
+//
+// The workload maximizes scheduler stress: every sender calls a counter
+// contract that read-modify-writes the same storage slot (real EVM
+// SLOAD/ADD/SSTORE conflicts), pays into one hot EOA (balance conflicts),
+// transfers to the next sender (nonce/balance chains), and one block
+// includes a contract creation.
+func TestParallelExecutorsMatchSequentialEndToEnd(t *testing.T) {
+	cpcfg := *params.TestChainConfig
+	config := &cpcfg
+	config.ShanghaiTime = u64(0)
+	config.CancunTime = u64(0)
+
+	var (
+		signer   = types.LatestSigner(config)
+		keyHexes = []string{
+			"b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291",
+			"8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a",
+			"49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee",
+			"c87509a1c067bbde78beb793e6fa76530b6382a4c0241e5e4a9ec0a0f44dc0d3",
+		}
+		keys  []*ecdsa.PrivateKey
+		addrs []common.Address
+	)
+	for _, hex := range keyHexes {
+		key, err := crypto.HexToECDSA(hex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+		addrs = append(addrs, crypto.PubkeyToAddress(key.PublicKey))
+	}
+
+	var (
+		// Counter contract: SLOAD slot0, +1, SSTORE slot0 — every call is a
+		// read-modify-write of the same slot.
+		counterAddr = common.HexToAddress("0x00000000000000000000000000000000000C0FfE")
+		counterCode = []byte{0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x00}
+		hotEOA      = common.HexToAddress("0x0000000000000000000000000000000000000B0b")
+		gasPrice    = big.NewInt(225000000000)
+	)
+
+	alloc := types.GenesisAlloc{
+		counterAddr: types.Account{Code: counterCode, Balance: big.NewInt(1), Nonce: 1},
+	}
+	for _, addr := range addrs {
+		alloc[addr] = types.Account{Balance: big.NewInt(4000000000000000000)}
+	}
+	gspec := &Genesis{
+		Config:    config,
+		Timestamp: uint64(upgrade.InitiallyActiveTime.Unix()),
+		Alloc:     alloc,
+		GasLimit:  cortina.GasLimit,
+	}
+
+	mkTx := func(key *ecdsa.PrivateKey, nonce uint64, to common.Address, amount *big.Int, gasLimit uint64, data []byte) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(nonce, to, amount, gasLimit, gasPrice, data), signer, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+
+	const numBlocks = 3
+	engine := dummy.NewCoinbaseFaker()
+	_, blocks, _, err := GenerateChainWithGenesis(gspec, engine, numBlocks, 10, func(i int, gen *BlockGen) {
+		for k, key := range keys {
+			addr := addrs[k]
+			// Read-modify-write conflict on the shared counter slot.
+			gen.AddTx(mkTx(key, gen.TxNonce(addr), counterAddr, big.NewInt(0), 60_000, nil))
+			// Hot-EOA balance conflict.
+			gen.AddTx(mkTx(key, gen.TxNonce(addr), hotEOA, big.NewInt(int64(1000+10*k+i)), ethparams.TxGas, nil))
+			// Cross-sender transfer (nonce/balance chains between senders).
+			gen.AddTx(mkTx(key, gen.TxNonce(addr), addrs[(k+1)%len(addrs)], big.NewInt(1), ethparams.TxGas, nil))
+		}
+		if i == 1 {
+			// One contract creation mid-chain (returns an empty runtime).
+			tx, err := types.SignTx(types.NewContractCreation(gen.TxNonce(addrs[0]), big.NewInt(0), 100_000, gasPrice, []byte{0x60, 0x00, 0x60, 0x00, 0xf3}), signer, keys[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen.AddTx(tx)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertAll := func(t *testing.T, cfg vm.Config) *BlockChain {
+		t.Helper()
+		chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), DefaultCacheConfig, gspec, engine, cfg, common.Hash{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := chain.InsertChain(blocks); err != nil {
+			t.Fatalf("insert with %T failed: %v", cfg.ParallelExecutionType, err)
+		}
+		return chain
+	}
+
+	// Serial reference. Also sanity-check that the conflicts were real: the
+	// counter must have been bumped once per sender per block.
+	reference := insertAll(t, vm.Config{})
+	defer reference.Stop()
+	refState, err := reference.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCounter := common.BigToHash(big.NewInt(int64(numBlocks * len(keys))))
+	if got := refState.GetState(counterAddr, common.Hash{}); got != wantCounter {
+		t.Fatalf("counter slot = %v, want %v — the workload is not exercising conflicts", got, wantCounter)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  vm.Config
+	}{
+		{"deterministic-block-stm/delta/workers=1", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 1}},
+		{"deterministic-block-stm/delta/workers=2", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 2}},
+		{"deterministic-block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"deterministic-block-stm/base/workers=4", vm.Config{
+			ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory),
+			ParallelTxnStateType:     parallel.TxnStateFactory(parallel.NewParallelBaseTxnState),
+			ParallelExecutionWorkers: 4,
+		}},
+		// Cross-checks: the pre-existing parallel executors over the same blocks.
+		{"block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"sequential-validate/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// InsertChain re-executes every block through Process with this
+			// executor and validates state root, receipts root, bloom, and
+			// used gas against the serially-generated headers.
+			chain := insertAll(t, tc.cfg)
+			defer chain.Stop()
+
+			// Belt and braces: compare receipts and logs field by field.
+			for _, block := range blocks {
+				want := reference.GetReceiptsByHash(block.Hash())
+				got := chain.GetReceiptsByHash(block.Hash())
+				if len(want) != len(got) {
+					t.Fatalf("block %d receipt count: want %d got %d", block.NumberU64(), len(want), len(got))
+				}
+				for i := range want {
+					if want[i].Status != got[i].Status ||
+						want[i].GasUsed != got[i].GasUsed ||
+						want[i].CumulativeGasUsed != got[i].CumulativeGasUsed ||
+						want[i].Bloom != got[i].Bloom ||
+						len(want[i].Logs) != len(got[i].Logs) {
+						t.Fatalf("block %d receipt %d diverged:\nwant %+v\ngot  %+v", block.NumberU64(), i, want[i], got[i])
+					}
+				}
+			}
+		})
+	}
+}

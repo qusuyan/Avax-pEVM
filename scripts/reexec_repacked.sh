@@ -8,10 +8,11 @@ SERIAL_CONFIG="firewood+serial"
 TEST_CONFIGS=(
   "firewood+parallel-sequential-validate-delta"
   "firewood+parallel-block-stm-delta"
+  "firewood+parallel-deterministic-block-stm-delta"
   "firewood+parallel-deterministic-delta"
   "firewood+parallel-deterministic-prebuilt-delta"
 )
-WORKERS=("1" "2" "4" "6" "8")
+WORKERS=("1" "2" "4" "6" "8" "10" "12" "14" "16")
 OUTPUT_DIR="output/performance/"
 
 # block_subdir_for_config selects the repacked-block subdirectory for a config
@@ -22,9 +23,10 @@ block_subdir_for_config() {
   local config="$1"
   local workers="$2"
   case "$config" in
-    *deterministic-prebuilt*) echo "cross-worker-$workers" ;;
-    *deterministic-delta*)    echo "cross-worker-$workers" ;;
-    *)                        echo "sequential-fill-$workers" ;;
+    *deterministic-prebuilt*)           echo "cw-lazyopen75-$workers" ;;
+    *deterministic-delta*)              echo "cw-lazyopen75-$workers" ;;
+    *deterministic-block-stm-delta*)    echo "cw-lazyopen75-$workers" ;;
+    *)                                  echo "sequential-fill-$workers" ;;
   esac
 }
 
@@ -102,7 +104,7 @@ else
   fi
 
   sudo sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
-  taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
+  taskset -c 0-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
     --current-state-dir=$WORK_DIR \
     --block-dir=$SERIAL_BLOCK_DIR \
     --start-block=$START_BLOCK \
@@ -137,7 +139,7 @@ for TEST_CONFIG in "${TEST_CONFIGS[@]}"; do
     fi
 
     sudo sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'
-    taskset -c 8-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
+    taskset -c 0-15 go run github.com/ava-labs/avalanchego/tests/reexecute/c \
       --current-state-dir=$WORK_DIR \
       --block-dir=$BLOCK_SUBDIR \
       --start-block=$START_BLOCK \

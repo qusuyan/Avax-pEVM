@@ -108,7 +108,9 @@ func TestMain(m *testing.M) {
 // Sweep axes:
 //   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta},
 //     deterministic_w{1,2,4,6,8}_{base,delta},
-//     deterministic-aligned_w{1,2,4,6,8}_{base,delta}
+//     deterministic-aligned_w{1,2,4,6,8}_{base,delta},
+//     block-stm_w{1,2,4,6,8}_{base,delta},
+//     deterministic-block-stm_w{1,2,4,6,8}_{base,delta}
 //   - operation: read (ReadOnly), write (WriteOnly)
 //   - zipfS: 0.0, 0.5, 1.0, 1.5, 2.0
 //   - numKeys: 1, 1000
@@ -219,7 +221,11 @@ func buildExecutorCases() []executorCase {
 		// doc/block_stm_delta_design.md).
 		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		blockSTMDelta := executorCase{name: fmt.Sprintf("block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta)
+		// Like BlockSTM, the deterministic BlockSTM store accepts both Base and
+		// Delta txn states (see doc/done/deterministic_block_stm_design.md).
+		detBlockSTMBase := executorCase{name: fmt.Sprintf("deterministic-block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
+		detBlockSTMDelta := executorCase{name: fmt.Sprintf("deterministic-block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
+		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta, detBlockSTMBase, detBlockSTMDelta)
 	}
 	return executors
 }
@@ -734,6 +740,8 @@ func buildVMConfig(cfg Config) vm.Config {
 		executorFactory = blockexecutor.Factory(newDeterministicAlignedExecutorFactory)
 	case blockexecutor.ExecutorTypeBlockSTM:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory)
+	case blockexecutor.ExecutorTypeDeterministicBlockSTM:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory)
 	default:
 		panic(fmt.Sprintf("unsupported benchmark executor type %q", cfg.executorType()))
 	}

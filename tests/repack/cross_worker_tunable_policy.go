@@ -2,6 +2,7 @@ package repack
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/libevm/common"
@@ -47,6 +48,15 @@ const (
 	// startGas/workerID. Intended to spread independent work while keeping the
 	// idle-minimizing backfill behavior for conflicting work.
 	ExecMinGapLoadTie
+	// ExecLazyOpen keeps a reserve of untouched lanes: it places on an
+	// already-opened (non-empty) lane whenever one fits, choosing the lowest
+	// feasible start gas, and only "opens" the next empty lane (lowest workerID)
+	// when no opened lane can host the candidate. Still-empty lanes therefore
+	// stay available as dedicated homes for large-reservation singletons instead
+	// of being nibbled by small round-robin fills — the premature-seal
+	// investigation's lazy-lane-opening proposal. Ranked by
+	// (emptyFlag, startGas, workerID).
+	ExecLazyOpen
 )
 
 // ValStrategy selects which worker hosts a candidate's validation task (Knob B).
@@ -139,6 +149,13 @@ type CrossWorkerTunableConfig struct {
 	// A/B the deterministic executor on skip-WAW vs respect-WAW blocks. Default
 	// false (skip WAW, the production behavior).
 	FoldCommutative bool
+
+	// LazyOpenWarmFrac (ExecLazyOpen only): fraction of lanes pre-opened at
+	// block start, rounded up — ceil(frac*W) lanes accept placements from the
+	// first transaction on, and only the remaining ceil((1-frac)*W) lanes are
+	// held in reserve for candidates that fit no opened lane. 0 keeps the fully
+	// lazy behavior (the first tx opens lane 0, reserve = W-1).
+	LazyOpenWarmFrac float64
 }
 
 type CrossWorkerTunablePolicy struct {
@@ -181,6 +198,13 @@ type CrossWorkerTunablePolicy struct {
 	// deferred in the current block, used by ProbeTaintSender to keep each
 	// sender's later transactions in nonce order.
 	deferredSenders map[common.Address]struct{}
+	// debug, when non-nil, observes every deferral and natural-seal decision
+	// (see cross_worker_debug.go). Nil in production; SetDebugHook installs it.
+	debug func(CrossWorkerDebugEvent)
+	// lazyOpenWarm is the number of lanes pre-opened at block start for
+	// ExecLazyOpen (ceil(LazyOpenWarmFrac * Workers)); lanes with workerID below
+	// it count as opened even while empty. 0 = fully lazy.
+	lazyOpenWarm int
 }
 
 func (p *CrossWorkerTunablePolicy) Name() string { return p.config.PolicyName }
@@ -197,6 +221,13 @@ func NewCrossWorkerTunablePolicy(constraints Constraints, config CrossWorkerTuna
 		config.PolicyName = "cross_worker_tunable"
 	}
 	p := &CrossWorkerTunablePolicy{constraints: constraints, config: config}
+	if config.LazyOpenWarmFrac > 0 {
+		warm := int(math.Ceil(config.LazyOpenWarmFrac * float64(constraints.Workers)))
+		if warm > int(constraints.Workers) {
+			warm = int(constraints.Workers)
+		}
+		p.lazyOpenWarm = warm
+	}
 	p.resetCurrent()
 	return p, nil
 }
@@ -271,6 +302,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	// and invert sequential order. Independent candidates fall through and keep
 	// filling the block.
 	if p.config.MarkFullProbeGas > 0 && p.mustDeferForOrder(candidate) {
+		p.debugDefer(candidate, CWReasonOrder, execFloor, validateFloor, p.constraints.GasLimit)
 		return p.deferred(candidate), nil
 	}
 
@@ -288,6 +320,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	// work, so it gets its own block rather than inflating this block's
 	// capacity denominator across all workers.
 	if p.config.DeferOversizedSingleton && minSingletonGas > p.constraints.GasLimit && len(p.placed) > 0 {
+		p.debugDefer(candidate, CWReasonOversized, execFloor, validateFloor, p.constraints.GasLimit)
 		return p.deferred(candidate), nil
 	}
 
@@ -298,7 +331,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 
 	eWorker, eStart, ePrevEnd := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if eWorker < 0 {
-		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+		return p.handleNoFit(candidate, CWReasonNoFitExec, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	eEnd := eStart + txGasUsed
 
@@ -310,6 +343,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		idle := eStart - ePrevEnd
 		remaining := queueGasLimit - ePrevEnd
 		if remaining > 0 && float64(idle) > p.config.GapDeferFrac*float64(remaining) {
+			p.debugDefer(candidate, CWReasonGap, execFloor, validateFloor, queueGasLimit)
 			return p.deferred(candidate), nil
 		}
 	}
@@ -319,7 +353,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	}
 	vWorker, vStart := p.chooseValWorker(eWorker, validateFloor, queueGasLimit)
 	if vWorker < 0 {
-		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+		return p.handleNoFit(candidate, CWReasonNoFitVal, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	vEnd := vStart + validationGasPerTx
 	p.queues[eWorker].insertTask(eStart, eEnd)
@@ -394,6 +428,17 @@ func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore u
 	case ExecMinGapLoadTie:
 		// Backfill primary (min gap), but spread on ties by least-loaded worker.
 		return execRankKey{int64(gap), int64(loadBefore), int64(workerID)}
+	case ExecLazyOpen:
+		// Opened lanes first at the earliest feasible start; a reserve lane is a
+		// last resort, so the reserve shrinks only when nothing opened fits. A
+		// lane is opened when it holds work or sits in the pre-opened warm prefix
+		// (lazyOpenWarm). Among reserve lanes startGas ties at the floor, so
+		// workerID picks the first one.
+		reserved := int64(0)
+		if loadBefore == 0 && workerID >= p.lazyOpenWarm {
+			reserved = 1
+		}
+		return execRankKey{reserved, int64(startGas), int64(workerID)}
 	default: // ExecMinGap
 		return execRankKey{int64(gap), int64(startGas), int64(workerID)}
 	}
@@ -525,17 +570,56 @@ func (p *CrossWorkerTunablePolicy) insertPlaced(packed PackedTx) {
 
 func (p *CrossWorkerTunablePolicy) handleNoFit(
 	candidate Candidate,
-	execFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
+	reason string,
+	execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
 ) (PushResult, error) {
+	fullBefore := 0
+	if p.debug != nil {
+		fullBefore = p.debugCountFull()
+	}
 	p.markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if allCrossQueuesFull(p.queues) {
 		if len(p.placed) == 0 {
 			return PushResult{}, fmt.Errorf("candidate at sequence %d does not fit on any worker (execFloor=%d, queueGasLimit=%d)", candidate.Sequence, execFloor, queueGasLimit)
 		}
+		if p.debug != nil {
+			p.debug(CrossWorkerDebugEvent{
+				Kind:          CWDebugSeal,
+				Reason:        reason,
+				Seq:           candidate.Sequence,
+				Sender:        candidate.Sender,
+				TxGasLimit:    candidate.Tx.Gas(),
+				SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
+				ExecFloor:     execFloor,
+				ValidateFloor: validateFloor,
+				QueueGasLimit: queueGasLimit,
+				QueueMaxEnd:   p.debugQueueSnapshot(),
+				FullBefore:    fullBefore,
+				FullAfter:     p.debugCountFull(),
+				PlacedTxs:     len(p.placed),
+			})
+		}
 		block, schedule := p.flush()
 		return PushResult{EmittedBlock: block, EmittedSchedule: schedule}, nil
 	}
 	// Block stays open and this candidate is deferred.
+	if p.debug != nil {
+		p.debug(CrossWorkerDebugEvent{
+			Kind:          CWDebugDefer,
+			Reason:        reason,
+			Seq:           candidate.Sequence,
+			Sender:        candidate.Sender,
+			TxGasLimit:    candidate.Tx.Gas(),
+			SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
+			ExecFloor:     execFloor,
+			ValidateFloor: validateFloor,
+			QueueGasLimit: queueGasLimit,
+			QueueMaxEnd:   p.debugQueueSnapshot(),
+			FullBefore:    fullBefore,
+			FullAfter:     p.debugCountFull(),
+			PlacedTxs:     len(p.placed),
+		})
+	}
 	return p.deferred(candidate), nil
 }
 

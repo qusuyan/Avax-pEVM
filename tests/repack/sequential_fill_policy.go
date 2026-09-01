@@ -34,7 +34,7 @@ func NewSequentialFillPolicy(constraints Constraints) (*SequentialFillPolicy, er
 	return &SequentialFillPolicy{
 		constraints: constraints,
 		current: PackedBlock{
-			GasLimit: constraints.GasLimit,
+			GasLimit: constraints.GasLimit * constraints.Workers,
 		},
 	}, nil
 }
@@ -121,7 +121,7 @@ func (p *SequentialFillPolicy) flush() *PackedBlock {
 		return nil
 	}
 	block := p.current
-	p.current = PackedBlock{GasLimit: p.constraints.GasLimit}
+	p.current = PackedBlock{GasLimit: p.GasLimit()}
 	p.usedGas = 0
 	p.lastWriterDepth = nil
 	p.lastWriterGas = nil
@@ -130,7 +130,7 @@ func (p *SequentialFillPolicy) flush() *PackedBlock {
 }
 
 func (p *SequentialFillPolicy) GasLimit() uint64 {
-	return p.constraints.GasLimit
+	return p.constraints.GasLimit * p.constraints.Workers
 }
 
 func (p *SequentialFillPolicy) NumWorkers() uint64 {

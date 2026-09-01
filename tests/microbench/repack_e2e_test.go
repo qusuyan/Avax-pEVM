@@ -138,12 +138,14 @@ const (
 	// sequential_fill it is single-worker and emits no schedule, so its one queue
 	// gets the whole block budget and it runs under the schedule-free executors.
 	packingPolicyVeryBad = "very_bad"
+	// cw_lazyopen75
+	packingPolicyLazyOpen = "cw_lazyopen75"
 )
 
 // repackWorkerCounts is the worker sweep for the parallel executors
 // (sequential-validation, block-stm, deterministic-prebuilt). It mirrors the
 // worker counts used by BenchmarkParallelEVM in benchmark_test.go.
-var repackWorkerCounts = []int{1, 2, 4, 6, 8}
+var repackWorkerCounts = []int{1, 2, 4, 6, 8, 10, 12, 14, 16}
 
 // repackPerWorkerGasLimit is the per-worker (single-lane) gas budget, held fixed across
 // the worker sweep and stored directly in repackE2EConfig.GasLimit. The genesis/block
@@ -161,18 +163,37 @@ const repackPerWorkerGasLimit = 20_000_000
 // over a packed block sequence.
 type repackExecSpec struct{ name, typ string }
 
-// repackParallelExecutors lists the parallel executors replayed per packing: every
+// repackParallelExecutors lists the executors replayed per packing: every
 // executor on cross_worker (incl. the schedule-consuming deterministic-prebuilt) and
 // all but deterministic-prebuilt on sequential_fill (which emits no schedule).
+// deterministic-block-stm is schedule-free like block-stm, so it replays any
+// packing; on the cross-worker packings (cross_worker_foldwaw, cw_lazyopen75)
+// it lines up against the other schedule-deterministic executors
+// (deterministic, deterministic-prebuilt). The "serial" entry is the native
+// serial baseline (no executor type): it runs only on the single-lane (w1)
+// packing, once per (zipf, packing).
 func repackParallelExecutors() map[string][]repackExecSpec {
 	return map[string][]repackExecSpec{
 		packingPolicySequentialFill: {
+			{"serial", ""},
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
+		},
+		// cross_worker currently hosts only the serial baseline: it is packed
+		// (and its w1 baseline measured) by the mempool sweep, which runs no
+		// parallel executors on it.
+		packingPolicyCrossWorker: {
+			{"serial", ""},
 		},
 		packingPolicyCrossWorkerFoldWAW: {
 			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
+			{"deterministic-block-stm", blockexecutor.ExecutorTypeDeterministicBlockSTM},
+		},
+		packingPolicyLazyOpen: {
+			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
+			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
+			{"deterministic-block-stm", blockexecutor.ExecutorTypeDeterministicBlockSTM},
 		},
 		packingPolicyVeryBad: {
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
@@ -277,9 +298,11 @@ func (c repackE2EConfig) mempoolScale() float64 {
 // from a geometric distribution — DeltaTxnState, Firewood, TargetBlocks=20, TTL=3,
 // default 8× mempool (defaultMempoolScale).
 //
-// Swept: Zipf; packing × executor (seqfill: serial/seq-validate/block-stm/
-// deterministic; cross_worker: those plus deterministic-prebuilt); and worker
-// count for the parallel executors (serial is single-threaded, one case/packing).
+// Swept: Zipf; packing × executor (see repackParallelExecutors: seqfill hosts
+// the schedule-free executors seq-validate/block-stm/deterministic-block-stm,
+// cross_worker_foldwaw the schedule-deterministic set deterministic/
+// deterministic-prebuilt/deterministic-block-stm); and worker count for the
+// parallel executors (serial is single-threaded, one case/packing).
 //
 // Sub-benchmark naming: zipf_{z}/{packing}/{executor}[/w{w}].
 func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
@@ -305,6 +328,35 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		}
 		base.TargetBlocks = n
 	}
+	// REPACK_KEYS_PER_TX / REPACK_HASH_ROUNDS / REPACK_OPERATION override the
+	// workload shape (means of the per-tx geometric distributions and the contract
+	// operation). Defaults are unchanged when unset. REPACK_OPERATION accepts
+	// "readonly" (readSlots: one SLOAD per key) or "readwrite" (hashSlots:
+	// SLOAD+KECCAK+SSTORE per key).
+	if v := os.Getenv("REPACK_KEYS_PER_TX"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			b.Fatalf("REPACK_KEYS_PER_TX: parse %q: %v", v, err)
+		}
+		base.KeysPerTx = n
+	}
+	if v := os.Getenv("REPACK_HASH_ROUNDS"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 1 {
+			b.Fatalf("REPACK_HASH_ROUNDS: parse %q: %v", v, err)
+		}
+		base.HashRounds = n
+	}
+	if v := os.Getenv("REPACK_OPERATION"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "readonly":
+			base.Operation = ReadOnly
+		case "readwrite":
+			base.Operation = ReadWrite
+		default:
+			b.Fatalf("REPACK_OPERATION: unknown value %q (want readonly|readwrite)", v)
+		}
+	}
 	zipfVals := []float64{0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0}
 	// REPACK_ZIPF (comma-separated floats) restricts the swept Zipf values. The
 	// worker sweep (x = worker count) fixes Zipf at a single value, so setting e.g.
@@ -327,7 +379,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 	// built and run, e.g. REPACK_PACKINGS=cross_worker. Setups are constructed
 	// unconditionally per packing (before the -bench filter), so this avoids paying
 	// the packing cost of policies a focused run does not need.
-	packings := []string{packingPolicySequentialFill, packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW, packingPolicyVeryBad}
+	packings := []string{packingPolicySequentialFill, packingPolicyLazyOpen, packingPolicyCrossWorkerFoldWAW}
 	if v := os.Getenv("REPACK_PACKINGS"); v != "" {
 		want := make(map[string]bool)
 		for _, p := range strings.Split(v, ",") {
@@ -375,25 +427,31 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		for _, packing := range packings {
 			tag := packingTag(packing)
 
-			// serial baseline: native executor on the single-lane (1× per-worker) block.
-			serCfg := base
-			serCfg.ZipfS, serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit = zs, packing, 1, repackPerWorkerGasLimit
-			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(42, 0)))
-			serGas := serCfg.blockGasLimit()
-			b.Run(fmt.Sprintf("zipf_%.2f/%s/serial", zs, tag), func(b *testing.B) {
-				runRepackExecution(b, serSetup, nil, "", 0, serGas)
-			})
-
-			// Parallel executors swept over worker counts; pack once per (packing, w),
-			// then replay the same blocks under each executor. GasLimit holds the fixed
-			// per-worker budget; the block total is per-worker × w (blockGasLimit).
+			// Executors swept over worker counts; pack once per (packing, w),
+			// then replay the same blocks under each executor. GasLimit holds the
+			// fixed per-worker budget; the block total is per-worker × w
+			// (blockGasLimit). The "serial" entry replays the single-lane (w1)
+			// packing under the native executor, so it runs only in the w1
+			// iteration — one case per (zipf, packing).
 			for _, w := range workerCounts {
+				if w != 8 && w != 16 && zs != 0 && zs != 1 && zs != 1.5 {
+					continue
+				}
 				packCfg := base
 				packCfg.ZipfS, packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit = zs, packing, w, repackPerWorkerGasLimit
 				setup, schedules := newRepackE2ESetup(b, packCfg, rand.New(rand.NewPCG(seed, 0)))
 				gas := packCfg.blockGasLimit()
 				for _, ex := range parallelExecutors[packing] {
 					setup, schedules, ex, w, gas := setup, schedules, ex, w, gas
+					if ex.name == "serial" {
+						if w != 1 {
+							continue
+						}
+						b.Run(fmt.Sprintf("zipf_%.2f/%s/%s", zs, tag, ex.name), func(b *testing.B) {
+							runRepackExecution(b, setup, nil, "", 0, gas)
+						})
+						continue
+					}
 					b.Run(fmt.Sprintf("zipf_%.2f/%s/%s/w%d", zs, tag, ex.name, w), func(b *testing.B) {
 						runRepackExecution(b, setup, schedules, ex.typ, w, gas)
 					})
@@ -457,19 +515,12 @@ func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
 			tag := packingTag(packing)
 			scaleTag := fmt.Sprintf("%g", scale)
 
-			// serial baseline: native executor on the single-lane (1× per-worker) block.
-			serCfg := base
-			serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit, serCfg.MempoolScale =
-				packing, 1, repackPerWorkerGasLimit, scale
-			serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(seed, 0)))
-			serGas := serCfg.blockGasLimit()
-			b.Run(fmt.Sprintf("mempool_%s/%s/serial", scaleTag, tag), func(b *testing.B) {
-				runRepackExecution(b, serSetup, nil, "", 0, serGas)
-			})
-
-			// Parallel executors at the fixed worker count; pack once per (packing,
-			// scale), then replay the same blocks under each executor. GasLimit holds the
-			// fixed per-worker budget; the block total is per-worker × w (blockGasLimit).
+			// Executors at the fixed sweep worker count; pack once per (packing,
+			// scale), then replay the same blocks under each executor. GasLimit
+			// holds the fixed per-worker budget; the block total is per-worker × w
+			// (blockGasLimit). The "serial" entry replays its own single-lane
+			// (w1) packing under the native executor — one case per
+			// (scale, packing).
 			w := repackMempoolSweepWorkers
 			packCfg := base
 			packCfg.PackingPolicy, packCfg.NumWorkers, packCfg.GasLimit, packCfg.MempoolScale =
@@ -478,6 +529,17 @@ func BenchmarkRepackMempoolSweepMicrobench(b *testing.B) {
 			gas := packCfg.blockGasLimit()
 			for _, ex := range parallelExecutors[packing] {
 				setup, schedules, ex, gas := setup, schedules, ex, gas
+				if ex.name == "serial" {
+					serCfg := base
+					serCfg.PackingPolicy, serCfg.NumWorkers, serCfg.GasLimit, serCfg.MempoolScale =
+						packing, 1, repackPerWorkerGasLimit, scale
+					serSetup, _ := newRepackE2ESetup(b, serCfg, rand.New(rand.NewPCG(seed, 0)))
+					serGas := serCfg.blockGasLimit()
+					b.Run(fmt.Sprintf("mempool_%s/%s/%s", scaleTag, tag, ex.name), func(b *testing.B) {
+						runRepackExecution(b, serSetup, nil, "", 0, serGas)
+					})
+					continue
+				}
 				b.Run(fmt.Sprintf("mempool_%s/%s/%s/w%d", scaleTag, tag, ex.name, w), func(b *testing.B) {
 					runRepackExecution(b, setup, schedules, ex.typ, w, gas)
 				})
@@ -799,6 +861,8 @@ func buildRepackVMConfig(cfg repackE2EConfig) vm.Config {
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicPrebuilt:
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicPrebuiltExecutorFactory)
+	case blockexecutor.ExecutorTypeDeterministicBlockSTM:
+		factory = blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory)
 	default:
 		panic(fmt.Sprintf("unsupported repack executor type %q", cfg.ExecutorType))
 	}
@@ -1293,6 +1357,8 @@ func packingTag(policy string) string {
 		return "cwfoldwaw"
 	case packingPolicyVeryBad:
 		return "verybad"
+	case packingPolicyLazyOpen:
+		return "cwlazyopen"
 	default:
 		return policy
 	}
@@ -1307,7 +1373,7 @@ func newRepackE2EPolicy(cfg repackE2EConfig) (repack.Policy, error) {
 			GasLimit:         cfg.blockGasLimit(),
 			LookaheadBatches: 1,
 		})
-	case packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW:
+	case packingPolicyCrossWorker, packingPolicyCrossWorkerFoldWAW, packingPolicyLazyOpen:
 		// Cross-worker gives each of its workers lanes exactly the per-worker budget;
 		// the block total is therefore per-worker × workers (= blockGasLimit). The
 		// _foldwaw variant is identical except it gates commutative deltas as writes.

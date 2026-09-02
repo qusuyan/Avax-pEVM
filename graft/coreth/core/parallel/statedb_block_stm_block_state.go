@@ -397,40 +397,65 @@ func (b *StateDBBlockSTMBlockState) Read(addr common.Address, key AccountFieldKe
 	if key.Kind == StateObjectBalance {
 		return b.readBalance(addr, txIndex, workerID)
 	}
-	if account := b.loadAccount(addr); account != nil {
-		// EIP-6780 / destruct visibility: if the newest lifecycle entry before
-		// this snapshot is a self-destruct (exists=false), the account is gone for
-		// this and later txs (until a re-creation, which would publish exists=true
-		// and be the newer entry). All non-balance fields therefore read empty,
-		// even though the per-field history may still hold the pre-destruct value.
-		// This mirrors the canonical StateDB (Finalise deletes the object so later
-		// txs read nothing) and WriteBack's shouldApplyField rule. Balance is
-		// resolved by readBalance above (a destruct emits a zeroing Set entry).
-		if existEntry, ok := account.existence.newestBefore(txIndex); ok {
-			if existEntry.isEstimate {
-				return nil, &ErrEstimateDependency{BlockingTx: existEntry.txIndex}
-			}
-			if !existEntry.exists {
-				return &VersionedValue{
-					Value:   StateObjectValue{},
-					Version: BlockSTMVersion(existEntry.txIndex, existEntry.incarnation),
-				}, nil
-			}
-		}
-		if history := account.objectHistory(key); history != nil {
-			entry, ok := history.newestBefore(txIndex)
-			if ok {
-				if entry.isEstimate {
-					return nil, &ErrEstimateDependency{BlockingTx: entry.txIndex}
-				}
-				return &VersionedValue{
-					Value:   entry.value,
-					Version: BlockSTMVersion(entry.txIndex, entry.incarnation),
-				}, nil
-			}
-		}
+	value, version, estimateTx, found := b.resolveFieldRead(b.loadAccount(addr), key, txIndex)
+	if estimateTx >= 0 {
+		return nil, &ErrEstimateDependency{BlockingTx: estimateTx}
+	}
+	if found {
+		return &VersionedValue{Value: value, Version: version}, nil
 	}
 	return b.readBaseline(addr, key, workerID)
+}
+
+// resolveFieldRead resolves the value and version a reader at txIndex
+// observes for a non-balance field, applying the lifecycle-visibility rule
+// of WriteBack's shouldApplyField at snapshot granularity:
+//   - a self-destruct shadows every non-balance field at the destruct's
+//     version, even though the per-field history may still hold the
+//     pre-destruct value (mirrors the canonical StateDB, where Finalise
+//     deletes the object so later txs read nothing);
+//   - a (re-)creation voids field writes older than itself, and an account
+//     (re-)created in-block reads empty rather than falling through to the
+//     baseline (CreateAccount resets every non-balance field).
+//
+// Both Read and validation's currentValueVersion MUST resolve through this
+// helper: if validation resolves a version Read cannot record, a
+// destruct-shadow read can never validate (abort/re-execute livelock,
+// observed on mainnet block 26,416,130); if Read observes a value validation
+// does not re-derive, a stale pre-destruct read validates clean (silent
+// divergence). Balance is excluded — it is resolved by the aggregation fold,
+// where a destruct's zeroing Set entry applies the shadow naturally.
+//
+// estimateTx >= 0 reports a blocking estimate; found=false means the reader
+// falls through to the baseline at COMMITTED_VERSION. A field entry dead
+// under the lifecycle rule never blocks on its estimate flag: it cannot
+// affect the result, so depending on it would be a spurious dependency.
+func (b *StateDBBlockSTMBlockState) resolveFieldRead(account *blockSTMAccountState, key AccountFieldKey, txIndex int) (value StateObjectValue, version ObjectVersion, estimateTx int, found bool) {
+	if account == nil {
+		return StateObjectValue{}, 0, -1, false
+	}
+	life, hasLife := account.existence.newestBefore(txIndex)
+	if hasLife && life.isEstimate {
+		return StateObjectValue{}, 0, life.txIndex, false
+	}
+	if hasLife && !life.exists {
+		return StateObjectValue{}, BlockSTMVersion(life.txIndex, life.incarnation), -1, true
+	}
+	if history := account.objectHistory(key); history != nil {
+		if entry, ok := history.newestBefore(txIndex); ok {
+			if hasLife && entry.txIndex < life.txIndex {
+				return StateObjectValue{}, BlockSTMVersion(life.txIndex, life.incarnation), -1, true
+			}
+			if entry.isEstimate {
+				return StateObjectValue{}, 0, entry.txIndex, false
+			}
+			return entry.value, BlockSTMVersion(entry.txIndex, entry.incarnation), -1, true
+		}
+	}
+	if hasLife {
+		return StateObjectValue{}, BlockSTMVersion(life.txIndex, life.incarnation), -1, true
+	}
+	return StateObjectValue{}, 0, -1, false
 }
 
 // readBalance walks the per-account balance history, folding Set/Delta entries
@@ -941,23 +966,19 @@ func (b *StateDBBlockSTMBlockState) validateReadSetAt(rs *TxReadSet, txIndex int
 // currentValueVersion resolves the version a successor would observe right
 // now for (account, key) at txIndex. The bool tells the caller whether the
 // resolution is meaningful: an Estimate marker means we cannot validate yet
-// (treat as mismatch and keep validation paused).
+// (treat as mismatch and keep validation paused). Resolution goes through
+// resolveFieldRead so validation observes exactly the version Read records —
+// including the lifecycle shadow versions a destruct or (re-)creation
+// imposes on every field, which the per-field history alone cannot produce.
 func (b *StateDBBlockSTMBlockState) currentValueVersion(account *blockSTMAccountState, key AccountFieldKey, txIndex int) (ObjectVersion, bool) {
-	if account == nil {
-		return COMMITTED_VERSION, true
-	}
-	history := account.objectHistory(key)
-	if history == nil {
-		return COMMITTED_VERSION, true
-	}
-	entry, ok := history.newestBefore(txIndex)
-	if !ok {
-		return COMMITTED_VERSION, true
-	}
-	if entry.isEstimate {
+	_, version, estimateTx, found := b.resolveFieldRead(account, key, txIndex)
+	if estimateTx >= 0 {
 		return 0, false
 	}
-	return BlockSTMVersion(entry.txIndex, entry.incarnation), true
+	if !found {
+		return COMMITTED_VERSION, true
+	}
+	return version, true
 }
 
 func (b *StateDBBlockSTMBlockState) currentExistsVersion(account *blockSTMAccountState, txIndex int) (ObjectVersion, bool) {

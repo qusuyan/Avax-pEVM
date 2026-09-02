@@ -49,6 +49,12 @@ type DeterministicExecutor struct {
 	core       *executorCore
 	txMeta     []slotMeta
 	txExecData []slotData
+
+	// tracer collects per-task gas/time traces when
+	// CORETH_PARALLEL_TASK_TRACE_FILE is set; nil otherwise (see
+	// task_trace.go). Purely observational: it never touches the worker gas
+	// clock or the slot state machine.
+	tracer *taskTracer
 }
 
 // newDeterministicExecutor builds the deterministic executor. The admission
@@ -102,6 +108,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 	receipts := make(types.Receipts, txCount)
 	durations := make([]slotDurations, txCount)
 	blockStart := time.Now()
+	e.tracer = newTaskTracerIfEnabled(workers, txCount, func() int64 { return int64(time.Since(blockStart)) })
 
 	storeErr := func(err error) {
 		if err == nil {
@@ -135,7 +142,8 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 			// busy-wait plus the scheduling probes around it), i.e. spin-wait.
 			spinStart := time.Now()
 			claim, err := e.acquireNextTask(ctx, workerID, previousTask, previousTx, &stop, &nextExecToIssue, workerDone)
-			spinNanos += int64(time.Since(spinStart))
+			waitNs := int64(time.Since(spinStart))
+			spinNanos += waitNs
 			if err != nil {
 				storeErr(err)
 				return
@@ -144,7 +152,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 			case deterministicTaskNone:
 				return
 			case deterministicTaskValidate:
-				err := e.runValidationTask(workerCtx, workerID, claim.txIndex, receipts, durations, blockStart)
+				err := e.runValidationTask(workerCtx, workerID, claim.txIndex, receipts, durations, blockStart, waitNs)
 				if err != nil {
 					storeErr(err)
 					return
@@ -152,7 +160,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 				previousTask = deterministicTaskValidate
 				previousTx = claim.txIndex
 			case deterministicTaskExecute:
-				err := e.runExecutionTask(workerCtx, workerID, claim.txIndex, durations, blockStart)
+				err := e.runExecutionTask(workerCtx, workerID, claim.txIndex, durations, blockStart, waitNs)
 				if err != nil {
 					storeErr(err)
 					return
@@ -225,6 +233,7 @@ func (e *DeterministicExecutor) Run(ctx context.Context) (RunResult, error) {
 		WriteSetCommitGasRatios:    writeSetCommitGasRatios,
 		TotalWorkerRunTime:         time.Duration(totalWorkerNanos.Load()),
 		TotalSpinWaitTime:          time.Duration(totalSpinNanos.Load()),
+		TaskTraces:                 e.tracer.merge(),
 	}, nil
 }
 
@@ -391,7 +400,12 @@ func (e *DeterministicExecutor) runExecutionTask(
 	txIndex int,
 	durations []slotDurations,
 	blockStart time.Time,
+	waitNs int64,
 ) error {
+	traceStartNs := int64(0)
+	if e.tracer != nil {
+		traceStartNs = e.tracer.rel()
+	}
 	workerGas, err := e.core.workerGasConsumed(workerID)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
@@ -416,6 +430,30 @@ func (e *DeterministicExecutor) runExecutionTask(
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
 	durations[txIndex].firstExecutionRatio = runtimeGasRatio(workerGas-executionStartGas, executionDuration)
+	// The trace row is assembled BEFORE the publication stores: once slotReady
+	// is visible another worker can validate, commit, and recycle `data` while
+	// we would still be reading it. Nothing here touches the slot ordering.
+	if e.tracer != nil {
+		tr := TaskTrace{
+			Kind:     TaskTraceKindExecute,
+			TxIndex:  txIndex,
+			ClaimGas: executionStartGas,
+			EndGas:   workerGas,
+			StartNs:  traceStartNs,
+			EndNs:    e.tracer.rel(),
+			WaitNs:   waitNs,
+			Flag:     TaskTraceFlagOK,
+			DataLen:  len(e.core.txs[txIndex].Data()),
+		}
+		if data.exec != nil {
+			tr.GasUsed = data.exec.GasUsed
+		}
+		if bts, ok := data.txState.(blockSTMTxAccessor); ok {
+			tr.ReadAccts, tr.ReadObjs, tr.CodeAccts = summarizeReadSet(bts.ReadSet())
+			tr.WriteAccts, tr.WriteObjs = summarizeWriteSet(bts.WriteSet())
+		}
+		e.tracer.add(workerID, tr)
+	}
 	e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txExecData[txIndex].data.Store(data)
 	e.txMeta[txIndex].state.Store(slotReady)
@@ -429,7 +467,12 @@ func (e *DeterministicExecutor) runValidationTask(
 	receipts types.Receipts,
 	durations []slotDurations,
 	blockStart time.Time,
+	waitNs int64,
 ) error {
+	traceStartNs := int64(0)
+	if e.tracer != nil {
+		traceStartNs = e.tracer.rel()
+	}
 	workerGas, err := e.core.workerGasConsumed(workerID)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
@@ -453,8 +496,14 @@ func (e *DeterministicExecutor) runValidationTask(
 	}
 	durations[txIndex].readSetValidation = validateDuration
 	durations[txIndex].readSetValidationRatio = runtimeGasRatio(workerGas-validationStartGas, validateDuration)
+	wasReexecuted := false
 	if !valid {
+		wasReexecuted = true
 		reexecutionStartGas := workerGas
+		reexecTraceStartNs := int64(0)
+		if e.tracer != nil {
+			reexecTraceStartNs = e.tracer.rel()
+		}
 		start := time.Now()
 		// reexecution without resampling read version - since there will not be any concurrent writes
 		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, validateVersion)
@@ -473,6 +522,26 @@ func (e *DeterministicExecutor) runValidationTask(
 			return &TxIndexedError{Index: txIndex, Err: err}
 		}
 		durations[txIndex].reExecutionRatio = runtimeGasRatio(workerGas-reexecutionStartGas, reexecutionDuration)
+		// Inline re-execution shows up as its own E row (incarnation 1) so
+		// execution attempts stay one-row-per-attempt across executors. It
+		// overlaps the surrounding V row's span by construction.
+		if e.tracer != nil {
+			tr := TaskTrace{
+				Kind:        TaskTraceKindExecute,
+				TxIndex:     txIndex,
+				Incarnation: 1,
+				ClaimGas:    reexecutionStartGas,
+				EndGas:      workerGas,
+				StartNs:     reexecTraceStartNs,
+				EndNs:       e.tracer.rel(),
+				Flag:        TaskTraceFlagOK,
+				DataLen:     len(e.core.txs[txIndex].Data()),
+			}
+			if data.exec != nil {
+				tr.GasUsed = data.exec.GasUsed
+			}
+			e.tracer.add(workerID, tr)
+		}
 	}
 
 	writeSetCommitStartGas := workerGas
@@ -491,6 +560,19 @@ func (e *DeterministicExecutor) runValidationTask(
 		if err != nil {
 			e.txMeta[txIndex].state.Store(slotReady)
 			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+	}
+	// Trace fields sourced from `data` must be captured before commitTx /
+	// releaseExecutionData recycle it into the pool.
+	var traceGasUsed uint64
+	var traceReads uint64
+	if e.tracer != nil {
+		if data.exec != nil {
+			traceGasUsed = data.exec.GasUsed
+		}
+		if bts, ok := data.txState.(blockSTMTxAccessor); ok {
+			_, robjs, _ := summarizeReadSet(bts.ReadSet())
+			traceReads = uint64(robjs)
 		}
 	}
 	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
@@ -522,6 +604,27 @@ func (e *DeterministicExecutor) runValidationTask(
 	e.txMeta[txIndex].commitCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txMeta[txIndex].state.Store(slotCommitted)
 	receipts[txIndex] = result.Receipt
+	// V row spans validate + optional inline re-execution + commit; the
+	// re-execution also emitted its own E row above. Assembled from values
+	// captured before the data release; nothing here touches slot ordering.
+	if e.tracer != nil {
+		flag := TaskTraceFlagOK
+		if wasReexecuted {
+			flag = TaskTraceFlagAbort
+		}
+		e.tracer.add(workerID, TaskTrace{
+			Kind:     TaskTraceKindValidate,
+			TxIndex:  txIndex,
+			ClaimGas: validationStartGas,
+			EndGas:   workerGas,
+			GasUsed:  traceGasUsed,
+			Reads:    traceReads,
+			StartNs:  traceStartNs,
+			EndNs:    e.tracer.rel(),
+			WaitNs:   waitNs,
+			Flag:     flag,
+		})
+	}
 	return nil
 }
 

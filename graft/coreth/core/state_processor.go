@@ -171,6 +171,13 @@ func (p *StateProcessor) processParallel(block *types.Block, parent *types.Heade
 	for _, receipt := range result.Receipts {
 		allLogs = append(allLogs, receipt.Logs...)
 	}
+	// Per-task trace instrumentation (no-op unless
+	// CORETH_PARALLEL_TASK_TRACE_FILE is set): the executor cannot see the
+	// block, so the traces are tagged with the block number here, where both
+	// the block and the RunResult are in hand.
+	if len(result.TaskTraces) > 0 {
+		blockexecutor.WriteTaskTraces(block.NumberU64(), result.TaskTraces)
+	}
 	txFistExecFinishTimer.Inc(result.FirstExecFinish.Nanoseconds())
 	workerRunTimer.Inc(result.TotalWorkerRunTime.Nanoseconds())
 	workerSpinWaitTimer.Inc(result.TotalSpinWaitTime.Nanoseconds())

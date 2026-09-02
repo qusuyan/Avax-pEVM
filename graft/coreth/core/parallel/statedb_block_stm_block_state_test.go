@@ -136,13 +136,17 @@ func TestBlockSTMRetractsKeysRemovedAcrossIncarnations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read slotB: %v", err)
 	}
-	// Empty baseline + retracted in-block history collapses to a zero
-	// StateObjectValue at COMMITTED_VERSION.
-	if got.Version != COMMITTED_VERSION {
-		t.Fatalf("slotB should resolve to committed baseline, got version %d", got.Version)
+	// The retracted slotB write is gone from the field history, but the
+	// account was created in-block at (0,1): the lifecycle rule resolves the
+	// read to empty AT THE CREATE'S VERSION rather than falling through to
+	// the baseline. This keeps the read canonically correct when the
+	// baseline holds a pre-create value, and makes the read depend on the
+	// create so it invalidates if a re-execution retracts the CreateAccount.
+	if got.Version != BlockSTMVersion(0, 1) {
+		t.Fatalf("slotB should resolve to the create's version, got version %d", got.Version)
 	}
 	if v, ok := got.Value.Storage(); ok && v != (common.Hash{}) {
-		t.Fatalf("slotB should be zero baseline, got %v", v)
+		t.Fatalf("slotB should read empty under the in-block create, got %v", v)
 	}
 }
 

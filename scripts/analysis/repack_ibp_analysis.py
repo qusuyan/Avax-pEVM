@@ -31,7 +31,9 @@ self-contained function so it can be tuned independently:
 
 With --voluntary-only a second copy of all three figures, restricted to blocks the
 packer emitted voluntarily (forced=0 in the IBP metadata), is written to a voluntary/
-subdirectory. Styling matches scripts/analysis/repack_overhead_analysis.py.
+subdirectory; sequential-fill blocks are always treated as voluntarily emitted (their
+IBP files carry no `forced` column). Styling matches
+scripts/analysis/repack_overhead_analysis.py.
 """
 from __future__ import annotations
 
@@ -45,13 +47,14 @@ import pandas as pd
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 
 # Figure style aligned with scripts/analysis/repack_overhead_analysis.py (and
 # reexec_repack_analysis.py): compact, frameless legend, thin ticks. Saved at SAVE_DPI.
-SAVE_DPI = 130
+SAVE_DPI = 300
 plt.rcParams["font.size"] = "8"
 plt.rcParams["lines.markersize"] = 4
-plt.rcParams["axes.linewidth"] = 0.6
+plt.rcParams["lines.linewidth"] = 1.2
 plt.rcParams["xtick.major.size"] = 2
 plt.rcParams["ytick.major.size"] = 2
 plt.rcParams["xtick.major.width"] = 0.6
@@ -63,6 +66,8 @@ plt.rcParams["legend.handlelength"] = 1.4
 plt.rcParams["legend.handletextpad"] = 0.5
 plt.rcParams["legend.labelspacing"] = 0.2
 plt.rcParams["legend.columnspacing"] = 1.5
+plt.rcParams['axes.spines.top'] = False
+plt.rcParams['axes.spines.right'] = False
 
 # The gas-weighted IBP column. `forced` is loaded too so --voluntary-only can keep
 # only blocks the packer emitted voluntarily (forced=0); tx_count is retained for
@@ -79,9 +84,10 @@ FILE_RE = re.compile(r"^(?P<policy>.+)-(?P<workers>\d+)-ibp$")
 # policy (see block_subdir_for_config in reexec_repacked.sh); it labels the same as
 # ``cw-fill21k``. Unknown policies fall back to the raw policy string.
 POLICY_LABELS = {
-    "cw-fill21k": "Per-worker Gas Limit",
-    "cross-worker": "Per-worker Gas Limit",
-    "sequential-fill": "Block-level Gas Limit",
+    "cw-fill21k": "Per-worker",
+    "cw-lazyopen75": "Per-worker",
+    "cross-worker": "Per-worker",
+    "sequential-fill": "Block-level",
 }
 
 # Canonical plotting/legend/panel order for the packing policies, matching IBP_PACKINGS
@@ -89,26 +95,32 @@ POLICY_LABELS = {
 # policies appear in the same order across every figure. Policies not listed here are
 # ordered after these, alphabetically. cw-fill21k and cross-worker are the two names for
 # the per-worker policy across datasets.
-POLICY_ORDER = ("sequential-fill", "cw-fill21k", "cross-worker")
+POLICY_ORDER = ("sequential-fill", "cw-fill21k", "cross-worker", "cw-lazyopen75")
 
 # Fixed (line color, marker) per packing policy, so a policy renders in ONE identity in
 # every figure regardless of how many policies are present or their sort order -- the
 # per-series analog of the fixed per-executor identity in reexec_repack_analysis.py.
-# Colors come from microbench_analysis.py's COLOR_CYCLE and markers from its MARKERS:
-# Block-level Gas Limit is blue+square, Per-worker Gas Limit is orange+round (the
-# ``cross-worker`` layout alias shares the per-worker style).
+# Deliberately DISJOINT from the executor palette (blue/green/orange/red/purple with
+# o/s/^/D/v/P markers in reexec_repack_analysis.py / repack_sweep_analysis.py /
+# microbench_analysis.py) so a packing-policy line can never be mistaken for an
+# executor line: Block-level Gas Limit is teal+X, Per-worker Gas Limit is
+# magenta+pentagon (the ``cross-worker`` layout alias shares the per-worker style).
+# Kept in sync with PACKING_STYLE in repack_sweep_analysis.py so a policy reads the
+# same across the synthetic-sweep and production-trace IBP figures.
 POLICY_STYLE = {
-    "sequential-fill": ("#1f77b4", "s"),  # Block-level Gas Limit
-    "cw-fill21k": ("#ff7f0e", "o"),       # Per-worker Gas Limit
-    "cross-worker": ("#ff7f0e", "o"),     # Per-worker Gas Limit (layout alias)
+    "sequential-fill": ("tab:cyan", "X"),  # Block-level Gas Limit
+    "cw-fill21k": ("tab:brown", "p"),       # Per-worker Gas Limit
+    "cw-lazyopen75": ("tab:brown", "p"),       # Per-worker Gas Limit
+    "cross-worker": ("tab:brown", "p"),     # Per-worker Gas Limit (layout alias)
 }
 # Distinct (color, marker) pairs for any policy not named in POLICY_STYLE, assigned by
-# first-seen position. Kept clear of the fixed colors above.
+# first-seen position. Kept clear of the fixed policy colors above AND of the executor
+# palette.
 POLICY_STYLE_FALLBACK = [
-    ("#2ca02c", "^"),
-    ("#d62728", "D"),
-    ("#8c564b", "v"),
-    ("#e377c2", "P"),
+    ("#bcbd22", "h"),
+    ("#8c564b", "<"),
+    ("#7f7f7f", ">"),
+    ("#9edae5", "*"),
 ]
 
 # Color per worker count, reused across policy subplots for consistency. Mirrors the
@@ -161,7 +173,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--format",
-        choices=["pdf", "png"],
+        choices=["pdf", "png", "pgf"],
         default="pdf",
         help="Output image format (default: %(default)s).",
     )
@@ -170,9 +182,19 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Also emit a second plot set (in a voluntary/ subdir) restricted to "
         "blocks the packer emitted voluntarily -- i.e. forced=0 in the IBP "
-        "metadata. Blocks forced out at a batch boundary (forced=1) are skipped.",
+        "metadata. Blocks forced out at a batch boundary (forced=1) are skipped. "
+        "sequential-fill blocks are always treated as voluntarily emitted.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.format == "pgf":
+        matplotlib.use("pgf")
+        matplotlib.rcParams.update({
+            "pgf.texsystem": "pdflatex",    # Use pdflatex, xelatex, or lualatex
+            "font.family": "serif",         # Match document font family
+            "text.usetex": True,            # Process text/math via LaTeX
+            "pgf.rcfonts": False,           # Prevent Matplotlib from forcing its own fonts
+        })
+    return args
 
 
 def policy_label(policy: str) -> str:
@@ -206,20 +228,31 @@ def filter_voluntary(
 ) -> dict[str, dict[int, pd.DataFrame]]:
     """Return a copy of by_policy keeping only voluntarily-emitted blocks (forced=0).
     Blocks the packer was forced to cut (forced=1, e.g. batch-boundary tail blocks
-    that ran out of transactions) are dropped, as is any (policy, workers) frame that
-    becomes empty."""
+    that ran out of transactions) are dropped. A (policy, workers) frame with no
+    voluntary blocks at all falls back to its first block (with a warning) so the
+    configuration still appears in the voluntary figures. Only a frame whose IBP
+    file carries no `forced` column (older sequential-fill IBP files don't
+    instrument forced emission) passes through unfiltered, with a note."""
     out: dict[str, dict[int, pd.DataFrame]] = {}
     for policy, by_workers in by_policy.items():
         kept: dict[int, pd.DataFrame] = {}
         for w, frame in by_workers.items():
             if "forced" not in frame.columns:
-                raise ValueError(
-                    f"{policy} at {w}w has no 'forced' column; cannot resolve "
-                    "voluntarily-emitted blocks for --voluntary-only"
+                print(
+                    f"Note: {policy} at {w}w has no 'forced' column; treating "
+                    "all its blocks as voluntarily emitted."
                 )
+                kept[w] = frame
+                continue
             f = frame.loc[frame["forced"] == 0]
-            if not f.empty:
-                kept[w] = f.reset_index(drop=True)
+            if f.empty:
+                print(
+                    f"WARNING: {policy} at {w}w has no voluntarily-emitted "
+                    "blocks; including its first block in the voluntary "
+                    "figures instead."
+                )
+                f = frame.iloc[[0]]
+            kept[w] = f.reset_index(drop=True)
         if kept:
             out[policy] = kept
     return out
@@ -264,31 +297,51 @@ def load_ibp_files(
 # -----------------------------------------------------------------------------
 
 
+def fig_policy_legend(
+    by_policy: dict[str, dict[int, pd.DataFrame]], out_dir: Path, fmt: str
+) -> None:
+    """Standalone legend-only strip shared by the IBP figures (which carry no
+    in-plot policy legend to save space): one marked-line entry per packing
+    policy present, plus the dotted '# workers' reference line of the
+    mean-IBP-vs-workers figure."""
+    handles = []
+    for i, policy in enumerate(by_policy):
+        color, marker = policy_style(policy, i)
+        handles.append(Line2D([], [], color=color, marker=marker, label=policy_label(policy)))
+    handles.append(Line2D([], [], color="#888888", linestyle="--", label="Workers"))
+    fig = plt.figure(figsize=(2.5, 0.1))
+    # loc="lower right" + bbox_to_anchor pins the legend's lower-RIGHT corner to
+    # the anchor, so the strip sits flush with the figure's right edge (x=1)
+    # regardless of how wide the legend renders. borderaxespad=0 keeps the pin
+    # exact: the default pad would nudge the legend up-and-left, clipping its
+    # top (only the legend's own padding may overflow the figure bounds).
+    fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.53, -0.6),
+               ncol=len(handles), handletextpad=0.2, handlelength=1.1, columnspacing=0.8, borderaxespad=0)
+    _save(fig, out_dir, "ibp-policy-legend", fmt)
+
+
 def fig_mean_ibp_vs_workers(
     by_policy: dict[str, dict[int, pd.DataFrame]], out_dir: Path, fmt: str
 ) -> None:
     """Mean IBP (gas-weighted) vs worker count, one line per packing policy."""
-    fig, ax = plt.subplots(figsize=(3.5, 2))
+    fig, ax = plt.subplots(figsize=(2.5, 1.0))
     for i, policy in enumerate(by_policy):
         by_workers = by_policy[policy]
         workers = sorted(by_workers)
         means = [float(by_workers[w][IBP_COLUMN].mean()) for w in workers]
         color, marker = policy_style(policy, i)
-        ax.plot(workers, means, color=color, marker=marker, linewidth=1.8,
-                markersize=6, label=policy_label(policy))
+        ax.plot(workers, means, color=color, marker=marker, label=policy_label(policy))
 
     all_workers = sorted({w for wk in by_policy.values() for w in wk})
     # Reference line y = x (IBP equal to the worker count), as in
     # repack_sweep_analysis.py: IBP above it is parallelism the workers cannot
     # exploit; below it the workers are underutilized.
-    ax.plot(all_workers, all_workers, color="#888888", linestyle=":",
-            linewidth=1.5, label="# workers")
+    ax.plot(all_workers, all_workers, color="#888888", linestyle="--", label="# workers")
     ax.set_xticks(all_workers)
-    ax.set_xlabel("worker count")
-    ax.set_ylabel("Mean IBP (gas)")
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("IBP", labelpad=0)
     ax.set_ylim(bottom=0)
-    ax.legend(fontsize=7)
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
     _save(fig, out_dir, "ibp-gas-vs-workers", fmt)
 
 
@@ -312,14 +365,13 @@ def fig_ibp_over_blocks(
         return
     color, _ = policy_style(policy, list(by_policy).index(policy))
 
-    fig, ax = plt.subplots(figsize=(3.5, 2))
-    ax.plot(window["block_index"], window[IBP_COLUMN], color=color, linewidth=1.0,
+    fig, ax = plt.subplots(figsize=(2.5, 1.2))
+    ax.plot(window["block_index"], window[IBP_COLUMN], color=color,
             label=f"{policy_label(policy)} {w}w")
     ax.set_xlabel("block index")
     ax.set_ylabel("IBP (gas)")
     ax.set_xlim(lo, hi)
     ax.set_ylim(bottom=0)
-    ax.legend(fontsize=7)
     fig.tight_layout()
     _save(fig, out_dir, "ibp-gas-over-blocks", fmt)
 
@@ -361,7 +413,7 @@ def fig_ibp_distribution(
                 continue
             values = np.sort(by_workers[w][IBP_COLUMN].to_numpy())
             cdf = np.arange(1, len(values) + 1) / len(values)
-            ax.plot(values, cdf, color=colors[w], linewidth=1.5, label=f"{w}w")
+            ax.plot(values, cdf, color=colors[w], label=f"{w}w")
         ax.set_title(policy_label(policy))
         ax.set_xlabel("IBP (gas)")
         ax.set_xlim(left=0, right=xmax)
@@ -380,6 +432,7 @@ def make_plots(
 ) -> None:
     """Render the full IBP figure set for `by_policy` into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    fig_policy_legend(by_policy, out_dir, fmt)
     fig_mean_ibp_vs_workers(by_policy, out_dir, fmt)
     fig_ibp_over_blocks(by_policy, out_dir, fmt)
     fig_ibp_distribution(by_policy, out_dir, fmt, only_workers=only_workers)

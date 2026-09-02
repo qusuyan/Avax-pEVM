@@ -58,16 +58,38 @@ type BlockSTMScheduler struct {
 
 	txCount int
 	entries []blockSTMTxEntry
+
+	// maxIncarnations bounds re-executions per transaction. The theoretical
+	// per-transaction upper bound in a correct BlockSTM run is txCount^2
+	// (adversarial scheduling and write-set morphing can evade the estimate
+	// mechanism's suspension); under the estimate discipline the expected
+	// bound is O(txCount), and observed re-execution counts on real blocks
+	// are single digits. The cap is deliberately set near the practical
+	// bound (2*txCount + 64), not the theoretical one: exceeding it almost
+	// certainly indicates a validation livelock (a recorded read no
+	// re-execution can ever validate), and a false trip costs one clean
+	// retry while a missed livelock is an unbounded all-core spin (observed:
+	// 2.5 days on mainnet block 26,416,130). Failing loudly converts that
+	// into an immediate, attributable block-execution error.
+	maxIncarnations uint32
 }
 
 func newBlockSTMScheduler(txCount int) *BlockSTMScheduler {
 	s := &BlockSTMScheduler{
-		txCount: txCount,
-		entries: make([]blockSTMTxEntry, txCount),
+		txCount:         txCount,
+		entries:         make([]blockSTMTxEntry, txCount),
+		maxIncarnations: uint32(2*txCount + 64),
 	}
 	s.executionIdx.Store(0)
 	s.validationIdx.Store(int64(txCount))
 	return s
+}
+
+func (s *BlockSTMScheduler) checkIncarnationBound(txIndex int, incarnation uint32) {
+	if incarnation > s.maxIncarnations {
+		panic(fmt.Sprintf("block-stm: tx %d reached incarnation %d (cap %d for %d txs) — validation livelock suspected",
+			txIndex, incarnation, s.maxIncarnations, s.txCount))
+	}
 }
 
 func (s *BlockSTMScheduler) decreaseExecutionIdx(target int) {
@@ -250,7 +272,9 @@ func (s *BlockSTMScheduler) finishExecution(txIndex int, incarnation uint32, did
 		depEntry.mu.Lock()
 		depEntry.incarnation++
 		depEntry.status = blockSTMStatusReady
+		depIncarnation := depEntry.incarnation
 		depEntry.mu.Unlock()
+		s.checkIncarnationBound(dep, depIncarnation)
 	}
 	if minDep >= 0 {
 		s.decreaseExecutionIdx(minDep)
@@ -292,18 +316,23 @@ func (s *BlockSTMScheduler) finishValidationAbort(txIndex int, prevIncarnation u
 	}
 	entry.incarnation++
 	entry.status = blockSTMStatusReady
+	newIncarnation := entry.incarnation
 
 	s.decreaseValidationIdx(txIndex + 1)
 
 	if s.executionIdx.Load() > int64(txIndex) {
 		inc, ok := s.tryExecIncarnateLocked(entry)
 		entry.mu.Unlock()
+		// Checked after unlock: a panic under a held entry mutex would strand
+		// workers in tryExecIncarnate instead of letting them observe stop.
+		s.checkIncarnationBound(txIndex, newIncarnation)
 		if ok {
 			return blockSTMTask{kind: blockSTMTaskExecute, txIndex: txIndex, incarnation: inc}, true
 		}
 		return blockSTMTask{}, false
 	}
 	entry.mu.Unlock()
+	s.checkIncarnationBound(txIndex, newIncarnation)
 	return blockSTMTask{}, false
 }
 
@@ -485,6 +514,15 @@ func (e *BlockSTMExecutor) Run(ctx context.Context) (RunResult, error) {
 		}
 		if data.exec == nil {
 			return RunResult{}, fmt.Errorf("block-stm: tx %d has no execution result", i)
+		}
+		// A consensus-level ApplyMessage error in a FINAL incarnation must
+		// fail the block, matching executorCore.commitTx. Building a
+		// Status=Successful, GasUsed=0 receipt here instead lets the block
+		// limp on to a downstream "invalid gas used" verify failure that
+		// hides which tx broke and why (observed on mainnet block
+		// 65,886,135: total gas short by exactly one tx).
+		if data.exec.Err != nil {
+			return RunResult{}, &TxIndexedError{Index: i, Err: fmt.Errorf("block-stm: final incarnation failed: %w", data.exec.Err)}
 		}
 		cumulativeGas += data.exec.GasUsed
 		// BlockSTM does not call the per-tx commit path that subtracts from the

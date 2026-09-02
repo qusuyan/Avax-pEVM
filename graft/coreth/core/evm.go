@@ -30,6 +30,7 @@ package core
 import (
 	"bytes"
 	"math/big"
+	"sync"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
 	"github.com/ava-labs/avalanchego/graft/coreth/core/extstate"
@@ -208,7 +209,14 @@ func NewEVMTxContext(msg *Message) vm.TxContext {
 func GetHashFn(ref *types.Header, chain ChainContext) func(n uint64) common.Hash {
 	// Cache will initially contain [refHash.parent],
 	// Then fill up with [refHash.p, refHash.pp, refHash.ppp, ...]
-	var cache []common.Hash
+	//
+	// The returned closure may be shared by concurrently executing EVMs
+	// (parallel transaction execution), so the cache is mutex-guarded: the
+	// caller needing a deeper ancestor extends the cache while others wait.
+	var (
+		mu    sync.Mutex
+		cache []common.Hash
+	)
 
 	return func(n uint64) common.Hash {
 		if ref.Number.Uint64() <= n {
@@ -216,6 +224,8 @@ func GetHashFn(ref *types.Header, chain ChainContext) func(n uint64) common.Hash
 			// block overrides.
 			return common.Hash{}
 		}
+		mu.Lock()
+		defer mu.Unlock()
 		// If there's no hash cache yet, make one
 		if len(cache) == 0 {
 			cache = append(cache, ref.ParentHash)

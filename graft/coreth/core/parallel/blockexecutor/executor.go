@@ -50,6 +50,11 @@ type RunResult struct {
 	// TotalSpinWaitTime <= TotalWorkerRunTime, so TotalWorkerRunTime -
 	// TotalSpinWaitTime is the time workers spent doing useful work.
 	TotalSpinWaitTime time.Duration
+	// TaskTraces holds one entry per task attempt when per-task tracing is
+	// enabled via CORETH_PARALLEL_TASK_TRACE_FILE (see task_trace.go); nil
+	// otherwise. Currently populated by the block-stm, deterministic-block-stm,
+	// and deterministic executors.
+	TaskTraces []TaskTrace
 }
 
 type Executor interface {

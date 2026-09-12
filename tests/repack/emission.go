@@ -8,12 +8,13 @@ import "fmt"
 type EmissionMode int
 
 const (
-	// EmissionMaxAge (the default) force-emits, at each boundary, the deferred
+	// EmissionMaxAge (the default) places, at each boundary, the deferred
 	// (pending) transactions that have waited lookaheadBatches source blocks:
-	// the pending queue is replayed into the open block, younger entries
-	// included, and the block is sealed. The open block's own transactions
-	// never trigger a seal, so a block may span more than lookaheadBatches
-	// source blocks as long as nothing was deferred. See maxAgeEmission.
+	// the pending queue is replayed into the current block, younger entries
+	// included, and the current block is force-sealed only if it declined a
+	// stale entry (a no-fit the policy seals on is a natural emission). The
+	// current block's own transactions never trigger a seal, so a block may
+	// span more than lookaheadBatches source blocks. See maxAgeEmission.
 	EmissionMaxAge EmissionMode = iota
 	// EmissionMaxAgeAll is EmissionMaxAge with the open block's transactions
 	// aging too, so a transaction from batch B is always sealed before any
@@ -89,17 +90,19 @@ type emissionStrategy interface {
 	finish(b *TxnBatchBuilder) ([]*EmittedBlock, error)
 }
 
-// maxAgeEmission bounds how long a deferred transaction may wait before it is
-// emitted: at the boundary of source batch H it force-emits every un-emitted
-// transaction in scope whose origin batch is <= H + 1 - maxAge (younger
-// pending entries replayed into the same block are sealed with them). With
-// scopePending (EmissionMaxAge, the default) only pending transactions are in
-// scope: a stale one is pulled into the open block and the block is sealed.
-// With scopeAll (EmissionMaxAgeAll) the open block's transactions are in scope
-// too, so a transaction from batch B is always sealed before any transaction
-// from batch B + maxAge is offered to the policy. A boundary at which nothing in
-// scope is that old does no work at all. It never drops a transaction and
-// imposes no service cap, so ProcessTx is unchanged.
+// maxAgeEmission bounds how long a deferred transaction may wait in pending:
+// at the boundary of source batch H every pending transaction whose origin
+// batch is <= H + 1 - maxAge is placed into a block (younger pending entries
+// are replayed alongside). With scopePending (EmissionMaxAge, the default) that
+// is all: a stale one is pulled into the current block, which is force-sealed
+// only if it declined the stale one (a no-fit the policy seals on is a natural
+// emission), and otherwise stays open. With scopeAll
+// (EmissionMaxAgeAll) the current block's transactions are in scope too and the
+// block is force-sealed once it holds one that old, so a transaction from batch
+// B is always sealed before any transaction from batch B + maxAge is offered to
+// the policy. A boundary at which nothing in scope is that old does no work at
+// all. It never drops a transaction and imposes no service cap, so ProcessTx is
+// unchanged.
 //
 // maxAge is Constraints.LookaheadBatches; the flag name predates per-transaction
 // aging.
@@ -108,8 +111,9 @@ type maxAgeEmission struct {
 	scope  maxAgeScope
 }
 
-// newMaxAgeEmission normalizes maxAge to at least 1 (seal everything in scope at
-// every boundary), matching NormalizeConstraints.
+// newMaxAgeEmission normalizes maxAge to at least 1 (every pending transaction
+// is placed, and under scopeAll sealed, at every boundary), matching
+// NormalizeConstraints.
 func newMaxAgeEmission(maxAge uint, scope maxAgeScope) *maxAgeEmission {
 	if maxAge == 0 {
 		maxAge = 1

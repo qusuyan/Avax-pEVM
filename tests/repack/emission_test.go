@@ -539,8 +539,8 @@ func TestMaxAgeEmissionYoungPendingJoinsStaleFlush(t *testing.T) {
 
 // TestMaxAgeEmissionYoungPendingJoinsStaleFlushDefaultMode is the default-mode
 // twin: with a stale pending tx 0 (batch 1) and a young pending tx 1 (batch 3)
-// and an empty open block, the boundary replays both into the block and seals
-// [0 1], rather than sealing [0] and leaving tx 1 for a later refill.
+// and an empty open block, the boundary replays both into the block, which is
+// left open as [0 1]; nothing is sealed.
 func TestMaxAgeEmissionYoungPendingJoinsStaleFlushDefaultMode(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.deferOnce[0] = true
@@ -558,28 +558,21 @@ func TestMaxAgeEmissionYoungPendingJoinsStaleFlushDefaultMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("end batch 3: %v", err)
 	}
-	if len(out) != 1 {
-		t.Fatalf("expected one forced block, got %d", len(out))
+	if len(out) != 0 {
+		t.Fatalf("expected no emission (the block stays open), got %d", len(out))
 	}
-	if !out[0].Forced {
-		t.Fatalf("expected the boundary block to be forced")
-	}
-	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{0, 1}) {
-		t.Fatalf("expected [0 1] (young pending tx replayed alongside the stale one), got %v", got)
+	if got := nonces(assembler.current); !slices.Equal(got, []uint64{0, 1}) {
+		t.Fatalf("expected the open block [0 1] (young pending tx replayed alongside the stale one), got %v", got)
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending empty, got %d", got)
-	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the seal, got %d txs", got)
 	}
 }
 
 // TestMaxAgeEmissionPendingScopeIgnoresOpenBlockAge pins the default mode: an
 // open block whose oldest transaction is far past L is never sealed on its own
-// account (it stays open across boundaries 1..12 here with L=3), but as soon as
-// a pending transaction reaches L the stale one is pulled in and the block is
-// sealed.
+// account (it stays open across boundaries 1..13 here with L=3); when a pending
+// transaction reaches L it is pulled into that block, which still stays open.
 func TestMaxAgeEmissionPendingScopeIgnoresOpenBlockAge(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.deferOnce[1] = true
@@ -613,62 +606,25 @@ func TestMaxAgeEmissionPendingScopeIgnoresOpenBlockAge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("end batch 13: %v", err)
 	}
-	if len(out) != 1 {
-		t.Fatalf("expected one forced block once the pending tx reached max age, got %d", len(out))
+	if len(out) != 0 {
+		t.Fatalf("expected no emission (the stale tx is placed, the block stays open), got %d", len(out))
 	}
-	if !out[0].Forced {
-		t.Fatalf("expected the boundary block to be forced")
+	if policy.forceEmit != 0 {
+		t.Fatalf("expected no force emission, got %d", policy.forceEmit)
 	}
-	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{0, 1}) {
-		t.Fatalf("expected [0 1] (stale pending tx pulled into the long-open block), got %v", got)
+	if got := nonces(assembler.current); !slices.Equal(got, []uint64{0, 1}) {
+		t.Fatalf("expected the open block [0 1] (stale pending tx pulled in), got %v", got)
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending empty, got %d", got)
-	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the seal, got %d txs", got)
-	}
-}
-
-// TestMaxAgeEmissionPendingScopeSealsYoungBlockForReplayedTx checks that under
-// the default mode the seal is triggered by the pulled-in pending transaction
-// alone: the open block is young (nothing in it has aged), yet once the stale
-// pending tx 0 is pulled in the block is sealed rather than left open with it.
-func TestMaxAgeEmissionPendingScopeSealsYoungBlockForReplayedTx(t *testing.T) {
-	policy := newScriptedPolicy()
-	policy.deferOnce[0] = true
-	assembler := &fakeAssembler{}
-	builder := NewTxnBatchBuilder(policy, assembler, 3)
-
-	if _, err := builder.ProcessTx(newTestTx(0), 1, 0); err != nil { // deferred, batch 1
-		t.Fatalf("process tx 0: %v", err)
-	}
-	if _, err := builder.ProcessTx(newTestTx(1), 3, 1); err != nil { // included, batch 3 (young)
-		t.Fatalf("process tx 1: %v", err)
-	}
-	out, err := builder.EndTxnBatch(3) // cutoff 1: pending tx 0 stale, open block young
-	if err != nil {
-		t.Fatalf("end batch 3: %v", err)
-	}
-	if len(out) != 1 {
-		t.Fatalf("expected one forced block, got %d", len(out))
-	}
-	if !out[0].Forced {
-		t.Fatalf("expected the boundary block to be forced")
-	}
-	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{1, 0}) {
-		t.Fatalf("expected the young block sealed with the pulled-in tx, [1 0], got %v", got)
-	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the seal, got %d txs", got)
 	}
 }
 
 // TestMaxAgeEmissionStalePendingNeedsFreshBlock covers the case where a stale
 // pending transaction does not fit the open block and the policy seals on the
-// failed push: the young open block is emitted naturally, the stale transaction
-// is placed into the fresh block, and that block is then force-sealed. Two
-// blocks, one natural and one forced.
+// failed push: the young open block is emitted naturally and the stale
+// transaction is placed into the fresh block, which stays open. One natural
+// block, no forced one.
 func TestMaxAgeEmissionStalePendingNeedsFreshBlock(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.flushEvery = 2 // a block holds two txs; a third seals it
@@ -691,29 +647,26 @@ func TestMaxAgeEmissionStalePendingNeedsFreshBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("end batch 20: %v", err)
 	}
-	if len(out) != 2 {
-		t.Fatalf("expected a natural block plus a forced block, got %d", len(out))
+	if len(out) != 1 {
+		t.Fatalf("expected one natural block, got %d", len(out))
 	}
 	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{1, 2}) || out[0].Forced {
 		t.Fatalf("expected natural block [1 2] (forced=false), got %v (forced=%v)", got, out[0].Forced)
 	}
-	if got := nonces(out[1].Block.Transactions()); !slices.Equal(got, []uint64{0}) || !out[1].Forced {
-		t.Fatalf("expected forced block [0], got %v (forced=%v)", got, out[1].Forced)
+	if got := nonces(assembler.current); !slices.Equal(got, []uint64{0}) {
+		t.Fatalf("expected the stale tx placed into the open fresh block, [0], got %v", got)
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending empty, got %d", got)
-	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the flush, got %d txs", got)
 	}
 }
 
 // TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock covers the other
 // no-fit case: the policy declines the stale transaction against the non-empty
 // young open block without sealing (as the cross-worker emit-trigger probe
-// does). The builder then force-seals the young block to make room, places the
-// stale transaction into the fresh block, and force-seals that too. Two forced
-// blocks, the first holding no stale transaction.
+// does). The builder then force-seals the young block to make room and places
+// the stale transaction into the fresh block, which stays open. One forced
+// block, holding no stale transaction: the only reason to force-seal is room.
 func TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.deferOnce[0] = true          // first observation: goes pending
@@ -736,29 +689,26 @@ func TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("end batch 20: %v", err)
 	}
-	if len(out) != 2 {
-		t.Fatalf("expected two forced blocks, got %d", len(out))
+	if len(out) != 1 {
+		t.Fatalf("expected one forced block, got %d", len(out))
 	}
 	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{1, 2}) || !out[0].Forced {
 		t.Fatalf("expected forced young block [1 2], got %v (forced=%v)", got, out[0].Forced)
 	}
-	if got := nonces(out[1].Block.Transactions()); !slices.Equal(got, []uint64{0}) || !out[1].Forced {
-		t.Fatalf("expected forced block [0], got %v (forced=%v)", got, out[1].Forced)
+	if policy.forceEmit != 1 {
+		t.Fatalf("expected one force emission (to make room), got %d", policy.forceEmit)
 	}
-	if policy.forceEmit != 2 {
-		t.Fatalf("expected two force emissions, got %d", policy.forceEmit)
+	if got := nonces(assembler.current); !slices.Equal(got, []uint64{0}) {
+		t.Fatalf("expected the stale tx placed into the open fresh block, [0], got %v", got)
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending empty, got %d", got)
-	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the flush, got %d txs", got)
 	}
 }
 
 // TestMaxAgeEmissionSameSenderStaleChain checks a stale same-sender chain: the
 // head is ready and the sibling blocked behind it; at the boundary both are
-// pulled into the block in nonce order and sealed together.
+// pulled into the block in nonce order, and the block stays open.
 func TestMaxAgeEmissionSameSenderStaleChain(t *testing.T) {
 	sender := common.HexToAddress("0xaa")
 	policy := newScriptedPolicy()
@@ -779,14 +729,11 @@ func TestMaxAgeEmissionSameSenderStaleChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("end batch 2: %v", err)
 	}
-	if len(out) != 1 {
-		t.Fatalf("expected one block, got %d", len(out))
+	if len(out) != 0 {
+		t.Fatalf("expected no emission (the block stays open), got %d", len(out))
 	}
-	if !out[0].Forced {
-		t.Fatalf("expected the boundary block to be forced")
-	}
-	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{0, 1}) {
-		t.Fatalf("expected the chain sealed in nonce order [0 1], got %v", got)
+	if got := nonces(assembler.current); !slices.Equal(got, []uint64{0, 1}) {
+		t.Fatalf("expected the chain placed in nonce order [0 1], got %v", got)
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending empty, got %d", got)
@@ -882,7 +829,7 @@ func TestLookaheadEmissionFlushesEveryKthBoundaryRegardlessOfAge(t *testing.T) {
 // original barrier behavior, kept under EmissionLookahead: at the L-th boundary
 // the open block is force-sealed first, then pending is replayed into a fresh
 // block that is left open, so the deferred tx 1 ends up alone in the open block
-// rather than pulled into the sealed one.
+// rather than pulled into the still-open [0 2] as under max-age.
 func TestLookaheadEmissionBoundaryDrainKeepsLastUnderfilledCurrentBlock(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.deferOnce[1] = true

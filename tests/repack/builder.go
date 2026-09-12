@@ -35,10 +35,10 @@ type EmittedBlock struct {
 	// Forced is false when the policy itself emitted this block during candidate
 	// processing (PushCandidate — the block filled up: a "natural" emission), and
 	// true when the builder force-sealed the open block via ForceEmitCurrent at a
-	// boundary flush (max-age: a stale pending transaction was pulled into it or
-	// needed the room, or under EmissionMaxAgeAll a stale transaction was in it;
-	// lookahead barrier: every L-th boundary) or at Finish. Natural emissions
-	// triggered inside a boundary flush stay false.
+	// boundary flush (max-age: a declined stale pending transaction needed the
+	// room, or under EmissionMaxAgeAll a stale transaction was in it; lookahead
+	// barrier: every L-th boundary) or at Finish. Natural emissions triggered
+	// inside a boundary flush stay false.
 	Forced bool
 }
 
@@ -648,9 +648,10 @@ func (b *TxnBatchBuilder) replayPending(o replayOpts) ([]*EmittedBlock, bool, er
 //
 // In contrast, the normal ProcessTx path replays pending without forcing a
 // partial current block emission, the max-age boundary (flushOlderThan)
-// force-seals only while a stale pending transaction is present, and the
-// lookahead barrier (drainLookaheadBoundary) drains like Finish but keeps the
-// last under-filled block open.
+// force-seals only to make room for a declined stale transaction (or, under
+// scopeAll, to retire a stale current block), and the lookahead barrier
+// (drainLookaheadBoundary) drains like Finish but keeps the last under-filled
+// block open.
 func (b *TxnBatchBuilder) drainCurrentAndPending() ([]*EmittedBlock, error) {
 	if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
 		return b.drainFiller()
@@ -835,10 +836,9 @@ func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
 // hasStale reports whether any un-emitted transaction in scope originates from
 // a batch <= cutoff: pending only for scopePending (EmissionMaxAge); pending or
 // the current block's own transactions (currentBlockOldestBatch) for scopeAll
-// (EmissionMaxAgeAll). cutoff must be below
-// math.MaxUint64, which both trackers use to mean "empty". It must be called
-// with no pending entry outstanding (outside replayPending), see
-// pendingQueue.oldestBatch.
+// (EmissionMaxAgeAll). cutoff must be below math.MaxUint64, which both trackers
+// use to mean "empty". It must be called with no pending entry outstanding
+// (outside replayPending), see pendingQueue.oldestBatch.
 //
 // Under scopeAll the pending clause is checked in both retry orders, but it is
 // only ever decisive under PendingGasDesc. Under PendingFIFO every fresh block
@@ -856,20 +856,21 @@ func (b *TxnBatchBuilder) hasStale(cutoff uint64, scope maxAgeScope) bool {
 }
 
 // flushOlderThan guarantees that when it returns, no pending transaction with an
-// origin batch <= cutoff remains, every such transaction it pulled out of pending
-// is in an emitted block, and (EmissionMaxAgeAll only) the open block holds no
-// transaction that old either.
+// origin batch <= cutoff remains: every such transaction has been placed into a
+// block, emitted or still open. Under scopeAll it additionally guarantees the
+// current block holds no transaction that old, force-sealing it if needed.
 //
 // Each iteration re-offers the pending queue, stale and young entries alike in
 // the queue's retry order, until one block is emitted (replayPendingOneBlock),
 // so a flushed block may hold transactions from batches later than the cutoff.
 // If that sealed a block naturally, the next iteration runs against the fresh
-// block. Otherwise, if a stale pending transaction was present when the
-// iteration began (it is now in the open block, or was declined and needs a
-// fresh block), or under EmissionMaxAgeAll the open block holds a stale
-// transaction, the open block is force-sealed. Once no stale pending
-// transaction remains, the final replay pass has already refilled the fresh
-// block from the surviving young entries, and it stays open for the next batch.
+// block. Otherwise, if something stale is still in scope (a stale pending
+// transaction was declined and needs a fresh block, or under scopeAll the
+// current block holds a stale transaction), the current block is force-sealed
+// and the loop continues; else the flush is done and the current block stays
+// open for the next batch. Under scopePending a block that received a stale
+// transaction is therefore not sealed on that account: force-seals only ever
+// make room.
 //
 // Termination: every non-exiting iteration emits a non-empty block, nothing
 // joins the un-emitted set during the flush, and a stale pending transaction is
@@ -877,7 +878,6 @@ func (b *TxnBatchBuilder) hasStale(cutoff uint64, scope maxAgeScope) bool {
 func (b *TxnBatchBuilder) flushOlderThan(cutoff uint64, scope maxAgeScope) ([]*EmittedBlock, error) {
 	var out []*EmittedBlock
 	for {
-		stalePendingBefore := b.pending.oldestBatch() <= cutoff
 		emitted, err := b.replayPendingOneBlock()
 		if err != nil {
 			return nil, err
@@ -886,7 +886,7 @@ func (b *TxnBatchBuilder) flushOlderThan(cutoff uint64, scope maxAgeScope) ([]*E
 		if len(emitted) > 0 {
 			continue // a natural emission opened a fresh block; replay against it
 		}
-		if !stalePendingBefore && !b.hasStale(cutoff, scope) {
+		if !b.hasStale(cutoff, scope) {
 			break
 		}
 		sealed, err := b.forceEmitCurrentBlock()

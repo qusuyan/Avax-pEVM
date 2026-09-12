@@ -29,21 +29,22 @@ The next iteration can refine the speculative execution path and real historical
 
 Every transaction carries the source block it came from (`Candidate.BatchID`).
 `-lookahead-batches` (`Constraints.LookaheadBatches`, a legacy name for what is
-really a max age; call it `L`) bounds how long a deferred transaction may wait:
-at `EndTxnBatch(H)`, if any pending transaction's source block is `<= H + 1 - L`,
-the builder replays the whole pending queue into the open block, stale and young
-entries alike, and force-seals it, repeating until no pending transaction that
-old remains. Flushed blocks may therefore hold transactions from batches later
-than the cutoff. The last replay pass leaves the fresh block open with any
-surviving young entries. A boundary at which nothing is that old does no work.
-See `doc/done/max_age_emission_design.md`.
+really a max age; call it `L`) bounds how long a deferred transaction may wait
+in pending: at `EndTxnBatch(H)`, if any pending transaction's source block is
+`<= H + 1 - L`, the builder replays the whole pending queue into the current
+block, stale and young entries alike, force-sealing the current block only when
+it declined a stale entry, until no pending transaction that old remains.
+The block a stale transaction lands in is an ordinary current block: it stays
+open and keeps filling from later batches. A boundary at which nothing is that
+old does no work. See `doc/done/max_age_emission_design.md`.
 
 That is `-emission maxage`, the default (`EmissionMaxAge` via `SetEmissionMode`
-/ `ReplayOptions.Emission`): only deferred transactions age, and the open
+/ `ReplayOptions.Emission`): only deferred transactions age, and the current
 block's own transactions never trigger a seal, so a block may span more than
-`L` source blocks while nothing is deferred. `-emission maxage-all` ages the
-open block's transactions too, so every transaction from block `B` is sealed
-before any transaction from block `B + L` is offered to the policy.
+`L` source blocks. `-emission maxage-all` ages the current block's transactions
+too and force-seals it once it holds one that old, so every transaction from
+block `B` is sealed before any transaction from block `B + L` is offered to the
+policy.
 
 `EmittedBlock.Forced` marks blocks force-sealed at a boundary flush (any
 mode) or at `Finish`, as opposed to blocks the policy sealed naturally when they
@@ -65,9 +66,8 @@ microbench instead uses per-batch emission with a TTL drop
   gets included or replay causes a block emission. This helper does not force
   emission of a partial current block.
 - `flushOlderThan`: the max-age boundary flush described above (whole-queue
-  replay one block at a time, force-seal while a stale pending entry was
-  present, repeat until none remains; the last pass leaves the fresh block open
-  with any surviving young entries).
+  replay one block at a time, force-seal only while something stale is still in
+  scope, then leave the current block open).
 - `drainLookaheadBoundary`: the lookahead barrier action, the `Finish()` drain
   without the tail seal.
 - `drainCurrentAndPending` / `drainFiller`: the `Finish()` drains. They

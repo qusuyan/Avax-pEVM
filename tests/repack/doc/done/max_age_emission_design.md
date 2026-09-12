@@ -379,8 +379,10 @@ Remove the `flushTail` parameter and the `!flushTail` branches. Both strategies'
 - `builder_test.go` `TestTxnBatchBuilderBoundaryDrainKeepsLastUnderfilledCurrentBlock`:
   today `[tx0 tx2]` sealed and `tx1` replayed into an open block. New: `tx1` (stale,
   batch 1) is pulled into the open block first, one `Forced` block `[tx0 tx2 tx1]`, nothing
-  open, pending empty. Rename to `...StalePendingPulledIntoBlockBeforeSeal`.
+  open, pending empty. Rename to `...StalePendingPulledIntoBlockBeforeSeal` (since
+  renamed `...BoundaryStalePendingPulledIntoOpenBlock`, see §10).
 - `very_bad_builder_test.go` `TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary`
+  (since folded into `TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen`, see §10)
   (`L=2`, boundary 2, cutoff 1): today no emission, four txs left open. New: one `Forced`
   block `[tx0 tx1 tx2]` (tx3 is batch 2, young, skipped by the filtered replay), then
   step 3 seeds tx3 into the fresh block: `assembler.current == [tx3]`, pending empty.
@@ -517,8 +519,10 @@ Everything in §6 landed as written, with these deviations and additions:
 - The scripted policy gained a `deferWhileNonEmpty` knob (decline a candidate while the
   block is non-empty, admit it into an empty block), so §5.2's second case has a
   deterministic unit test: `TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock`.
-- The scripted boundary test is named `...StalePendingPulledIntoBlockBeforeSeal` (not
-  "topped off", which this package uses for the filler retry pass).
+- The scripted boundary test is named `...BoundaryStalePendingPulledIntoOpenBlock` (not
+  "topped off", which this package uses for the filler retry pass); the very_bad top-off
+  test became `TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen`, covering both rebuild-path
+  modes.
 - The end-to-end invariant test runs 48 configurations: four policies (`sequential_fill`,
   `cw_baseline`, `cw_fill21k`, `very_bad`) × `L` in `{2, 5, 15}` × pending order (FIFO,
   gas-desc) × two block shapes. "wide" sizes the block to outlive `L` batches and asserts
@@ -549,15 +553,20 @@ Everything in §6 landed as written, with these deviations and additions:
   open block, in either mode (refined below). The `emissionStrategy` hook
   `deferToPending` was renamed `windowClosed`, since it is the per-batch service cap,
   not the "policy declined this candidate" path.
-- The flush replays the whole pending queue, not just the stale entries: `flushOlderThan`
-  runs `replayPendingOneBlock` (unfiltered, stop after one emission) and seals whenever a
-  stale pending transaction was present when the pass began, repeating until none is
-  left, so flushed blocks may hold transactions from batches later than the cutoff. The
-  batch filter on pending replay (`replayOpts.maxBatch`, `pendingQueue.dequeueOlderThan`)
-  was removed as dead code; `oldestBatch` remains the staleness probe.
+- The flush replays the whole pending queue, not just the stale entries:
+  `flushOlderThan` runs `replayPendingOneBlock` (unfiltered, stop after one emission),
+  repeating until nothing stale is in scope (seal rule below), so flushed blocks may
+  hold transactions from batches later than the cutoff. The batch filter on pending
+  replay (`replayOpts.maxBatch`, `pendingQueue.dequeueOlderThan`) was removed as dead
+  code; `oldestBatch` remains the staleness probe.
 - The open-block age tracker is named `currentBlockOldestBatch` in code, matching the
   code's own term for the block under construction (`ForceEmitCurrent`,
   `assembler.current`); this document calls it `openOldestBatch`.
+- Under `maxage` (pending scope) the block a stale pending transaction lands in is not
+  force-sealed on that account: `flushOlderThan` exits as soon as `hasStale` is false, so
+  force-seals only make room for a declined stale transaction, and the block holding the
+  placed ones stays open and keeps filling from later batches. Under `maxage-all` the
+  block's own age still forces the seal.
 - Still to run: the before/after `offline` comparison, which can now also be done in
   one binary with `-emission lookahead` vs `-emission maxage`. The comparison in §6 step 8 needs a candidate
   capture dump (`pack -candidate-dump`), which was not available on the development

@@ -402,11 +402,12 @@ func TestPackedBlockBuilderReordersReceiptsWithPolicyOrder(t *testing.T) {
 	}
 }
 
-// TestTxnBatchBuilderBoundaryStalePendingPulledIntoBlockBeforeSeal checks the
-// max-age boundary on a deferred transaction: at the boundary where pending tx 1
-// (batch 1) reaches max age, it is pulled into the open block first and the
-// block is sealed once, as [0 2 1], rather than sealing [0 2] and then [1].
-func TestTxnBatchBuilderBoundaryStalePendingPulledIntoBlockBeforeSeal(t *testing.T) {
+// TestTxnBatchBuilderBoundaryStalePendingPulledIntoOpenBlock checks the
+// max-age boundary on a deferred transaction under the default mode: at the
+// boundary where pending tx 1 (batch 1) reaches max age, it is pulled into the
+// current block, which stays open as [0 2 1]; nothing is sealed, since the
+// block's own age does not count.
+func TestTxnBatchBuilderBoundaryStalePendingPulledIntoOpenBlock(t *testing.T) {
 	policy := newScriptedPolicy()
 	// Defer sequence 1 once so it goes pending and gets replayed at the boundary.
 	policy.deferOnce[1] = true
@@ -432,20 +433,17 @@ func TestTxnBatchBuilderBoundaryStalePendingPulledIntoBlockBeforeSeal(t *testing
 	if err != nil {
 		t.Fatalf("end transaction batch 2: %v", err)
 	}
-	if len(out) != 1 {
-		t.Fatalf("expected exactly one boundary emission, got %d", len(out))
+	if len(out) != 0 {
+		t.Fatalf("expected no emission (the current block stays open), got %d", len(out))
 	}
-	if !out[0].Forced {
-		t.Fatalf("expected the boundary block to be forced")
+	if policy.forceEmit != 0 {
+		t.Fatalf("expected no force emission, got %d", policy.forceEmit)
 	}
-	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{0, 2, 1}) {
-		t.Fatalf("expected boundary block [0 2 1] (stale tx 1 pulled in before the seal), got %v", got)
+	if got := nonces(assembler.current); !slices.Equal(got, []uint64{0, 2, 1}) {
+		t.Fatalf("expected the open block [0 2 1] (stale tx 1 pulled in), got %v", got)
 	}
 	if builder.pending.len() != 0 {
 		t.Fatalf("expected pending queue empty after the boundary, got %d", builder.pending.len())
-	}
-	if len(assembler.current) != 0 {
-		t.Fatalf("expected an empty open block after the seal, got %d txs", len(assembler.current))
 	}
 }
 
@@ -842,8 +840,8 @@ func TestTxnBatchBuilderReplayPendingOneBlockStopsAfterEmit(t *testing.T) {
 // Each policy and L runs under both max-age modes. Under EmissionMaxAgeAll the
 // deadline covers every transaction. Under EmissionMaxAge it covers exactly
 // the transactions that are stale in pending when a boundary starts: each must
-// be emitted by that boundary (a deferred transaction replayed into the open
-// block before it aged legitimately stops aging there). maxage-all runs
+// have left pending by that boundary, into an emitted block or the block left
+// open (a transaction in the current block does not age). maxage-all runs
 // under two block shapes: "wide" sizes the block to outlive L source batches so
 // the open block itself reaches max age (each wide configuration asserts it saw
 // stale boundaries); "tight" sizes the block to fill in about L/2 batches so
@@ -1047,10 +1045,14 @@ func runMaxAgeInvariantStream(t *testing.T, pname string, L uint, order PendingO
 			t.Fatalf("end batch %d: %v", batch, err)
 		}
 		check(out, true)
-		// Both scopes: a stale pending tx is emitted by the boundary that finds it.
+		// Both scopes: a stale pending tx is placed by the boundary that finds it,
+		// into an emitted block or the block left open (nonce == seq in this
+		// stream). The survival check and the exactly-once check below would
+		// also catch a lost tx; this loop localises it to the boundary.
+		open := nonces(assembler.current)
 		for _, staleSeq := range stalePendingSeqs {
-			if emittedCount[staleSeq] != 1 {
-				t.Fatalf("stale pending tx %d (cutoff %d) not emitted by boundary %d", staleSeq, cutoff, batch)
+			if emittedCount[staleSeq] != 1 && !slices.Contains(open, staleSeq) {
+				t.Fatalf("stale pending tx %d (cutoff %d) not placed by boundary %d", staleSeq, cutoff, batch)
 			}
 		}
 		if haveCutoff && builder.pending.oldestBatch() <= cutoff {

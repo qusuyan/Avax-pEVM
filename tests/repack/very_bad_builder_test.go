@@ -15,74 +15,78 @@ func veryBadTx(nonce uint64) *types.Transaction {
 	return types.NewTransaction(nonce, common.HexToAddress("0x1"), nil, 21_000, nil, nil)
 }
 
-// TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary drives very_bad through
-// the builder. Every tx after the first is RAW-clean and deferred on first pass;
-// at the boundary where batch 1 reaches max age (L=2), the pre-emit top-off pulls
-// the whole pending queue, the stale batch-1 txs and the young batch-2 tx alike,
-// into the open block (so it is not sealed under-filled) and the block is then
-// sealed.
+// TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen drives very_bad through the
+// builder under both rebuild-path modes. Every tx after the first is RAW-clean
+// and deferred on first pass; at the boundary where batch 1 reaches max age
+// (L=2, also the lookahead barrier's L-th boundary), the top-off pulls the whole
+// pending queue, the stale batch-1 txs and the young batch-2 tx alike, into the
+// current block, which stays open in both modes: under max-age its own age does
+// not count, and the barrier never seals the under-filled tail. The modes
+// diverge only when something overflows or, under maxage-all, ages.
 //
 // GasLimit 200k keeps the 5% warm-up (10k) below a single 21k tx, so only the first
 // tx is admitted blindly and tx1+ defer on conflict — isolating the top-off logic
 // from the warm-up (which has its own tests).
-func TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary(t *testing.T) {
-	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 200_000})
-	if err != nil {
-		t.Fatalf("new very_bad policy: %v", err)
-	}
-	assembler := &fakeAssembler{}
-	builder := newTestTxnBatchBuilder(policy, assembler, 2)
+func TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen(t *testing.T) {
+	for _, mode := range []EmissionMode{EmissionMaxAge, EmissionLookahead} {
+		t.Run(mode.String(), func(t *testing.T) {
+			policy, err := NewVeryBadPolicy(Constraints{GasLimit: 200_000})
+			if err != nil {
+				t.Fatalf("new very_bad policy: %v", err)
+			}
+			assembler := &fakeAssembler{}
+			builder := newTestTxnBatchBuilder(policy, assembler, 2)
+			if err := builder.SetEmissionMode(mode); err != nil {
+				t.Fatalf("set emission mode: %v", err)
+			}
 
-	// Batch 1: tx0 admitted into the empty block; tx1, tx2 RAW-clean -> pending.
-	for seq := uint64(0); seq < 3; seq++ {
-		if out, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
-			t.Fatalf("process tx %d: %v", seq, err)
-		} else if len(out) != 0 {
-			t.Fatalf("expected no emission during batch 1, got %d at seq %d", len(out), seq)
-		}
-	}
-	if _, err := builder.EndTxnBatch(1); err != nil {
-		t.Fatalf("end batch 1: %v", err)
-	}
-	// Batch 2: tx3 RAW-clean -> pending.
-	if out, err := builder.ProcessTx(veryBadTx(3), 2, 3); err != nil {
-		t.Fatalf("process tx 3: %v", err)
-	} else if len(out) != 0 {
-		t.Fatalf("expected no emission for tx 3, got %d", len(out))
-	}
-	if got := builder.pending.len(); got != 3 {
-		t.Fatalf("expected 3 deferred RAW-clean txs in pending, got %d", got)
-	}
+			// Batch 1: tx0 admitted into the empty block; tx1, tx2 RAW-clean -> pending.
+			for seq := uint64(0); seq < 3; seq++ {
+				if out, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+					t.Fatalf("process tx %d: %v", seq, err)
+				} else if len(out) != 0 {
+					t.Fatalf("expected no emission during batch 1, got %d at seq %d", len(out), seq)
+				}
+			}
+			if out, err := builder.EndTxnBatch(1); err != nil || len(out) != 0 {
+				t.Fatalf("end batch 1: out=%d err=%v", len(out), err)
+			}
+			// Batch 2: tx3 RAW-clean -> pending.
+			if out, err := builder.ProcessTx(veryBadTx(3), 2, 3); err != nil {
+				t.Fatalf("process tx 3: %v", err)
+			} else if len(out) != 0 {
+				t.Fatalf("expected no emission for tx 3, got %d", len(out))
+			}
+			if got := builder.pending.len(); got != 3 {
+				t.Fatalf("expected 3 deferred RAW-clean txs in pending, got %d", got)
+			}
 
-	// Boundary 2 (cutoff 1): tx1, tx2 and the young tx3 top off the open block
-	// [tx0] through RetryPushCandidate, then the block is force-sealed as [0 1 2 3].
-	out, err := builder.EndTxnBatch(2)
-	if err != nil {
-		t.Fatalf("end batch 2: %v", err)
-	}
-	if len(out) != 1 {
-		t.Fatalf("expected one forced block at the boundary, got %d", len(out))
-	}
-	if !out[0].Forced {
-		t.Fatalf("expected the boundary block to be forced")
-	}
-	if got := nonces(out[0].Block.Transactions()); !slices.Equal(got, []uint64{0, 1, 2, 3}) {
-		t.Fatalf("expected forced block [0 1 2 3] in source order, got %v", got)
-	}
-	if got := builder.pending.len(); got != 0 {
-		t.Fatalf("expected pending drained by the top-off, got %d", got)
-	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the seal, got %v", nonces(types.Transactions(assembler.current)))
+			// Boundary 2: tx1, tx2 and the young tx3 top off the open block [tx0]
+			// through RetryPushCandidate; the block stays open as [0 1 2 3].
+			out, err := builder.EndTxnBatch(2)
+			if err != nil {
+				t.Fatalf("end batch 2: %v", err)
+			}
+			if len(out) != 0 {
+				t.Fatalf("expected no emission at the boundary (block left open), got %d", len(out))
+			}
+			if got := builder.pending.len(); got != 0 {
+				t.Fatalf("expected pending drained by the top-off, got %d", got)
+			}
+			if got := nonces(types.Transactions(assembler.current)); !slices.Equal(got, []uint64{0, 1, 2, 3}) {
+				t.Fatalf("expected the open block [0 1 2 3] in source order, got %v", got)
+			}
+		})
 	}
 }
 
 // TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary checks the overflow path
-// at a max-age boundary (L=1, so everything is stale): the top-off fills the
-// current block to capacity and emits it, then cascades the overflow into a fresh
-// block. The whole window's pending is exhausted (across as many blocks as it
-// needs) rather than one block being emitted and the overflow stranded in
-// pending, and the under-filled tail is force-sealed because it is stale too.
+// at a max-age boundary (L=1, so everything pending is stale): the top-off fills
+// the current block to capacity and emits it, then cascades the overflow into a
+// fresh block. The whole window's pending is exhausted (across as many blocks as
+// it needs) rather than one block being emitted and the overflow stranded in
+// pending; the under-filled tail stays open, since a placed transaction no
+// longer ages.
 func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 	// Exactly two 21k txs fit per block.
 	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000})
@@ -102,15 +106,15 @@ func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 		t.Fatalf("expected tx1 and tx2 pending, got %d", got)
 	}
 
-	// Boundary 1 (cutoff 1, everything stale): top off tx1 (block full at tx0+tx1),
-	// then tx2 overflows -> emit [tx0,tx1] naturally and cascade tx2 into a fresh
-	// block. That tail [tx2] is stale, so it is force-sealed at the boundary too.
+	// Boundary 1 (cutoff 1, everything pending stale): top off tx1 (block full at
+	// tx0+tx1), then tx2 overflows -> emit [tx0,tx1] naturally and cascade tx2
+	// into a fresh block, which stays open.
 	out, err := builder.EndTxnBatch(1)
 	if err != nil {
 		t.Fatalf("end batch 1: %v", err)
 	}
-	if len(out) != 2 {
-		t.Fatalf("expected the full block plus the forced tail, got %d blocks", len(out))
+	if len(out) != 1 {
+		t.Fatalf("expected one full block emitted as the window drains, got %d", len(out))
 	}
 	first := out[0].Block.Transactions()
 	if first.Len() != 2 || first[0].Nonce() != 0 || first[1].Nonce() != 1 {
@@ -119,17 +123,11 @@ func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 	if out[0].Forced {
 		t.Fatalf("expected the full block to be a natural emission")
 	}
-	if tail := out[1].Block.Transactions(); tail.Len() != 1 || tail[0].Nonce() != 2 {
-		t.Fatalf("expected tail block [2], got %v", nonces(tail))
-	}
-	if !out[1].Forced {
-		t.Fatalf("expected the tail block to be forced")
-	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending exhausted at boundary, got %d", got)
 	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the boundary, got %v", nonces(types.Transactions(assembler.current)))
+	if got := len(assembler.current); got != 1 || assembler.current[0].Nonce() != 2 {
+		t.Fatalf("expected overflow tx2 cascaded into the open tail block, got %v", nonces(types.Transactions(assembler.current)))
 	}
 }
 
@@ -142,8 +140,8 @@ func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 // pull in conflicting tx6 -> [tx4,tx6] (RAW depth 2). Falling through to a sequential
 // fill after the overflow would instead pack the adjacent [tx4,tx5] and split the
 // tx4->tx6 chain, so this test fails if the bad-pack-overflow path stops re-packing.
-// With L=1 every deferred tx is stale at the boundary, so the independent tx5 that
-// ends up alone in the tail is force-sealed as a fourth block.
+// With L=1 every deferred tx is stale at the boundary; the independent tx5 that
+// ends up alone in the tail stays open there.
 func TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow(t *testing.T) {
 	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000}) // two 21k txs per block
 	if err != nil {
@@ -177,9 +175,9 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow(t *testing.T) {
 	}
 	// Three blocks seal naturally during the drain: [tx0,tx1] (streaming), [tx2,tx3]
 	// (c-chain overflow), [tx4,tx6] (bad-packed after the overflow). tx5 lands in
-	// the tail, which is stale and therefore force-sealed as a fourth block.
-	if len(out) != 4 {
-		t.Fatalf("expected three natural blocks plus the forced tail, got %d", len(out))
+	// the open tail.
+	if len(out) != 3 {
+		t.Fatalf("expected three natural blocks, got %d", len(out))
 	}
 	if b0 := out[0].Block.Transactions(); b0.Len() != 2 || b0[0].Nonce() != 0 || b0[1].Nonce() != 1 {
 		t.Fatalf("expected streaming block [0 1], got %v", nonces(b0))
@@ -196,17 +194,11 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow(t *testing.T) {
 	} else if out[2].Packed.LongestChain != 2 {
 		t.Fatalf("expected post-overflow block RAW depth 2 (tx4->tx6), got %d", out[2].Packed.LongestChain)
 	}
-	if tail := out[3].Block.Transactions(); tail.Len() != 1 || tail[0].Nonce() != 5 {
-		t.Fatalf("expected tail block [5], got %v", nonces(tail))
-	}
-	if !out[3].Forced {
-		t.Fatalf("expected the tail block to be forced")
-	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending exhausted at boundary, got %d", got)
 	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the boundary, got %v", nonces(types.Transactions(assembler.current)))
+	if got := len(assembler.current); got != 1 || assembler.current[0].Nonce() != 5 {
+		t.Fatalf("expected independent tx5 in the open tail block, got %v", nonces(types.Transactions(assembler.current)))
 	}
 }
 
@@ -219,7 +211,7 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow(t *testing.T) {
 // would pack the adjacent pair [tx2,tx3] and split the tx2->tx4 RAW chain across two
 // blocks. Bad-packing instead seeds a fresh block with tx2, skips the independent
 // tx3, and pulls in the conflicting tx4 — grouping [tx2,tx4] into one block (RAW
-// depth 2) and deferring tx3, which (stale under L=1) is then force-sealed alone.
+// depth 2) and deferring tx3, which then seeds the open tail block.
 func TestVeryBadBuilderBoundaryDrainBadPacksBeforeSequentialFill(t *testing.T) {
 	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 42_000}) // two 21k txs per block
 	if err != nil {
@@ -252,10 +244,9 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBeforeSequentialFill(t *testing.T) {
 		t.Fatalf("end batch 1: %v", err)
 	}
 	// Two blocks seal naturally during the drain: the streaming [tx0,tx1], then the
-	// bad-packed [tx2,tx4]; the independent tx3 lands in the tail, which is stale
-	// and therefore force-sealed as a third block.
-	if len(out) != 3 {
-		t.Fatalf("expected two natural blocks plus the forced tail, got %d", len(out))
+	// bad-packed [tx2,tx4]; the independent tx3 lands in the open tail.
+	if len(out) != 2 {
+		t.Fatalf("expected two natural blocks, got %d", len(out))
 	}
 	if first := out[0].Block.Transactions(); first.Len() != 2 || first[0].Nonce() != 0 || first[1].Nonce() != 1 {
 		t.Fatalf("expected streaming block [0 1], got %v", nonces(first))
@@ -271,17 +262,11 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBeforeSequentialFill(t *testing.T) {
 	} else if out[1].Packed.LongestChain != 2 {
 		t.Fatalf("expected bad-packed block to have RAW depth 2, got %d", out[1].Packed.LongestChain)
 	}
-	if tail := out[2].Block.Transactions(); tail.Len() != 1 || tail[0].Nonce() != 3 {
-		t.Fatalf("expected tail block [3], got %v", nonces(tail))
-	}
-	if !out[2].Forced {
-		t.Fatalf("expected the tail block to be forced")
-	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending exhausted at boundary, got %d", got)
 	}
-	if got := len(assembler.current); got != 0 {
-		t.Fatalf("expected an empty open block after the boundary, got %v", nonces(types.Transactions(assembler.current)))
+	if got := len(assembler.current); got != 1 || assembler.current[0].Nonce() != 3 {
+		t.Fatalf("expected independent tx3 in the open tail block, got %v", nonces(types.Transactions(assembler.current)))
 	}
 }
 
@@ -555,7 +540,7 @@ func nonces(txs types.Transactions) []uint64 {
 // packs the pending queue the way drainFiller does, one block at a time: bad-pack
 // first (RAW chains grouped), then gas-fit top-off, then the next block. Young
 // pending entries take part in the flush like the stale ones, so they can top
-// off a block sealed on account of a stale transaction.
+// off the blocks the flush packs (here [3 5]).
 //
 // Batch 1: tx0 writes a, tx1 reads a -> [tx0,tx1] full; tx2 writes c, tx3 writes d
 // (independent), tx4 reads c (conflicts tx2, non-adjacent) -> all deferred. Batch 2:
@@ -630,51 +615,5 @@ func TestVeryBadBuilderMaxAgeFlushKeepsPerBlockShape(t *testing.T) {
 	}
 	if got := builder.pending.len(); got != 0 {
 		t.Fatalf("expected pending empty, got %d", got)
-	}
-}
-
-// TestVeryBadBuilderLookaheadBoundaryKeepsToppedOffBlockOpen is the original
-// barrier behavior for a filler policy, kept under EmissionLookahead: at the
-// L-th boundary the pre-emit top-off pulls every deferred RAW-clean tx into the
-// open block, which is left open (under-filled) for the next batch instead of
-// being sealed. Compare TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary.
-func TestVeryBadBuilderLookaheadBoundaryKeepsToppedOffBlockOpen(t *testing.T) {
-	policy, err := NewVeryBadPolicy(Constraints{GasLimit: 200_000})
-	if err != nil {
-		t.Fatalf("new very_bad policy: %v", err)
-	}
-	assembler := &fakeAssembler{}
-	builder := newTestTxnBatchBuilder(policy, assembler, 2)
-	if err := builder.SetEmissionMode(EmissionLookahead); err != nil {
-		t.Fatalf("set emission mode: %v", err)
-	}
-
-	for seq := uint64(0); seq < 3; seq++ { // tx0 admitted; tx1, tx2 RAW-clean -> pending
-		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
-			t.Fatalf("process tx %d: %v", seq, err)
-		}
-	}
-	if out, err := builder.EndTxnBatch(1); err != nil || len(out) != 0 {
-		t.Fatalf("end batch 1: out=%d err=%v", len(out), err)
-	}
-	if _, err := builder.ProcessTx(veryBadTx(3), 2, 3); err != nil { // RAW-clean -> pending
-		t.Fatalf("process tx 3: %v", err)
-	}
-	if got := builder.pending.len(); got != 3 {
-		t.Fatalf("expected 3 deferred RAW-clean txs in pending, got %d", got)
-	}
-
-	out, err := builder.EndTxnBatch(2)
-	if err != nil {
-		t.Fatalf("end batch 2: %v", err)
-	}
-	if len(out) != 0 {
-		t.Fatalf("expected no emission at the barrier (under-filled tail kept open), got %d", len(out))
-	}
-	if got := builder.pending.len(); got != 0 {
-		t.Fatalf("expected pending drained by the top-off, got %d", got)
-	}
-	if got := nonces(types.Transactions(assembler.current)); !slices.Equal(got, []uint64{0, 1, 2, 3}) {
-		t.Fatalf("expected all four txs topped off into the open block in source order, got %v", got)
 	}
 }

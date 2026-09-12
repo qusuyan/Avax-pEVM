@@ -17,10 +17,11 @@ type Summary struct {
 	SourceTxCount    int         `json:"source_tx_count"`
 	SourceTotalGas   uint64      `json:"source_total_gas"`
 	PackedBlockCount int         `json:"packed_block_count"`
-	// ForcedBlockCount is how many emitted blocks were flushed by the builder at a
-	// lookahead-batch boundary or at Finish (ForceEmitCurrent), as opposed to
-	// sealed naturally by the policy when they filled up. Forced blocks are the
-	// under-filled tail; a high ratio explains low average utilization/IBP.
+	// ForcedBlockCount is how many emitted blocks the builder force-sealed
+	// (ForceEmitCurrent) at a max-age boundary or at Finish, as opposed to the
+	// policy sealing them naturally when they filled; see EmittedBlock.Forced. It
+	// measures how often the age bound binds. Forced blocks are typically
+	// under-filled, so a high ratio explains low average utilization/IBP.
 	ForcedBlockCount         int     `json:"forced_block_count"`
 	PackedTxCount            int     `json:"packed_tx_count"`
 	PackedTotalGas           uint64  `json:"packed_total_gas"`
@@ -67,9 +68,9 @@ type IBPRecord struct {
 	// not just how parallel: a high-IBP block that is half-empty packs differently
 	// from a full one.
 	Utilization float64 `json:"utilization"`
-	// Forced is true when the builder flushed this block at a lookahead boundary /
-	// Finish (an under-filled "forced" emission) rather than the policy sealing it
-	// naturally when it filled. Lets the IBP distribution separate the two.
+	// Forced is true when the builder force-sealed this block at a max-age
+	// boundary or at Finish rather than the policy sealing it naturally when it
+	// filled. Lets the IBP distribution separate the two.
 	Forced bool `json:"forced"`
 }
 

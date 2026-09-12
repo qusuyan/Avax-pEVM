@@ -26,6 +26,7 @@ func main() {
 		lookahead    uint
 		outPrefix    string
 		pendingOrder string
+		emissionArg  string
 		detailBlock  int
 		detailMinGap uint64
 	)
@@ -33,9 +34,10 @@ func main() {
 	flag.StringVar(&policiesArg, "policies", "cross_worker", "comma-separated policy names")
 	flag.StringVar(&workersArg, "workers", "12", "comma-separated worker counts")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 20_000_000, "per-worker gas limit")
-	flag.UintVar(&lookahead, "lookahead-batches", 1000, "lookahead batches")
+	flag.UintVar(&lookahead, "lookahead-batches", 1000, "maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block)")
 	flag.StringVar(&outPrefix, "out-prefix", "", "optional path prefix for per-run CSVs (<prefix>-<policy>-<W>-{blocks,batches}.csv)")
 	flag.StringVar(&pendingOrder, "pending-order", "fifo", "deferred retry order: fifo or gasdesc")
+	flag.StringVar(&emissionArg, "emission", "maxage", "boundary emission strategy: maxage (force-emit only deferred transactions that have waited -lookahead-batches source blocks; the open block itself never ages), maxage-all (open-block transactions age too), or lookahead (the original barrier: force-drain everything every -lookahead-batches source blocks)")
 	flag.IntVar(&detailBlock, "detail-block", -1, "dump per-worker occupancy for this emitted block index (-1 disables)")
 	flag.Uint64Var(&detailMinGap, "detail-min-gap", 1_000_000, "only list interior gaps at least this large in the detail dump")
 	flag.Parse()
@@ -46,6 +48,11 @@ func main() {
 	order := repack.PendingFIFO
 	if pendingOrder == "gasdesc" {
 		order = repack.PendingGasDesc
+	}
+	emission, err := repack.ParseEmissionMode(emissionArg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 
 	events, err := repack.ReadCaptureStream(captureArg)
@@ -82,7 +89,7 @@ func main() {
 				fmt.Fprintln(os.Stderr, "policy:", err)
 				os.Exit(1)
 			}
-			res, err := repack.ReplaySealProbe(events, policy, constraints, startHeight, repack.ReplayOptions{PendingOrder: order})
+			res, err := repack.ReplaySealProbe(events, policy, constraints, startHeight, repack.ReplayOptions{PendingOrder: order, Emission: emission})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "replay %s W=%d: %v\n", pname, w, err)
 				os.Exit(1)

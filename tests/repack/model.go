@@ -206,7 +206,12 @@ func (b *PackedBlock) SortByValidatePosition() {
 
 // Constraints controls the offline packing policies.
 type Constraints struct {
-	Workers          uint64
-	GasLimit         uint64
+	Workers  uint64
+	GasLimit uint64
+	// LookaheadBatches is the maximum number of source blocks a deferred
+	// transaction may wait in pending before the builder seals it into a block
+	// (see maxAgeEmission; -emission maxage-all ages the open block too). The
+	// name predates per-transaction aging and is kept for flag and script
+	// compatibility.
 	LookaheadBatches uint
 }

@@ -1,6 +1,7 @@
 package repack
 
 import (
+	"math"
 	"testing"
 
 	"github.com/ava-labs/libevm/common"
@@ -23,7 +24,7 @@ func seqsOf(entries []pendingEntry) []uint64 {
 	return out
 }
 
-// peb builds a pending entry stamped with an arrival batch, for TTL-drop tests.
+// peb builds a pending entry stamped with an arrival batch, for batch-age tests.
 func peb(seq uint64, sender common.Address, batchID uint64) pendingEntry {
 	e := pe(seq, sender, 100)
 	e.batchID = batchID
@@ -283,5 +284,31 @@ func TestPendingQueueHasSenderAndLenWithOnlyReady(t *testing.T) {
 	}
 	if q.len() != 0 {
 		t.Fatalf("len = %d, want 0", q.len())
+	}
+}
+
+// TestPendingQueueOldestBatch pins oldestBatch: MaxUint64 on an empty queue, the
+// minimum over ready entries otherwise, and recomputed after placed promotes a
+// sibling.
+func TestPendingQueueOldestBatch(t *testing.T) {
+	a := common.HexToAddress("0xa")
+	b := common.HexToAddress("0xb")
+	q := newPendingQueue(PendingFIFO)
+	if got := q.oldestBatch(); got != math.MaxUint64 {
+		t.Fatalf("empty oldestBatch = %d, want MaxUint64", got)
+	}
+	q.enqueue(peb(0, b, 3))
+	q.enqueue(peb(1, b, 9)) // blocked behind seq 0
+	q.enqueue(peb(2, a, 7))
+	if got := q.oldestBatch(); got != 3 {
+		t.Fatalf("oldestBatch = %d, want 3", got)
+	}
+	e, ok := q.dequeue() // FIFO: seq 0 (batch 3)
+	if !ok || e.sequence != 0 {
+		t.Fatalf("dequeue = (%d,%v), want seq 0", e.sequence, ok)
+	}
+	q.placed(e.sender) // seq 0 placed; seq 1 (batch 9) promoted
+	if got := q.oldestBatch(); got != 7 {
+		t.Fatalf("oldestBatch after placing the batch-3 entry = %d, want 7", got)
 	}
 }

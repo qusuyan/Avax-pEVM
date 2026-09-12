@@ -33,6 +33,7 @@ func main() {
 		perBlockCSV   string
 		aggCSV        string
 		pendingOrder  string
+		emissionArg   string
 		matchCap      bool
 		dropWriteOnly float64
 		foldComm      bool
@@ -42,10 +43,11 @@ func main() {
 	flag.StringVar(&policiesArg, "policies", "sequential_fill,cross_worker,cw_fill21k", "comma-separated policy names")
 	flag.StringVar(&workersArg, "workers", "2,4,8", "comma-separated worker counts")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 20000000, "per-worker gas limit")
-	flag.UintVar(&lookahead, "lookahead-batches", 1000, "lookahead batches")
+	flag.UintVar(&lookahead, "lookahead-batches", 1000, "maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block)")
 	flag.StringVar(&perBlockCSV, "per-block-csv", "", "optional path prefix to dump per-block metrics (one file per policy/W)")
 	flag.StringVar(&aggCSV, "agg-csv", "", "optional path to write aggregate rows")
 	flag.StringVar(&pendingOrder, "pending-order", "fifo", "deferred retry order: fifo or gasdesc")
+	flag.StringVar(&emissionArg, "emission", "maxage", "boundary emission strategy: maxage (force-emit only deferred transactions that have waited -lookahead-batches source blocks; the open block itself never ages), maxage-all (open-block transactions age too), or lookahead (the original barrier: force-drain everything every -lookahead-batches source blocks)")
 	flag.BoolVar(&matchCap, "match-capacity", true, "scale single-worker policies' gas by W so total block capacity matches")
 	flag.Float64Var(&dropWriteOnly, "drop-write-only", 0, "model commutative balance deltas: drop write-only keys with write-coverage >= this fraction (0=off, 0.99=coinbase only, 0.0001=all write-only)")
 	flag.BoolVar(&foldComm, "fold-commutative", false, "OLD behavior: treat commutative balance deltas as conflicting writes (fold CommWriteSet into WriteSet)")
@@ -60,7 +62,12 @@ func main() {
 	if pendingOrder == "gasdesc" {
 		order = repack.PendingGasDesc
 	}
-	opts := repack.ReplayOptions{PendingOrder: order}
+	emission, err := repack.ParseEmissionMode(emissionArg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	opts := repack.ReplayOptions{PendingOrder: order, Emission: emission}
 
 	events, err := repack.ReadCaptureStream(captureArg)
 	if err != nil {
@@ -161,8 +168,8 @@ type agg struct {
 	avgIBP, aggIBP, avgIBPGas, aggIBPGas, avgSpeedup, aggSpeedup float64
 	fill, balance                                                float64 // makespan/gasLimit ; worksum/(W*makespan)
 	ibpQ1, ibpQ5, ibpSlopePerK                                   float64
-	// Emission split: forcedFrac is the fraction of blocks the builder flushed at
-	// a lookahead boundary / Finish (vs sealed naturally on fill). natUtil/fwdUtil
+	// Emission split: forcedFrac is the fraction of blocks the builder force-sealed
+	// at a boundary flush or at Finish (vs sealed naturally on fill). natUtil/fwdUtil
 	// and natIBPGas/fwdIBPGas are the mean util / gas-IBP of each class, so the
 	// under-fill of forced blocks is visible directly.
 	forcedFrac                             float64

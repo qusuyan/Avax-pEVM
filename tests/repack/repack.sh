@@ -2,13 +2,14 @@
 
 WORK_DIR="/tmp/avalanche-reexecute"
 BATCH_SIZE="1000"
+EMISSION="maxage" # maxage (deferred txs age), maxage-all (open-block txs age too) or lookahead (original periodic barrier)
 END_BLOCK="69000000"
 # Repack policies.
 POLICIES=("sequential_fill" "cw_lazyopen75")
 WORKERS=("1" "2" "4" "6" "8" "10" "12" "14" "16")
 OUTPUT_DIR="output/"
 
-OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:f --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,force,profile, -- "$@")
+OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:f --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,force,profile, -- "$@")
 eval set -- "$OPTIONS"
 while true; do
   case "$1" in
@@ -19,6 +20,7 @@ while true; do
     --end|-y)       END_BLOCK="$2";     shift 2 ;;
     --policy|-c)    POLICIES="$2";      shift 2 ;;
     --workers|-w)   NUM_WORKERS="$2";   shift 2 ;;
+    --emission|-e)  EMISSION="$2";      shift 2 ;;
     --output|-o)    OUTPUT_DIR="$2";    shift 2 ;;
     --force|-f)     FORCE=true;         shift;;
     --) shift; break ;;
@@ -56,11 +58,17 @@ fi
 
 touch $OUTPUT_DIR/test
 
-# block_subdir generates the output subdirectory name for a given policy and worker count.
+# block_subdir generates the output subdirectory name for a given policy and
+# worker count; a non-default emission mode is appended so the variants can be
+# generated side by side into the same output directory.
 block_subdir() {
   local policy="$1"
   local workers="$2"
-  echo "${policy//_/-}-$workers"
+  local subdir="${policy//_/-}-$workers"
+  if [[ "$EMISSION" != "maxage" ]]; then
+    subdir="$subdir-$EMISSION"
+  fi
+  echo "$subdir"
 }
 
 # Running parallel configs
@@ -90,6 +98,7 @@ for POLICY in "${POLICIES[@]}"; do
         -gas-limit 20000000 \
         -end-block $END_BLOCK \
         -lookahead-batches $BATCH_SIZE \
+        -emission $EMISSION \
         -repacked-block-dir $OUTPUT_SUBDIR \
         -summary-file $OUTPUT_SUBDIR/summary.json \
         -ibp-file $OUTPUT_SUBDIR/ibp.csv

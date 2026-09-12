@@ -1,39 +1,155 @@
 package repack
 
+import "fmt"
+
+// EmissionMode selects how a TxnBatchBuilder's batch boundaries emit blocks on
+// the rebuild path. Every mode reads its window from the builder's
+// lookaheadBatches (Constraints.LookaheadBatches, the -lookahead-batches flag).
+type EmissionMode int
+
+const (
+	// EmissionMaxAge (the default) force-emits, at each boundary, the deferred
+	// (pending) transactions that have waited lookaheadBatches source blocks:
+	// the pending queue is replayed into the open block, younger entries
+	// included, and the block is sealed. The open block's own transactions
+	// never trigger a seal, so a block may span more than lookaheadBatches
+	// source blocks as long as nothing was deferred. See maxAgeEmission.
+	EmissionMaxAge EmissionMode = iota
+	// EmissionMaxAgeAll is EmissionMaxAge with the open block's transactions
+	// aging too, so a transaction from batch B is always sealed before any
+	// transaction from batch B + lookaheadBatches is offered to the policy.
+	EmissionMaxAgeAll
+	// EmissionLookahead is the original barrier: every lookaheadBatches-th
+	// boundary force-drains the open block and the whole pending queue,
+	// regardless of how old anything is. See lookaheadEmission.
+	EmissionLookahead
+)
+
+// ParseEmissionMode maps the -emission flag values "maxage", "maxage-all" and
+// "lookahead" to their modes.
+func ParseEmissionMode(s string) (EmissionMode, error) {
+	switch s {
+	case "maxage":
+		return EmissionMaxAge, nil
+	case "maxage-all":
+		return EmissionMaxAgeAll, nil
+	case "lookahead":
+		return EmissionLookahead, nil
+	default:
+		return EmissionMaxAge, fmt.Errorf("unknown emission mode %q (want maxage, maxage-all or lookahead)", s)
+	}
+}
+
+func (m EmissionMode) String() string {
+	switch m {
+	case EmissionMaxAge:
+		return "maxage"
+	case EmissionMaxAgeAll:
+		return "maxage-all"
+	case EmissionLookahead:
+		return "lookahead"
+	default:
+		return fmt.Sprintf("EmissionMode(%d)", int(m))
+	}
+}
+
+// maxAgeScope selects which un-emitted transactions the max-age rule applies
+// to: pending only (EmissionMaxAge) or pending and the open block
+// (EmissionMaxAgeAll).
+type maxAgeScope int
+
+const (
+	scopePending maxAgeScope = iota
+	scopeAll
+)
+
 // emissionStrategy decides what a TxnBatchBuilder does as transactions flow and at
 // batch boundaries. It encapsulates the only behavior that differs between the
-// offline-rebuild path (lookaheadEmission: lookahead-driven, no drop) and the
-// microbench path (perBatchEmission: one block per batch + TTL drop). Strategies
-// live in this package and drive the builder through its unexported helpers;
-// callers select one via the builder constructor.
+// offline-rebuild strategies (maxAgeEmission: age-bounded force-emit, no drop;
+// lookaheadEmission: the original periodic barrier, no drop) and the microbench
+// path (perBatchEmission: one block per batch + TTL drop). Strategies live in
+// this package and drive the builder through its unexported helpers; callers
+// select one via the builder constructor and its Set*Emission methods.
 type emissionStrategy interface {
-	// deferToPending reports that the per-slot service cap is reached for the
-	// current window: ProcessTx should bypass the policy and enqueue the candidate
-	// straight to pending. Always false for lookahead emission.
-	deferToPending() bool
+	// windowClosed reports that the per-slot service cap is reached for the
+	// current window: ProcessTx must not offer further candidates to the policy
+	// (they go straight to pending) until the next boundary opens a new window.
+	// This is unrelated to a candidate the policy declines, which goes to pending
+	// on every strategy. Always false for the rebuild-path strategies.
+	windowClosed() bool
 	// notePolicyEmit observes a policy-driven block emission during the current
-	// window, letting a capping strategy close the window. No-op for lookahead.
+	// window, letting a capping strategy close the window. No-op for the
+	// rebuild-path strategies.
 	notePolicyEmit()
 	// endBatch handles a batch boundary (the discrete clock tick). batchID is the
-	// source/window identifier supplied by the caller; lookahead emission ignores
-	// it.
+	// ID of the batch just fed; see TxnBatchBuilder.EndTxnBatch for the caller
+	// contract. lookaheadEmission counts boundaries and ignores the value.
 	endBatch(b *TxnBatchBuilder, batchID uint64) ([]*EmittedBlock, error)
 	// finish handles end-of-stream finalization.
 	finish(b *TxnBatchBuilder) ([]*EmittedBlock, error)
 }
 
-// lookaheadEmission reproduces the original EndTxnBatch/Finish semantics: a batch
-// boundary force-drains the current packing window only once every `lookahead`
-// batches, and never drops a transaction. It owns the lookahead bookkeeping that
-// previously lived on TxnBatchBuilder. It imposes no service cap, so ProcessTx
-// behaves exactly as before.
+// maxAgeEmission bounds how long a deferred transaction may wait before it is
+// emitted: at the boundary of source batch H it force-emits every un-emitted
+// transaction in scope whose origin batch is <= H + 1 - maxAge (younger
+// pending entries replayed into the same block are sealed with them). With
+// scopePending (EmissionMaxAge, the default) only pending transactions are in
+// scope: a stale one is pulled into the open block and the block is sealed.
+// With scopeAll (EmissionMaxAgeAll) the open block's transactions are in scope
+// too, so a transaction from batch B is always sealed before any transaction
+// from batch B + maxAge is offered to the policy. A boundary at which nothing in
+// scope is that old does no work at all. It never drops a transaction and
+// imposes no service cap, so ProcessTx is unchanged.
+//
+// maxAge is Constraints.LookaheadBatches; the flag name predates per-transaction
+// aging.
+type maxAgeEmission struct {
+	maxAge uint64
+	scope  maxAgeScope
+}
+
+// newMaxAgeEmission normalizes maxAge to at least 1 (seal everything in scope at
+// every boundary), matching NormalizeConstraints.
+func newMaxAgeEmission(maxAge uint, scope maxAgeScope) *maxAgeEmission {
+	if maxAge == 0 {
+		maxAge = 1
+	}
+	return &maxAgeEmission{maxAge: uint64(maxAge), scope: scope}
+}
+
+func (m *maxAgeEmission) windowClosed() bool { return false }
+
+func (m *maxAgeEmission) notePolicyEmit() {}
+
+func (m *maxAgeEmission) endBatch(b *TxnBatchBuilder, batchID uint64) ([]*EmittedBlock, error) {
+	if batchID+1 < m.maxAge {
+		return nil, nil // nothing can be old enough yet; guards the unsigned underflow of cutoff
+	}
+	cutoff := batchID + 1 - m.maxAge
+	if !b.hasStale(cutoff, m.scope) {
+		return nil, nil // fast path: no policy call, no replay
+	}
+	return b.flushOlderThan(cutoff, m.scope)
+}
+
+func (m *maxAgeEmission) finish(b *TxnBatchBuilder) ([]*EmittedBlock, error) {
+	return b.drainCurrentAndPending()
+}
+
+// lookaheadEmission is the original rebuild-path barrier, kept selectable for
+// comparison (EmissionLookahead): every lookahead-th boundary force-drains the
+// open block and replays the whole pending queue, regardless of age, and never
+// drops a transaction. The final under-filled block of the drain is left open
+// for the next batch. Between barriers a boundary does nothing, so a
+// transaction's wait is a sawtooth of up to lookahead batches rather than a
+// bound. It imposes no service cap, so ProcessTx is unchanged.
 type lookaheadEmission struct {
 	lookahead uint
 	seen      uint
 }
 
-// newLookaheadEmission normalizes lookahead to at least 1, so endBatch can rely on
-// the invariant without re-checking.
+// newLookaheadEmission normalizes lookahead to at least 1, so the modulo in
+// endBatch is well defined.
 func newLookaheadEmission(lookahead uint) *lookaheadEmission {
 	if lookahead == 0 {
 		lookahead = 1
@@ -41,7 +157,7 @@ func newLookaheadEmission(lookahead uint) *lookaheadEmission {
 	return &lookaheadEmission{lookahead: lookahead}
 }
 
-func (l *lookaheadEmission) deferToPending() bool { return false }
+func (l *lookaheadEmission) windowClosed() bool { return false }
 
 func (l *lookaheadEmission) notePolicyEmit() {}
 
@@ -50,18 +166,18 @@ func (l *lookaheadEmission) endBatch(b *TxnBatchBuilder, _ uint64) ([]*EmittedBl
 	if l.seen%l.lookahead != 0 {
 		return nil, nil
 	}
-	return b.drainCurrentAndPending(false)
+	return b.drainLookaheadBoundary()
 }
 
 func (l *lookaheadEmission) finish(b *TxnBatchBuilder) ([]*EmittedBlock, error) {
-	return b.drainCurrentAndPending(true)
+	return b.drainCurrentAndPending()
 }
 
 // perBatchEmission models a fixed-rate block producer fed by a bounded mempool: it
 // force-emits exactly one block per batch (the discrete time window) and evicts
 // transactions that have waited in pending for more than ttl batches. It is the
 // microbench's steady-state / TTL-drop feeding strategy (see
-// doc/batch_clock_ttl_microbench_design.md); the offline rebuild does not use it.
+// doc/done/batch_clock_ttl_microbench_design.md); the offline rebuild does not use it.
 type perBatchEmission struct {
 	// ttl is the maximum number of batches a transaction may wait in pending
 	// before eviction: a transaction that arrived in batch b is dropped at the
@@ -77,7 +193,7 @@ func newPerBatchEmission(ttl uint64) *perBatchEmission {
 	return &perBatchEmission{ttl: ttl}
 }
 
-func (p *perBatchEmission) deferToPending() bool { return p.windowEmitted }
+func (p *perBatchEmission) windowClosed() bool { return p.windowEmitted }
 
 func (p *perBatchEmission) notePolicyEmit() { p.windowEmitted = true }
 
@@ -91,7 +207,7 @@ func (p *perBatchEmission) endBatch(b *TxnBatchBuilder, batchID uint64) ([]*Emit
 		// overflows and emits, that block is this window's emission and the
 		// overflow stays pending for the next window.
 		if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
-			prefill, _, err := b.replayPending(true, true)
+			prefill, _, err := b.replayPending(replayOpts{stopAfterEmit: true, retry: true})
 			if err != nil {
 				return nil, err
 			}
@@ -122,7 +238,7 @@ func (p *perBatchEmission) endBatch(b *TxnBatchBuilder, batchID uint64) ([]*Emit
 	// re-defers RAW-clean candidates here). If replay fills and emits a block, that
 	// consumes the next window's single slot, so windowEmitted is set again.
 	p.windowEmitted = false
-	replayEmitted, _, err := b.replayPending(true, false)
+	replayEmitted, _, err := b.replayPending(replayOpts{stopAfterEmit: true})
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +251,7 @@ func (p *perBatchEmission) endBatch(b *TxnBatchBuilder, batchID uint64) ([]*Emit
 
 // finish flushes any remaining work for finite-input callers. The microbench
 // stops mid-stream and never calls it; finish is defined for completeness and
-// parity with lookahead emission.
+// parity with max-age emission.
 func (p *perBatchEmission) finish(b *TxnBatchBuilder) ([]*EmittedBlock, error) {
-	return b.drainCurrentAndPending(true)
+	return b.drainCurrentAndPending()
 }

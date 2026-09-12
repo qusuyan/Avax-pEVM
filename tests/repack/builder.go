@@ -2,6 +2,7 @@ package repack
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus"
@@ -33,10 +34,11 @@ type EmittedBlock struct {
 	Block    *types.Block
 	// Forced is false when the policy itself emitted this block during candidate
 	// processing (PushCandidate — the block filled up: a "natural" emission), and
-	// true when the builder flushed the still-open current block via
-	// ForceEmitCurrent at a lookahead-batch boundary or at Finish. Forced blocks
-	// are the under-filled tail blocks; natural blocks are the ones the policy
-	// sealed because it ran out of room.
+	// true when the builder force-sealed the open block via ForceEmitCurrent at a
+	// boundary flush (max-age: a stale pending transaction was pulled into it or
+	// needed the room, or under EmissionMaxAgeAll a stale transaction was in it;
+	// lookahead barrier: every L-th boundary) or at Finish. Natural emissions
+	// triggered inside a boundary flush stay false.
 	Forced bool
 }
 
@@ -59,16 +61,21 @@ type TxnBatchAssembler interface {
 // TxnBatchBuilder packs an incoming transaction stream into emitted blocks.
 // The stream can come from source-chain blocks, synthetic microbench generation,
 // or any other producer. A pluggable emissionStrategy decides what each batch
-// boundary (EndTxnBatch) does: the default lookaheadEmission drains the current
-// packing window once enough batches have ended; other strategies can force-emit
-// per batch and drop expired pending transactions.
+// boundary (EndTxnBatch) does: the default maxAgeEmission force-emits the
+// deferred transactions that have waited the maximum number of source batches
+// (or, under EmissionMaxAgeAll, any transaction that old); the original
+// lookaheadEmission barrier is selectable via SetEmissionMode, and the
+// microbench's per-batch strategy force-emits per batch and drops expired
+// pending transactions.
 type TxnBatchBuilder struct {
 	policy  Policy
 	builder TxnBatchAssembler
 	// emission decides when a batch boundary emits a block and what (if anything)
-	// is dropped. Defaults to lookaheadEmission (the original lookahead-barrier
-	// behavior).
+	// is dropped. Defaults to maxAgeEmission (age-bounded force-emit, no drop).
 	emission emissionStrategy
+	// lookaheadBatches is the window given to the constructor, kept so
+	// SetEmissionMode can construct any rebuild-path strategy from it.
+	lookaheadBatches uint
 	// onDrop, when non-nil, is invoked once per sender whose pending chain a
 	// drop-enabled emission strategy (perBatchEmission) evicts at a batch
 	// boundary, with that sender's lowest dropped nonce (its next valid nonce).
@@ -84,6 +91,12 @@ type TxnBatchBuilder struct {
 	// commit them out of that order (a real validator would reject the block).
 	// See pendingQueue.
 	pending *pendingQueue
+	// currentBlockOldestBatch is the smallest origin batch (Candidate.BatchID)
+	// among the transactions committed into the current (open) block, or
+	// math.MaxUint64 when it is empty. Every include passes through
+	// pushCandidate and every emission through emitPackedBlock, so the builder
+	// can track it without policy support. See hasStale.
+	currentBlockOldestBatch uint64
 }
 
 // SetCapture attaches a capture writer that records the candidate stream as it
@@ -102,8 +115,8 @@ func (b *TxnBatchBuilder) SetPendingOrder(order PendingOrder) {
 // every EndTxnBatch emits at most one block (the per-slot service cap — force-
 // emitting the open block unless the policy already emitted one mid-window) and
 // evicts pending transactions that have waited more than ttl batches. This is the
-// microbench's steady-state feeding mode; the default lookahead behavior (used by
-// the rebuild/pack/offline paths) is unchanged.
+// microbench's steady-state feeding mode; the rebuild-path strategies (see
+// SetEmissionMode) are unaffected.
 func (b *TxnBatchBuilder) SetPerBatchEmission(ttl uint64) {
 	b.emission = newPerBatchEmission(ttl)
 }
@@ -195,11 +208,32 @@ func NewChainTxnBatchBuilder(
 
 func NewTxnBatchBuilder(policy Policy, builder TxnBatchAssembler, lookaheadBatches uint) *TxnBatchBuilder {
 	return &TxnBatchBuilder{
-		policy:   policy,
-		builder:  builder,
-		emission: newLookaheadEmission(lookaheadBatches),
-		pending:  newPendingQueue(PendingFIFO),
+		policy:                  policy,
+		builder:                 builder,
+		emission:                newMaxAgeEmission(lookaheadBatches, scopePending),
+		lookaheadBatches:        lookaheadBatches,
+		pending:                 newPendingQueue(PendingFIFO),
+		currentBlockOldestBatch: math.MaxUint64,
 	}
+}
+
+// SetEmissionMode selects the rebuild-path boundary strategy: EmissionMaxAge
+// (the default), EmissionMaxAgeAll, or EmissionLookahead (the original periodic
+// barrier). All use the lookaheadBatches window given to the constructor. Call
+// it before the first ProcessTx; switching mid-stream would reset the barrier's
+// boundary count.
+func (b *TxnBatchBuilder) SetEmissionMode(mode EmissionMode) error {
+	switch mode {
+	case EmissionMaxAge:
+		b.emission = newMaxAgeEmission(b.lookaheadBatches, scopePending)
+	case EmissionMaxAgeAll:
+		b.emission = newMaxAgeEmission(b.lookaheadBatches, scopeAll)
+	case EmissionLookahead:
+		b.emission = newLookaheadEmission(b.lookaheadBatches)
+	default:
+		return fmt.Errorf("unknown emission mode %v", mode)
+	}
+	return nil
 }
 
 // Close flushes and closes any optional output writer owned by the builder.
@@ -396,8 +430,9 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 
 	// Per-slot service cap: once this window's block has been emitted, later
 	// arrivals wait for the next window rather than starting a second block.
-	// Always false for lookahead emission.
-	if b.emission.deferToPending() {
+	// windowClosed is always false for the rebuild-path strategies; a candidate
+	// the policy declines still goes to pending below, on every strategy.
+	if b.emission.windowClosed() {
 		b.pending.enqueue(entry)
 		return nil, nil
 	}
@@ -425,8 +460,8 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 		// boundary. retry=false: this is a fresh block that will keep receiving
 		// stream transactions, so the policy's first-pass admission still applies
 		// (very_bad re-defers RAW-clean candidates rather than packing them here).
-		if !b.emission.deferToPending() {
-			refilled, _, err := b.replayPending(false, false)
+		if !b.emission.windowClosed() {
+			refilled, _, err := b.replayPending(replayOpts{})
 			if err != nil {
 				return nil, err
 			}
@@ -438,8 +473,12 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, seque
 
 // EndTxnBatch signals the end of a source batch (the discrete clock tick) and
 // returns any blocks emitted as a result. batchID is the source/window
-// identifier; the default lookahead strategy ignores it, while drop-enabled
-// strategies use it to age and evict pending transactions.
+// identifier of the batch just fed. The default max-age strategy ages
+// transactions by it and force-emits those that have waited too long, and
+// drop-enabled strategies evict by it; the lookahead barrier counts boundaries
+// and ignores the value. Callers must pass nondecreasing batch IDs to ProcessTx
+// and call EndTxnBatch(H) with the ID H of the batch whose transactions were
+// just processed.
 func (b *TxnBatchBuilder) EndTxnBatch(batchID uint64) ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil transaction batch builder")
@@ -470,6 +509,8 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 		}
 		return nil, nil
 	}
+	// The assembler has started a fresh, empty block.
+	b.currentBlockOldestBatch = math.MaxUint64
 	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len(), "gasLimit", packed.GasLimit*b.policy.NumWorkers())
 	if len(packed.Txs) != block.Transactions().Len() {
 		return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted block tx count %d", len(packed.Txs), block.Transactions().Len())
@@ -487,6 +528,15 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 	}, nil
 }
 
+// replayOpts selects how replayPending re-offers deferred candidates.
+type replayOpts struct {
+	// stopAfterEmit returns as soon as one block has been emitted.
+	stopAfterEmit bool
+	// retry re-offers through RetryPushCandidate instead of PushCandidate; only
+	// valid when the policy implements PendingBeforeEmitFiller.
+	retry bool
+}
+
 // replayPending retries pending entries in passes until replay stalls.
 //
 // A "progress" step is either:
@@ -499,23 +549,29 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 //
 // When stopAfterEmit is true, replay returns as soon as one block has been
 // emitted, leaving the remaining pending entries for a later replay. This
-// enforces the per-batch one-block-per-slot service cap (perBatchEmission). The
-// unbounded form (stopAfterEmit=false) is used by the lookahead/Finish drains,
-// which intentionally flush as many blocks as pending allows.
+// enforces the per-batch one-block-per-slot service cap (perBatchEmission), the
+// per-block replay of the max-age flush (replayPendingOneBlock), and
+// drainFiller's per-block passes. The unbounded form (stopAfterEmit=false) is
+// used by the non-filler Finish drain (drainCurrentAndPending) and lookahead
+// barrier (drainLookaheadBoundary), which intentionally flush as many blocks as
+// pending allows, and by ProcessTx's non-forcing refill of a fresh block after a
+// natural emission.
 //
 // retry selects the policy entry point for each re-offered candidate (see
 // pushCandidate): retry=true uses RetryPushCandidate and is reserved for the
-// end-of-block top-off of the *current* block that already deferred these
-// candidates (the PendingBeforeEmitFiller pre-emit fill). Replay that seeds a
-// *fresh* block — which will keep receiving stream transactions — passes
-// retry=false so the policy's first-pass admission still applies. retry is only
-// ever true when the policy implements PendingBeforeEmitFiller.
+// end-of-block top-off of the block that already deferred these candidates (the
+// PendingBeforeEmitFiller pre-emit fill); the boundary flushes and the
+// lookahead barrier also top off the block they leave open. ProcessTx's
+// post-emission refill of a fresh block — which will keep receiving stream
+// transactions — passes retry=false so the policy's first-pass admission still
+// applies. retry is only ever true when the policy implements
+// PendingBeforeEmitFiller.
 //
 // It returns:
 // - emitted blocks produced during replay,
 // - whether any replay progress occurred,
 // - an error if replay failed.
-func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool, retry bool) ([]*EmittedBlock, bool, error) {
+func (b *TxnBatchBuilder) replayPending(o replayOpts) ([]*EmittedBlock, bool, error) {
 	var out []*EmittedBlock
 	progressed := false
 	stagnantPasses := 0
@@ -539,7 +595,7 @@ func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool, retry bool) ([]*Emit
 			if err != nil {
 				return nil, false, err
 			}
-			emitted, included, err := b.pushCandidate(candidate, retry)
+			emitted, included, err := b.pushCandidate(candidate, o.retry)
 			if err != nil {
 				return nil, false, err
 			}
@@ -555,7 +611,7 @@ func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool, retry bool) ([]*Emit
 				continue
 			}
 			leftover = append(leftover, entry)
-			if stopAfterEmit && emitted != nil {
+			if o.stopAfterEmit && emitted != nil {
 				// One block emitted; leave the rest of pending for a later replay.
 				stop = true
 				break
@@ -585,24 +641,19 @@ func (b *TxnBatchBuilder) replayPending(stopAfterEmit bool, retry bool) ([]*Emit
 	return out, progressed, nil
 }
 
-// drainCurrentAndPending force-emits policy current work and replays pending
-// entries until no further replay progress is possible.
+// drainCurrentAndPending is the end-of-stream (Finish) drain: it seals the
+// policy's open block, then alternates full pending replays with force-emits
+// until pending is empty, so a replay that stalls against a partial block always
+// gets a fresh one to retry against.
 //
-// Each loop iteration:
-// 1) asks the policy to ForceEmitCurrent (if non-empty),
-// 2) materializes that packed block via emitPackedBlock,
-// 3) replays pending entries via replayPending.
-//
-// This is used at lookahead boundaries and Finish to aggressively flush work.
 // In contrast, the normal ProcessTx path replays pending without forcing a
-// partial current block emission.
-//
-// When flushTail is false (lookahead boundaries), the method keeps the final
-// underfilled current block open once pending replay is exhausted so future
-// input batches can continue filling it.
-func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBlock, error) {
+// partial current block emission, the max-age boundary (flushOlderThan)
+// force-seals only while a stale pending transaction is present, and the
+// lookahead barrier (drainLookaheadBoundary) drains like Finish but keeps the
+// last under-filled block open.
+func (b *TxnBatchBuilder) drainCurrentAndPending() ([]*EmittedBlock, error) {
 	if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
-		return b.drainFiller(flushTail)
+		return b.drainFiller()
 	}
 	var out []*EmittedBlock
 	emitted, err := b.forceEmitCurrentBlock()
@@ -613,7 +664,7 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		out = append(out, emitted)
 	}
 	for {
-		drained, drainedProgress, err := b.replayPending(false, false)
+		drained, drainedProgress, err := b.replayPending(replayOpts{})
 		if err != nil {
 			return nil, err
 		}
@@ -621,11 +672,10 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 		if !drainedProgress {
 			// Replay stalled with the current block left open (e.g. the emit-trigger
 			// probe defers a candidate that does not fit the partial block instead of
-			// sealing it). At a lookahead boundary (flushTail=false) we stop and keep
-			// that partial block open for future batches. At end-of-stream we must not
-			// strand pending entries: force-emit the current block to open a fresh one
-			// and retry — a fresh (widened) block always admits a singleton.
-			if !flushTail || b.pending.len() == 0 {
+			// sealing it). At end-of-stream we must not strand pending entries:
+			// force-emit the current block to open a fresh one and retry — a fresh
+			// (widened) block always admits a singleton.
+			if b.pending.len() == 0 {
 				break
 			}
 			emitted, err := b.forceEmitCurrentBlock()
@@ -643,7 +693,122 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 			out = append(out, emitted)
 			continue
 		}
-		if b.pending.len() == 0 && !flushTail {
+		emitted, err := b.forceEmitCurrentBlock()
+		if err != nil {
+			return nil, err
+		}
+		if emitted != nil {
+			out = append(out, emitted)
+		}
+	}
+	return out, nil
+}
+
+// drainFiller is the end-of-stream (Finish) drain for a PendingBeforeEmitFiller
+// policy. It exhausts the deferred (pending) pool by packing each block exactly
+// the way the live stream does — fill it "in a bad way" first, then top off the
+// spare capacity — rather than collapsing into a single sequential gas-fit fill.
+//
+// Each iteration builds and seals one block:
+//
+//  1. Bad-pack (retry=false): first-pass admission, identical to PushCandidate on
+//     the live stream, extends the block's RAW dependency chain with conflicting
+//     pending txns and re-defers the RAW-clean ones. The pending pool is not
+//     conflict-free — a tx was deferred because it was RAW-clean against the block
+//     it was first observed against, but the leftovers can still conflict with one
+//     another (and with a freshly-seeded block), so re-running first-pass over them
+//     reconstructs those RAW chains instead of dissolving them into parallel work.
+//
+//  2. Top-off (retry=true): with no more conflicting candidates to admit, fill the
+//     block's remaining capacity on a pure gas-fit basis so the deferred RAW-clean
+//     txns top it off rather than being stranded or dribbled out as singletons.
+//
+// Both passes use stopAfterEmit=true, so each is bounded to the current block: when
+// a pass overflows and seals a block, the next iteration bad-packs the freshly
+// opened one. The loop runs until pending is exhausted, which it always reaches: the
+// gas-fit top-off either places a tx or (on a non-empty block) flushes and emits, so
+// it never stagnates — a top-off that emits nothing means pending drained fully into
+// the still-open block. Every iteration therefore either emits a block (strictly
+// shrinking pending) or breaks with pending empty.
+//
+// replayPending is non-forcing, so once pending is exhausted the final under-filled
+// block is left open; Finish force-emits it since no more input will arrive. The
+// lookahead barrier runs the same loop (drainFillerPending) and keeps that block
+// open.
+//
+// The max-age boundary uses the same per-block shape, see replayPendingOneBlock.
+func (b *TxnBatchBuilder) drainFiller() ([]*EmittedBlock, error) {
+	out, err := b.drainFillerPending()
+	if err != nil {
+		return nil, err
+	}
+	emitted, err := b.forceEmitCurrentBlock()
+	if err != nil {
+		return nil, err
+	}
+	if emitted != nil {
+		out = append(out, emitted)
+	}
+	return out, nil
+}
+
+// drainFillerPending is drainFiller's loop: it exhausts pending one block at a
+// time (bad-pack, then top-off) and leaves the final under-filled block open.
+func (b *TxnBatchBuilder) drainFillerPending() ([]*EmittedBlock, error) {
+	var out []*EmittedBlock
+	for b.pending.len() > 0 {
+		// 1) Fill the current block "in a bad way" (RAW-preferring).
+		badPacked, _, err := b.replayPending(replayOpts{stopAfterEmit: true})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, badPacked...)
+		if len(badPacked) > 0 {
+			// A conflicting tx overflowed and sealed a full block; bad-pack the next.
+			continue
+		}
+		// 2) Sequentially top off the spare capacity of that block from pending.
+		toppedOff, _, err := b.replayPending(replayOpts{stopAfterEmit: true, retry: true})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, toppedOff...)
+		if len(toppedOff) == 0 {
+			// Neither pass sealed a block: pending drained into the still-open current
+			// block without overflowing it, so there is nothing left to pack.
+			break
+		}
+	}
+	return out, nil
+}
+
+// drainLookaheadBoundary is the lookaheadEmission barrier action: the Finish
+// drain minus the tail seal. Non-filler policies force-emit the open block, then
+// replay pending into fresh blocks (force-emitting each one that fills) until a
+// replay pass makes no progress or pending is exhausted; the last under-filled
+// block stays open for the next batch. Filler policies top off the open block
+// through drainFillerPending and likewise keep the tail open.
+func (b *TxnBatchBuilder) drainLookaheadBoundary() ([]*EmittedBlock, error) {
+	if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
+		return b.drainFillerPending()
+	}
+	var out []*EmittedBlock
+	emitted, err := b.forceEmitCurrentBlock()
+	if err != nil {
+		return nil, err
+	}
+	if emitted != nil {
+		out = append(out, emitted)
+	}
+	for {
+		drained, drainedProgress, err := b.replayPending(replayOpts{})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, drained...)
+		if !drainedProgress || b.pending.len() == 0 {
+			// Replay stalled or ran dry: keep the partial block open for the
+			// stream. A stalled entry is retried at the next barrier or at Finish.
 			break
 		}
 		emitted, err := b.forceEmitCurrentBlock()
@@ -657,76 +822,6 @@ func (b *TxnBatchBuilder) drainCurrentAndPending(flushTail bool) ([]*EmittedBloc
 	return out, nil
 }
 
-// drainFiller is the boundary/Finish drain for a PendingBeforeEmitFiller policy.
-// It exhausts the deferred (pending) pool by packing each block exactly the way
-// the live stream does — fill it "in a bad way" first, then top off the spare
-// capacity — rather than collapsing into a single sequential gas-fit fill.
-//
-// Each iteration builds and seals one block:
-//
-//   1. Bad-pack (retry=false): first-pass admission, identical to PushCandidate on
-//      the live stream, extends the block's RAW dependency chain with conflicting
-//      pending txns and re-defers the RAW-clean ones. The pending pool is not
-//      conflict-free — a tx was deferred because it was RAW-clean against the block
-//      it was first observed against, but the leftovers can still conflict with one
-//      another (and with a freshly-seeded block), so re-running first-pass over them
-//      reconstructs those RAW chains instead of dissolving them into parallel work.
-//
-//   2. Top-off (retry=true): with no more conflicting candidates to admit, fill the
-//      block's remaining capacity on a pure gas-fit basis so the deferred RAW-clean
-//      txns top it off rather than being stranded or dribbled out as singletons.
-//
-// Both passes use stopAfterEmit=true, so each is bounded to the current block: when
-// a pass overflows and seals a block, the next iteration bad-packs the freshly
-// opened one. The loop runs until pending is exhausted, which it always reaches: the
-// gas-fit top-off either places a tx or (on a non-empty block) flushes and emits, so
-// it never stagnates — a top-off that emits nothing means pending drained fully into
-// the still-open block. Every iteration therefore either emits a block (strictly
-// shrinking pending) or breaks with pending empty.
-//
-// replayPending is non-forcing, so once pending is exhausted the final under-filled
-// block is left open. flushTail decides its fate, mirroring drainCurrentAndPending:
-// at a lookahead boundary (flushTail=false) the stream continues, so the open tail
-// block is kept to keep filling from the next batch's transactions; at end-of-stream
-// (flushTail=true) there is no further stream, so the tail is force-emitted.
-func (b *TxnBatchBuilder) drainFiller(flushTail bool) ([]*EmittedBlock, error) {
-	var out []*EmittedBlock
-	for b.pending.len() > 0 {
-		// 1) Fill the current block "in a bad way" (RAW-preferring).
-		badPacked, _, err := b.replayPending(true /*stopAfterEmit*/, false /*retry*/)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, badPacked...)
-		if len(badPacked) > 0 {
-			// A conflicting tx overflowed and sealed a full block; bad-pack the next.
-			continue
-		}
-		// 2) Sequentially top off the spare capacity of that block from pending.
-		toppedOff, _, err := b.replayPending(true /*stopAfterEmit*/, true /*retry*/)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, toppedOff...)
-		if len(toppedOff) == 0 {
-			// Neither pass sealed a block: pending drained into the still-open current
-			// block without overflowing it, so there is nothing left to pack.
-			break
-		}
-	}
-	if !flushTail {
-		return out, nil
-	}
-	emitted, err := b.forceEmitCurrentBlock()
-	if err != nil {
-		return nil, err
-	}
-	if emitted != nil {
-		out = append(out, emitted)
-	}
-	return out, nil
-}
-
 // forceEmitCurrentBlock asks the policy to emit whatever it currently holds and
 // materializes it, returning (nil, nil) when the policy's current block is empty.
 func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
@@ -735,6 +830,102 @@ func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
 		return nil, err
 	}
 	return b.emitPackedBlock(block, schedule, true /*forced*/)
+}
+
+// hasStale reports whether any un-emitted transaction in scope originates from
+// a batch <= cutoff: pending only for scopePending (EmissionMaxAge); pending or
+// the current block's own transactions (currentBlockOldestBatch) for scopeAll
+// (EmissionMaxAgeAll). cutoff must be below
+// math.MaxUint64, which both trackers use to mean "empty". It must be called
+// with no pending entry outstanding (outside replayPending), see
+// pendingQueue.oldestBatch.
+//
+// Under scopeAll the pending clause is checked in both retry orders, but it is
+// only ever decisive under PendingGasDesc. Under PendingFIFO every fresh block
+// starts with a pending replay that offers the lowest sequence (oldest batch)
+// first, and every policy admits into an empty block, so the open block's oldest
+// transaction is never younger than the oldest pending entry and the open-block
+// clause fires first. Under PendingGasDesc the first entry offered may be a
+// large young one, and an older small entry can then be declined against the
+// partly filled block, leaving a stale pending entry behind a young open block.
+func (b *TxnBatchBuilder) hasStale(cutoff uint64, scope maxAgeScope) bool {
+	if b.pending.oldestBatch() <= cutoff {
+		return true
+	}
+	return scope == scopeAll && b.currentBlockOldestBatch <= cutoff
+}
+
+// flushOlderThan guarantees that when it returns, no pending transaction with an
+// origin batch <= cutoff remains, every such transaction it pulled out of pending
+// is in an emitted block, and (EmissionMaxAgeAll only) the open block holds no
+// transaction that old either.
+//
+// Each iteration re-offers the pending queue, stale and young entries alike in
+// the queue's retry order, until one block is emitted (replayPendingOneBlock),
+// so a flushed block may hold transactions from batches later than the cutoff.
+// If that sealed a block naturally, the next iteration runs against the fresh
+// block. Otherwise, if a stale pending transaction was present when the
+// iteration began (it is now in the open block, or was declined and needs a
+// fresh block), or under EmissionMaxAgeAll the open block holds a stale
+// transaction, the open block is force-sealed. Once no stale pending
+// transaction remains, the final replay pass has already refilled the fresh
+// block from the surviving young entries, and it stays open for the next batch.
+//
+// Termination: every non-exiting iteration emits a non-empty block, nothing
+// joins the un-emitted set during the flush, and a stale pending transaction is
+// placed no later than its first offer against an empty block.
+func (b *TxnBatchBuilder) flushOlderThan(cutoff uint64, scope maxAgeScope) ([]*EmittedBlock, error) {
+	var out []*EmittedBlock
+	for {
+		stalePendingBefore := b.pending.oldestBatch() <= cutoff
+		emitted, err := b.replayPendingOneBlock()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, emitted...)
+		if len(emitted) > 0 {
+			continue // a natural emission opened a fresh block; replay against it
+		}
+		if !stalePendingBefore && !b.hasStale(cutoff, scope) {
+			break
+		}
+		sealed, err := b.forceEmitCurrentBlock()
+		if err != nil {
+			return nil, err
+		}
+		if sealed == nil {
+			// Unreachable for the shipped policies: each widens an empty block for
+			// an oversized singleton, so a stale transaction always fits a fresh
+			// block. Kept as a guard against looping forever if a policy breaks that.
+			return nil, fmt.Errorf("stale transaction (batch <= %d) not placeable in an empty block by policy %s", cutoff, b.policy.Name())
+		}
+		out = append(out, sealed)
+	}
+	return out, nil
+}
+
+// replayPendingOneBlock replays the pending queue into the open block and
+// returns as soon as one block is emitted, so every block is packed the way the
+// live stream packs it. Non-filler policies get a single first-pass replay.
+// PendingBeforeEmitFiller policies get one iteration of drainFiller's per-block
+// shape: a bad-pack pass (first-pass admission) and, if that sealed nothing, a
+// gas-fit top-off pass through RetryPushCandidate. Stopping at the first
+// emission keeps retry=true confined to the block that deferred those
+// candidates.
+//
+// When it emits nothing, every pending entry the policy would admit into the
+// open block is in it; the policy declined the rest (if any) for this block, so
+// a caller that wants them placed must seal it and re-run this against the
+// fresh block.
+func (b *TxnBatchBuilder) replayPendingOneBlock() ([]*EmittedBlock, error) {
+	out, _, err := b.replayPending(replayOpts{stopAfterEmit: true})
+	if err != nil || len(out) > 0 {
+		return out, err
+	}
+	if _, ok := b.policy.(PendingBeforeEmitFiller); ok {
+		out, _, err = b.replayPending(replayOpts{stopAfterEmit: true, retry: true})
+	}
+	return out, err
 }
 
 // observeCandidate speculatively executes a transaction to obtain its
@@ -800,6 +991,7 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*Emitt
 	if err := b.builder.CommitCandidate(candidate); err != nil {
 		return nil, false, err
 	}
+	b.currentBlockOldestBatch = min(b.currentBlockOldestBatch, candidate.BatchID)
 	return nil, true, nil
 }
 

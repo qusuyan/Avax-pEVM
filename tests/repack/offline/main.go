@@ -35,21 +35,28 @@ func main() {
 		lookahead    uint
 		csvArg       string
 		pendingOrder string
+		emissionArg  string
 	)
 	flag.StringVar(&captureArg, "capture", "", "Path to the captured candidate stream (required).")
 	flag.StringVar(&policiesArg, "policies", "cw_baseline", "Comma-separated policy names to replay.")
 	flag.StringVar(&workersArg, "workers", "2,3,4,5,6,7,8", "Comma-separated worker counts to replay.")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 20000000, "Per-worker gas limit.")
-	flag.UintVar(&lookahead, "lookahead-batches", 1000, "Lookahead batches.")
+	flag.UintVar(&lookahead, "lookahead-batches", 1000, "Maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block).")
 	flag.StringVar(&csvArg, "out", "", "Optional CSV output path.")
 	flag.StringVar(&pendingOrder, "pending-order", "fifo", "Deferred-candidate retry order: fifo or gasdesc.")
+	flag.StringVar(&emissionArg, "emission", "maxage", "Boundary emission strategy: maxage (force-emit only deferred transactions that have waited -lookahead-batches source blocks; the open block itself never ages), maxage-all (open-block transactions age too), or lookahead (the original barrier: force-drain everything every -lookahead-batches source blocks).")
 	flag.Parse()
 
 	order := repack.PendingFIFO
 	if pendingOrder == "gasdesc" {
 		order = repack.PendingGasDesc
 	}
-	replayOpts := repack.ReplayOptions{PendingOrder: order}
+	emission, err := repack.ParseEmissionMode(emissionArg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	replayOpts := repack.ReplayOptions{PendingOrder: order, Emission: emission}
 
 	if captureArg == "" {
 		fmt.Fprintln(os.Stderr, "-capture is required")
@@ -79,9 +86,9 @@ func main() {
 	var rows [][]string
 	header := []string{"policy", "workers", "packed_blocks", "packed_txs", "source_txs",
 		"avg_packed_utilization", "median_util", "p25_util", "p75_util", "min_util", "max_util",
-		"avg_packed_block_gas", "packed_total_gas", "max_packed_block_gas"}
+		"avg_packed_block_gas", "packed_total_gas", "max_packed_block_gas", "forced_block_count"}
 	rows = append(rows, header)
-	fmt.Printf("%-28s %3s %8s %10s %12s %8s %8s %10s\n", "policy", "W", "blocks", "ptxs", "util", "median", "max", "nonceViol")
+	fmt.Printf("%-28s %3s %8s %10s %12s %8s %8s %10s %8s\n", "policy", "W", "blocks", "ptxs", "util", "median", "max", "nonceViol", "forced")
 
 	for _, pname := range policies {
 		for _, ws := range workers {
@@ -117,9 +124,9 @@ func main() {
 			if len(perBlock) > 0 {
 				minU, maxU = perBlock[0], perBlock[len(perBlock)-1]
 			}
-			fmt.Printf("%-28s %3d %8d %10d %12.4f %8.4f %8.4f %10d\n",
+			fmt.Printf("%-28s %3d %8d %10d %12.4f %8.4f %8.4f %10d %8d\n",
 				pname, w, summary.PackedBlockCount, summary.PackedTxCount,
-				summary.AveragePackedUtilization, median, maxU, nonceViol)
+				summary.AveragePackedUtilization, median, maxU, nonceViol, summary.ForcedBlockCount)
 			rows = append(rows, []string{
 				pname, ws,
 				strconv.Itoa(summary.PackedBlockCount),
@@ -134,6 +141,7 @@ func main() {
 				strconv.FormatFloat(summary.AveragePackedBlockGas, 'f', 2, 64),
 				strconv.FormatUint(summary.PackedTotalGas, 10),
 				strconv.FormatUint(summary.MaxPackedBlockGas, 10),
+				strconv.Itoa(summary.ForcedBlockCount),
 			})
 		}
 	}

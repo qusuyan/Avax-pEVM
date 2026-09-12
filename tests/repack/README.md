@@ -25,17 +25,54 @@ The current implementation is designed for synthetic and offline workflows first
 
 The next iteration can refine the speculative execution path and real historical block workflows without changing the policy interfaces.
 
+## Emission And Max Age
+
+Every transaction carries the source block it came from (`Candidate.BatchID`).
+`-lookahead-batches` (`Constraints.LookaheadBatches`, a legacy name for what is
+really a max age; call it `L`) bounds how long a deferred transaction may wait:
+at `EndTxnBatch(H)`, if any pending transaction's source block is `<= H + 1 - L`,
+the builder replays the whole pending queue into the open block, stale and young
+entries alike, and force-seals it, repeating until no pending transaction that
+old remains. Flushed blocks may therefore hold transactions from batches later
+than the cutoff. The last replay pass leaves the fresh block open with any
+surviving young entries. A boundary at which nothing is that old does no work.
+See `doc/done/max_age_emission_design.md`.
+
+That is `-emission maxage`, the default (`EmissionMaxAge` via `SetEmissionMode`
+/ `ReplayOptions.Emission`): only deferred transactions age, and the open
+block's own transactions never trigger a seal, so a block may span more than
+`L` source blocks while nothing is deferred. `-emission maxage-all` ages the
+open block's transactions too, so every transaction from block `B` is sealed
+before any transaction from block `B + L` is offered to the policy.
+
+`EmittedBlock.Forced` marks blocks force-sealed at a boundary flush (any
+mode) or at `Finish`, as opposed to blocks the policy sealed naturally when they
+filled.
+
+The original barrier is still available for comparison: `-emission lookahead`
+(`EmissionLookahead` via `SetEmissionMode` / `ReplayOptions.Emission`)
+force-drains the open block and the whole pending queue every `L`-th source
+block regardless of age, leaving the last under-filled block open. The
+microbench instead uses per-batch emission with a TTL drop
+(`SetPerBatchEmission`).
+
 ## Pending Replay And Drain Semantics
 
-`TxnBatchBuilder` uses two related helpers:
+`TxnBatchBuilder` uses these helpers:
 
 - `replayPending`: retries the entire pending queue in full passes. It
   stops when a full pass makes no progress. Progress means either a pending tx
   gets included or replay causes a block emission. This helper does not force
   emission of a partial current block.
-- `drainCurrentAndPending`: force-emits policy current work, then runs
-  `replayPending`, and repeats while replay still makes progress. This is
-  used for aggressive flushing at lookahead boundaries and `Finish()`.
+- `flushOlderThan`: the max-age boundary flush described above (whole-queue
+  replay one block at a time, force-seal while a stale pending entry was
+  present, repeat until none remains; the last pass leaves the fresh block open
+  with any surviving young entries).
+- `drainLookaheadBoundary`: the lookahead barrier action, the `Finish()` drain
+  without the tail seal.
+- `drainCurrentAndPending` / `drainFiller`: the `Finish()` drains. They
+  alternate pending replay with force-seals until pending is empty (best
+  effort, see below).
 
 In normal `ProcessTx` flow, pending replay happens without forcing a partial
 block emission.

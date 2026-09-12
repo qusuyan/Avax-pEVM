@@ -42,8 +42,8 @@ type BlockMetric struct {
 	// (load balance across workers). 1.0 for a single-worker schedule. The gap
 	// between Speedup and min(IBPGas, Workers) is scheduling loss.
 	Speedup float64
-	// Forced is true when the builder flushed this block at a lookahead boundary /
-	// Finish, false when the policy sealed it naturally on fill.
+	// Forced is true when the builder force-sealed this block at a max-age boundary
+	// or at Finish, false when the policy sealed it naturally on fill.
 	Forced bool
 	// --- execution-vs-commit order analysis ---
 	// VMonotone is true when block.Txs is in non-decreasing validation (commit)
@@ -97,6 +97,9 @@ func ReplayCaptureBlockMetrics(events []CaptureEvent, policy Policy, constraints
 	assembler := newOfflineAssembler(candidates, startHeight)
 	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
 	builder.SetPendingOrder(opts.PendingOrder)
+	if err := builder.SetEmissionMode(opts.Emission); err != nil {
+		return nil, Summary{}, err
+	}
 	summaryBuilder := NewSummaryBuilder(policy.Name(), constraints)
 
 	var metrics []BlockMetric

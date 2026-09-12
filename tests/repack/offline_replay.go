@@ -13,8 +13,8 @@ import (
 
 // offline_replay.go drives the real TxnBatchBuilder + SummaryBuilder + policy
 // over a captured candidate stream, substituting a lightweight assembler for
-// the EVM-backed one. Because the control flow (pending replay, lookahead
-// drain, emit triggers) is the production builder unchanged, the only
+// the EVM-backed one. Because the control flow (pending replay, max-age
+// flush, emit triggers) is the production builder unchanged, the only
 // approximation is the fixed-metadata caveat documented in capture.go.
 
 // offlineCandidate is a pre-decoded capture record: the synthetic tx the
@@ -138,8 +138,8 @@ func ReplayCapture(events []CaptureEvent, policy Policy, constraints Constraints
 }
 
 // ReplayCaptureDetailed runs the given policy over a captured stream with the
-// default (FIFO) pending order. See ReplayCaptureWithOptions for the pending
-// order knob.
+// default ReplayOptions (FIFO pending order, max-age emission).
+// See ReplayCaptureWithOptions for the knobs.
 func ReplayCaptureDetailed(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64) (Summary, []float64, error) {
 	summary, perBlock, _, err := ReplayCaptureWithOptions(events, policy, constraints, startHeight, ReplayOptions{})
 	return summary, perBlock, err
@@ -148,6 +148,8 @@ func ReplayCaptureDetailed(events []CaptureEvent, policy Policy, constraints Con
 // ReplayOptions tunes the offline replay's builder behavior.
 type ReplayOptions struct {
 	PendingOrder PendingOrder
+	// Emission selects the boundary strategy; the zero value is EmissionMaxAge.
+	Emission EmissionMode
 }
 
 // senderNonceViolations counts, within one emitted block (txs in committed /
@@ -187,6 +189,9 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 	assembler := newOfflineAssembler(candidates, startHeight)
 	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
 	builder.SetPendingOrder(opts.PendingOrder)
+	if err := builder.SetEmissionMode(opts.Emission); err != nil {
+		return Summary{}, nil, 0, err
+	}
 	summaryBuilder := NewSummaryBuilder(policy.Name(), constraints)
 
 	var perBlockUtil []float64
@@ -206,7 +211,7 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 	firstBatch := true
 	// curBatchHeight tracks the height of the batch currently being fed, so each
 	// EndTxnBatch (which closes the batch seen before the next header) carries its
-	// source height. The default lookahead strategy ignores this value.
+	// source height; the max-age strategy ages transactions by it.
 	var curBatchHeight uint64
 	for i := range events {
 		ev := events[i]

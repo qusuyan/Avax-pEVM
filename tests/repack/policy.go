@@ -34,10 +34,11 @@ type Policy interface {
 //     deferred once on first observation, so a retry is the right place to relax
 //     the policy's first-pass admission rule (e.g. very_bad admits a RAW-clean
 //     candidate on retry that it would defer on first pass).
-//   - Before a batch-boundary force-emit, the builder runs a pending-fill pass
-//     against the still-open current block (see TxnBatchBuilder.drainFiller and
-//     perBatchEmission.endBatch), so set-aside transactions can top off spare
-//     capacity instead of the partial block being sealed first.
+//   - Before a force-emit, the builder runs a pending-fill pass against the
+//     still-open current block (see TxnBatchBuilder.replayPendingOneBlock for
+//     the max-age boundary, drainFiller for Finish, and perBatchEmission.endBatch),
+//     so set-aside transactions can top off spare capacity instead of the partial
+//     block being sealed first.
 //
 // The two are folded into one interface because the fill pass is meaningless
 // without a retry entry point and RetryPushCandidate is only ever called by

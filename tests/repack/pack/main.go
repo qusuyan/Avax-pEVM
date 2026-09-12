@@ -30,6 +30,7 @@ var (
 	workersArg          uint64
 	gasLimitArg         uint64
 	lookaheadBatchesArg uint
+	emissionArg         string
 	repackedBlockDirArg string
 	// configJSONArg       string
 	summaryFileArg   string
@@ -45,7 +46,8 @@ func init() {
 	flag.StringVar(&policyArg, "policy", "sequential_fill", "Packing policy to use: sequential_fill, conflict_aware, cw_baseline, cross_worker, ... (see registry.go).")
 	flag.Uint64Var(&workersArg, "workers", 1, "Number of worker queues available to the packer.")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 0, "Gas limit used by the packer.")
-	flag.UintVar(&lookaheadBatchesArg, "lookahead-batches", 1, "Number of transaction batches visible in each ingestion window.")
+	flag.UintVar(&lookaheadBatchesArg, "lookahead-batches", 1, "Maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block).")
+	flag.StringVar(&emissionArg, "emission", "maxage", "Boundary emission strategy: maxage (force-emit only deferred transactions that have waited -lookahead-batches source blocks; the open block itself never ages), maxage-all (open-block transactions age too), or lookahead (the original barrier: force-drain everything every -lookahead-batches source blocks).")
 	flag.StringVar(&repackedBlockDirArg, "repacked-block-dir", "", "Optional LevelDB directory to write emitted repacked blocks.")
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
@@ -68,6 +70,8 @@ func main() {
 	if currentStateDirArg == "" {
 		r.FailNow("current-state-dir must be provided")
 	}
+	emissionMode, err := repack.ParseEmissionMode(emissionArg)
+	r.NoError(err)
 
 	ctx := tc.GetDefaultContextParent()
 	prefixGatherer := metrics.NewPrefixGatherer()
@@ -150,6 +154,7 @@ func main() {
 	defer func() {
 		r.NoError(txnBatchBuilder.Close())
 	}()
+	r.NoError(txnBatchBuilder.SetEmissionMode(emissionMode))
 
 	var captureWriter *repack.CaptureWriter
 	if candidateDumpArg != "" {

@@ -1,6 +1,8 @@
 package repack
 
 import (
+	"math"
+
 	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/types"
 )
@@ -41,6 +43,13 @@ const (
 // transaction is promoted into ready. A later same-sender transaction is
 // therefore never handed out ahead of an earlier one — the ordering is
 // structural — and blocked transactions are never re-observed while they wait.
+//
+// Age invariant: a sender's ready entry is always its oldest. Transactions are
+// enqueued in source order, which is nonce order, which is nondecreasing arrival
+// (batch) order per sender; placed promotes the next blocked sibling, restore
+// puts the same head back, and dropOlderThan removes whole chains. So the ready
+// head is its chain's lowest nonce and lowest batch, and scanning ready alone
+// answers every age question (oldestBatch, dropOlderThan) exactly.
 //
 // The deferred set is small (deferrals are rare), so the linear scans here are
 // cheap and keep the structure trivial.
@@ -93,6 +102,19 @@ func (q *pendingQueue) dequeue() (pendingEntry, bool) {
 	return e, true
 }
 
+// oldestBatch returns the smallest arrival batch among all deferred
+// transactions, or math.MaxUint64 when the queue is empty. Scanning ready is
+// exact by the age invariant on pendingQueue. It must not be called while a
+// dequeued entry is outstanding (between dequeue and placed/restore), since that
+// entry is not in ready and would be missed.
+func (q *pendingQueue) oldestBatch() uint64 {
+	oldest := uint64(math.MaxUint64)
+	for _, e := range q.ready {
+		oldest = min(oldest, e.batchID)
+	}
+	return oldest
+}
+
 // placed reports that the transaction dequeue last returned for this sender was
 // placed into a block; the sender's next blocked transaction (if any) becomes
 // ready, otherwise the sender is dropped.
@@ -120,13 +142,11 @@ func (q *pendingQueue) restore(entry pendingEntry) {
 // the chain are dropped too, which the receiver infers from suffix semantics. It
 // returns the total number of transactions dropped.
 //
-// Testing only the ready (earliest) entry is exact because a sender's
-// transactions are enqueued in source order — i.e. nonce order, i.e.
-// nondecreasing arrival (batch) order — so the ready entry is always the sender's
-// oldest: if it is new enough to keep, every blocked sibling is too; if it is old
-// enough to drop, the whole chain is dead anyway (a dropped nonce strands its
-// successors, which can never execute). The ready entry is also the chain's lowest
-// nonce, so its tx nonce is the sender's next valid nonce after the drop.
+// Testing only the ready (earliest) entry is exact by the age invariant on
+// pendingQueue: if it is new enough to keep, every blocked sibling is too; if it
+// is old enough to drop, the whole chain is dead anyway (a dropped nonce strands
+// its successors, which can never execute). The ready entry is also the chain's
+// lowest nonce, so its tx nonce is the sender's next valid nonce after the drop.
 func (q *pendingQueue) dropOlderThan(cutoff uint64, onDrop func(common.Address, uint64)) int {
 	dropped := 0
 	kept := q.ready[:0]

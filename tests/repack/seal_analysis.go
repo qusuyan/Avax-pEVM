@@ -86,6 +86,9 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 	assembler := newOfflineAssembler(candidates, startHeight)
 	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
 	builder.SetPendingOrder(opts.PendingOrder)
+	if err := builder.SetEmissionMode(opts.Emission); err != nil {
+		return SealProbeResult{}, err
+	}
 	summaryBuilder := NewSummaryBuilder(policy.Name(), constraints)
 
 	// Debug events buffered since the last emission; consumed per emitted block.

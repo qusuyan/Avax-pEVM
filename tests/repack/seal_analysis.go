@@ -76,13 +76,7 @@ type SealProbeResult struct {
 // any registered policy; the seal/defer annotations are populated only when the
 // policy is a CrossWorkerTunablePolicy.
 func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64, opts ReplayOptions) (SealProbeResult, error) {
-	candidates := make(map[uint64]*offlineCandidate)
-	for i := range events {
-		if rec := events[i].Candidate; rec != nil {
-			candidates[rec.Sequence] = newOfflineCandidate(rec)
-		}
-	}
-
+	candidates := offlineCandidates(events)
 	assembler := newOfflineAssembler(candidates, startHeight)
 	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
 	builder.SetPendingOrder(opts.PendingOrder)
@@ -223,8 +217,8 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 			continue
 		}
 		rec := ev.Candidate
-		oc := candidates[rec.Sequence]
-		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Sequence)
+		oc := candidates[offlineCandidateKey(rec)]
+		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Index)
 		if err != nil {
 			return result, err
 		}

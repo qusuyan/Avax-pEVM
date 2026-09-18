@@ -35,6 +35,7 @@ var (
 	// configJSONArg       string
 	summaryFileArg   string
 	ibpFileArg       string
+	txLogFileArg     string
 	candidateDumpArg string
 )
 
@@ -52,6 +53,7 @@ func init() {
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
 	flag.StringVar(&ibpFileArg, "ibp-file", "", "Optional path to write the per-block intra-block-parallelism (IBP) distribution as CSV.")
+	flag.StringVar(&txLogFileArg, "txlog-file", "", "Optional path to write the per-transaction placement log as CSV: source block and index, the block under construction on arrival, scheduler gas, and the emitted block, worker and start-gas position (one row per transaction; large).")
 	flag.StringVar(&candidateDumpArg, "candidate-dump", "", "Optional path to write the captured candidate stream for offline policy replay.")
 	flag.Parse()
 }
@@ -180,7 +182,13 @@ func main() {
 		defer func() { r.NoError(ibpWriter.Close()) }()
 		summaryBuilder.SetIBPWriter(ibpWriter)
 	}
-	var nextSequence uint64
+	// Likewise stream per-transaction placements out as blocks are emitted.
+	if txLogFileArg != "" {
+		txLogWriter, err := repack.NewTxLogCSVWriter(txLogFileArg)
+		r.NoError(err)
+		defer func() { r.NoError(txLogWriter.Close()) }()
+		summaryBuilder.SetTxLogWriter(txLogWriter)
+	}
 	for result := range blockChan {
 		r.NoError(result.Err)
 		block := new(types.Block)
@@ -195,10 +203,9 @@ func main() {
 			log.Info("Processing block", "height", result.Height)
 		}
 
-		for _, tx := range block.Transactions() {
-			emittedBlocks, err := txnBatchBuilder.ProcessTx(tx, block.NumberU64(), nextSequence)
+		for i, tx := range block.Transactions() {
+			emittedBlocks, err := txnBatchBuilder.ProcessTx(tx, block.NumberU64(), i)
 			r.NoError(err)
-			nextSequence++
 			for _, emitted := range emittedBlocks {
 				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 			}

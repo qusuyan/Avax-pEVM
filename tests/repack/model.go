@@ -81,15 +81,30 @@ func (m TxMetadata) EffectiveGas(fallback uint64) uint64 {
 type Candidate struct {
 	Tx       *types.Transaction
 	Metadata TxMetadata
+	// BatchID is the source batch (block) the transaction came from and
+	// SourceIndex its position in it, both given to TxnBatchBuilder.ProcessTx.
+	// Sequence is assigned by the builder: a counter over all transactions fed,
+	// so it orders transactions by (BatchID, SourceIndex) as one number. It is
+	// the transaction's id in the speculative block state, the pending FIFO key,
+	// the sort tie-break and the capture key.
 	BatchID  uint64
 	Sequence uint64
 	// Sender is the recovered transaction sender. Policies that reorder the
 	// stream (e.g. the emit-trigger probe under a relaxed semantics constraint)
 	// must keep each sender's transactions in source (nonce) order, so they need
 	// the sender identity. Populated by the executor when observing a candidate.
-	Sender  common.Address
-	txState parallel.TxnState
-	receipt *types.Receipt
+	Sender common.Address
+	// SourceIndex is the transaction's position within its source block (see
+	// BatchID). ArrivalHeight is the height of the candidate block that was
+	// under construction when the builder first observed the transaction; a
+	// deferred transaction lands in a later block, and the tx log (TxLogRecord)
+	// reports both so the deferral distance is visible. Both are set by
+	// TxnBatchBuilder on every observation, so they are stable for the
+	// transaction's lifetime.
+	SourceIndex   int
+	ArrivalHeight uint64
+	txState       parallel.TxnState
+	receipt       *types.Receipt
 }
 
 // Placement records queue-local timing assigned by a policy.

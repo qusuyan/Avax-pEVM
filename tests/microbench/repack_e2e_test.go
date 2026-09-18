@@ -1247,7 +1247,7 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 		}
 		for j := 0; j < batchSize; j++ {
 			tx, seq := nextTx()
-			emitted, procErr := txnBatchBuilder.ProcessTx(tx, uint64(window), seq)
+			emitted, procErr := txnBatchBuilder.ProcessTx(tx, uint64(window), j)
 			if procErr != nil {
 				tb.Fatalf("repack benchmark tx %d: %v", seq, procErr)
 			}

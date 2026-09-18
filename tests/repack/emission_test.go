@@ -135,7 +135,7 @@ func TestPerBatchEmissionCapsBoundaryReplayToOneBlock(t *testing.T) {
 	// service cap then defers seq2..6 to pending.
 	var w0 []*EmittedBlock
 	for seq := uint64(0); seq < 7; seq++ {
-		out, err := builder.ProcessTx(newTestTx(seq), 0, seq)
+		out, err := builder.ProcessTx(newTestTx(seq), 0, int(seq))
 		if err != nil {
 			t.Fatalf("w0 seq %d: %v", seq, err)
 		}
@@ -639,7 +639,7 @@ func TestMaxAgeEmissionStalePendingNeedsFreshBlock(t *testing.T) {
 		t.Fatalf("end batch 11: out=%d err=%v", len(out), err)
 	}
 	for _, seq := range []uint64{1, 2} { // young open block [1 2], batch 20
-		if _, err := builder.ProcessTx(newTestTx(seq), 20, seq); err != nil {
+		if _, err := builder.ProcessTx(newTestTx(seq), 20, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -681,7 +681,7 @@ func TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock(t *testing.T) {
 		t.Fatalf("end batch 11: out=%d err=%v", len(out), err)
 	}
 	for _, seq := range []uint64{1, 2} { // young open block [1 2], batch 20
-		if _, err := builder.ProcessTx(newTestTx(seq), 20, seq); err != nil {
+		if _, err := builder.ProcessTx(newTestTx(seq), 20, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}

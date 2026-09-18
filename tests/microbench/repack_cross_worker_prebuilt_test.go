@@ -210,7 +210,7 @@ func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBl
 		if err != nil {
 			t.Fatalf("sign benchmark tx %d: %v", txIdx, err)
 		}
-		emitted, err := txnBatchBuilder.ProcessTx(tx, 0, uint64(txIdx))
+		emitted, err := txnBatchBuilder.ProcessTx(tx, 0, txIdx)
 		if err != nil {
 			t.Fatalf("ProcessTx %d: %v", txIdx, err)
 		}

@@ -80,6 +80,29 @@ block emission.
 `Finish()` performs a best-effort drain. If some entries are permanently not
 includable under policy constraints, they may remain in the pending queue.
 
+## Per-Transaction Log
+
+`pack -txlog-file <path>` (`repack.sh -t/--txlog`, which writes `txlog.csv`
+next to `ibp.csv`) streams one CSV row per packed transaction as its block is
+emitted, so rows are grouped by emitted block in packed order. Columns:
+
+| column           | meaning                                                                 |
+|------------------|-------------------------------------------------------------------------|
+| `src_height`     | source block the transaction came from (`Candidate.BatchID`)             |
+| `src_index`      | its position in that source block                                        |
+| `arrival_height` | height of the candidate block under construction when it was first seen |
+| `sched_gas`      | gas the policy reserved for placement (receipt gas plus 2300 stipend headroom per value-transferring call) |
+| `block_height`   | emitted block it was placed in                                           |
+| `worker`         | worker queue of its execution placement                                  |
+| `start_gas`      | start-gas position of its execution placement (in `sched_gas` units)     |
+
+`block_height - arrival_height` is how many blocks a transaction was deferred
+through the pending queue. Gas refunds are disabled on the
+C-chain since Apricot Phase 1, so `sched_gas` is also what the executor's
+per-worker clock advances by when it runs the transaction, less any unspent
+stipend headroom. The file has one row per source transaction, so it is
+opt-in.
+
 ## Emitted Tx Ordering
 
 `PackedBlock.Txs` carries policy placement metadata (worker/start-gas/end-gas),

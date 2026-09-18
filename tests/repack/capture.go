@@ -53,6 +53,7 @@ type BatchHeader struct {
 type CandidateRecord struct {
 	Sequence      uint64
 	BatchID       uint64
+	Index         int    // position within the source block (Candidate.SourceIndex)
 	GasLimit      uint64 // tx.Gas()
 	SchedulerGas  uint64 // Metadata.GasUsed (placement gas)
 	ReceiptGas    uint64 // receipt.GasUsed (utilization numerator)
@@ -114,6 +115,7 @@ func (c *CaptureWriter) ObserveCandidate(candidate Candidate) error {
 	rec := &CandidateRecord{
 		Sequence:      candidate.Sequence,
 		BatchID:       candidate.BatchID,
+		Index:         candidate.SourceIndex,
 		GasLimit:      candidate.Tx.Gas(),
 		SchedulerGas:  candidate.Metadata.GasUsed,
 		SenderHash:    hashAccessKey(string(candidate.Sender.Bytes())),

@@ -3,6 +3,8 @@ package repack
 import (
 	"sort"
 	"strconv"
+
+	"github.com/ava-labs/libevm/common"
 )
 
 // offlineKeyString formats a hashed access key the same way newOfflineCandidate
@@ -75,7 +77,7 @@ type BlockMetric struct {
 // key, or a tiny epsilon to drop every write-only key.
 func ReplayCaptureBlockMetrics(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64, opts ReplayOptions, dropWriteOnlyMinFrac float64, foldCommutative bool) ([]BlockMetric, Summary, error) {
 	excluded := commutativeWriteOnlyKeys(events, dropWriteOnlyMinFrac)
-	candidates := make(map[uint64]*offlineCandidate)
+	candidates := make(map[common.Hash]*offlineCandidate)
 	for i := range events {
 		if rec := events[i].Candidate; rec != nil {
 			oc := newOfflineCandidate(rec)
@@ -90,7 +92,7 @@ func ReplayCaptureBlockMetrics(events []CaptureEvent, policy Policy, constraints
 				oc.write.AddAll(oc.comm)
 				oc.comm = nil
 			}
-			candidates[rec.Sequence] = oc
+			candidates[oc.tx.Hash()] = oc
 		}
 	}
 
@@ -128,8 +130,8 @@ func ReplayCaptureBlockMetrics(events []CaptureEvent, policy Policy, constraints
 			continue
 		}
 		rec := ev.Candidate
-		oc := candidates[rec.Sequence]
-		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Sequence)
+		oc := candidates[offlineCandidateKey(rec)]
+		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Index)
 		if err != nil {
 			return nil, Summary{}, err
 		}

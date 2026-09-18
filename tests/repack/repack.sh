@@ -10,7 +10,12 @@ POLICIES=("sequential_fill" "cw_lazyopen75")
 WORKERS=("1" "2" "4" "6" "8" "10" "12" "14" "16")
 OUTPUT_DIR="output/"
 
-OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:f --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,force,profile, -- "$@")
+# TXLOG=true writes txlog.csv (one row per transaction: source block/index,
+# block open on arrival, gas, emitted block/worker/start gas) next to ibp.csv.
+# Opt-in (-t/--txlog) because a full-corpus run produces one row per source tx.
+TXLOG=""
+
+OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:ft --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,force,profile,txlog -- "$@")
 eval set -- "$OPTIONS"
 while true; do
   case "$1" in
@@ -24,6 +29,7 @@ while true; do
     --emission|-e)  EMISSION="$2";      shift 2 ;;
     --output|-o)    OUTPUT_DIR="$2";    shift 2 ;;
     --force|-f)     FORCE=true;         shift;;
+    --txlog|-t)     TXLOG=true;         shift;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -102,6 +108,11 @@ for POLICY in "${POLICIES[@]}"; do
         mkdir $WORK_DIR
       fi
 
+      TXLOG_ARGS=()
+      if [[ -n $TXLOG ]]; then
+        TXLOG_ARGS=(-txlog-file "$OUTPUT_SUBDIR/txlog.csv")
+      fi
+
       go run ./tests/repack/pack \
           -block-dir $BLOCK_DIR \
           -current-state-dir $WORK_DIR \
@@ -113,7 +124,8 @@ for POLICY in "${POLICIES[@]}"; do
           -emission $EMISSION \
           -repacked-block-dir $OUTPUT_SUBDIR \
           -summary-file $OUTPUT_SUBDIR/summary.json \
-          -ibp-file $OUTPUT_SUBDIR/ibp.csv
+          -ibp-file $OUTPUT_SUBDIR/ibp.csv \
+          "${TXLOG_ARGS[@]}"
 
     done
   done

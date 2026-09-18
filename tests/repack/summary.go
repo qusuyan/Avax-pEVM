@@ -1,6 +1,7 @@
 package repack
 
 import (
+	"bufio"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -74,6 +75,34 @@ type IBPRecord struct {
 	Forced bool `json:"forced"`
 }
 
+// TxLogRecord is one emitted transaction's placement datapoint, written to
+// txlog.csv (one row per packed transaction, in emission order: rows are grouped
+// by emitted block, in the block's packed order). It ties a transaction's
+// origin (SourceHeight, SourceIndex) to where the repacker put it (BlockHeight,
+// Worker, StartGas) and to the block that was open when it arrived
+// (ArrivalHeight); BlockHeight - ArrivalHeight is how many blocks it was
+// deferred through the pending queue.
+type TxLogRecord struct {
+	// SourceHeight is the source block the transaction came from
+	// (Candidate.BatchID) and SourceIndex its position in that block.
+	SourceHeight uint64
+	SourceIndex  int
+	// ArrivalHeight is the height of the candidate block under construction
+	// when the builder first observed the transaction (Candidate.ArrivalHeight).
+	ArrivalHeight uint64
+	// SchedulerGas is the gas the policy reserved for the transaction
+	// (Metadata.EffectiveGas: receipt gas plus 2300 of call-stipend headroom per
+	// value-transferring call), the unit StartGas is measured in. On the C-chain
+	// gas refunds are disabled since Apricot Phase 1, so the executor's worker
+	// clock advances by exactly this less any unspent stipend headroom.
+	SchedulerGas uint64
+	// BlockHeight is the emitted block the transaction was placed in; Worker
+	// and StartGas are its execution placement (PackedTx.Execute) within it.
+	BlockHeight uint64
+	Worker      int
+	StartGas    uint64
+}
+
 // SummaryBuilder incrementally aggregates source-chain and packed-block metrics.
 type SummaryBuilder struct {
 	summary          Summary
@@ -83,6 +112,9 @@ type SummaryBuilder struct {
 	// the per-block distribution is streamed out instead of buffered (a run can
 	// emit many blocks). The aggregate Summary fields are still kept in-memory.
 	ibp *IBPCSVWriter
+	// txLog, when set, receives one record per packed transaction as its block
+	// is emitted (see TxLogRecord).
+	txLog *TxLogCSVWriter
 }
 
 // NewSummaryBuilder initializes an empty packing summary for the selected policy.
@@ -99,6 +131,13 @@ func NewSummaryBuilder(policyName string, constraints Constraints) *SummaryBuild
 // Pass nil to disable. The caller owns w and must Close it after packing.
 func (b *SummaryBuilder) SetIBPWriter(w *IBPCSVWriter) {
 	b.ibp = w
+}
+
+// SetTxLogWriter streams one TxLogRecord per packed transaction to w as each
+// block is emitted. Pass nil to disable. The caller owns w and must Close it
+// after packing.
+func (b *SummaryBuilder) SetTxLogWriter(w *TxLogCSVWriter) {
+	b.txLog = w
 }
 
 // ObserveSourceBlock records source-chain block statistics before repacking.
@@ -165,6 +204,28 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	if utilizationGasLimit > 0 {
 		utilization = float64(utilizationGasUsed) / float64(utilizationGasLimit)
 		b.totalUtilization += utilization
+	}
+
+	// Stream this block's per-transaction placements out as it is emitted.
+	if b.txLog != nil {
+		blockHeight := packed.Height
+		if block != nil {
+			blockHeight = block.NumberU64()
+		}
+		for _, packedTx := range packed.Txs {
+			cand := packedTx.Candidate
+			if err := b.txLog.Write(TxLogRecord{
+				SourceHeight:  cand.BatchID,
+				SourceIndex:   cand.SourceIndex,
+				ArrivalHeight: cand.ArrivalHeight,
+				SchedulerGas:  cand.Metadata.EffectiveGas(cand.Tx.Gas()),
+				BlockHeight:   blockHeight,
+				Worker:        packedTx.Execute.WorkerID,
+				StartGas:      packedTx.Execute.StartGas,
+			}); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Stream this block's IBP record out as it is emitted, rather than buffering.
@@ -253,6 +314,55 @@ func (c *IBPCSVWriter) Close() error {
 	if err := c.w.Error(); err != nil {
 		c.f.Close()
 		return fmt.Errorf("flush ibp csv: %w", err)
+	}
+	return c.f.Close()
+}
+
+// TxLogCSVWriter streams the per-transaction placement log (TxLogRecord) to a
+// CSV file, one row per packed transaction as its block is emitted. A full-corpus
+// run writes one row per source transaction, so the file is large; it is opt-in
+// (-txlog-file).
+type TxLogCSVWriter struct {
+	f *os.File
+	w *csv.Writer
+}
+
+// NewTxLogCSVWriter creates the file and writes the header. Close it when done.
+func NewTxLogCSVWriter(path string) (*TxLogCSVWriter, error) {
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("create txlog csv %q: %w", path, err)
+	}
+	w := csv.NewWriter(bufio.NewWriterSize(f, 1<<20))
+	if err := w.Write([]string{
+		"src_height", "src_index", "arrival_height", "sched_gas",
+		"block_height", "worker", "start_gas",
+	}); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("write txlog csv header: %w", err)
+	}
+	return &TxLogCSVWriter{f: f, w: w}, nil
+}
+
+// Write appends one transaction's record. It buffers via csv.Writer; Close flushes.
+func (c *TxLogCSVWriter) Write(r TxLogRecord) error {
+	return c.w.Write([]string{
+		strconv.FormatUint(r.SourceHeight, 10),
+		strconv.Itoa(r.SourceIndex),
+		strconv.FormatUint(r.ArrivalHeight, 10),
+		strconv.FormatUint(r.SchedulerGas, 10),
+		strconv.FormatUint(r.BlockHeight, 10),
+		strconv.Itoa(r.Worker),
+		strconv.FormatUint(r.StartGas, 10),
+	})
+}
+
+// Close flushes and closes the file.
+func (c *TxLogCSVWriter) Close() error {
+	c.w.Flush()
+	if err := c.w.Error(); err != nil {
+		c.f.Close()
+		return fmt.Errorf("flush txlog csv: %w", err)
 	}
 	return c.f.Close()
 }

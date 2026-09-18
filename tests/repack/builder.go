@@ -54,6 +54,10 @@ type TxnBatchAssembler interface {
 	CommitCandidate(candidate Candidate) error
 	SetCurrentBlockGasLimit(gasLimit uint64) error
 	CurrentBlockGasLimit() uint64
+	// CurrentBlockHeight is the height of the block currently under
+	// construction (the one the next EmitCurrent would seal). It is recorded as
+	// Candidate.ArrivalHeight when a transaction is first observed.
+	CurrentBlockHeight() uint64
 	EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error)
 	Close() error
 }
@@ -97,6 +101,11 @@ type TxnBatchBuilder struct {
 	// pushCandidate and every emission through emitPackedBlock, so the builder
 	// can track it without policy support. See hasStale.
 	currentBlockOldestBatch uint64
+	// nextSequence is the Candidate.Sequence the next ProcessTx assigns: a
+	// counter of transactions fed so far. Callers feed batches in nondecreasing
+	// order and each batch's transactions in index order, so it increases in
+	// (batch, index) order and is the single-number form of that pair.
+	nextSequence uint64
 }
 
 // SetCapture attaches a capture writer that records the candidate stream as it
@@ -415,18 +424,36 @@ func (b *packedBlockBuilder) CurrentBlockGasLimit() uint64 {
 	return b.header.GasLimit
 }
 
-func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, sequence uint64) ([]*EmittedBlock, error) {
+func (b *packedBlockBuilder) CurrentBlockHeight() uint64 {
+	return b.header.Number.Uint64()
+}
+
+// ProcessTx feeds the next transaction of source batch batchID, where index is
+// its position within that batch. Batches must be fed in nondecreasing batchID
+// order and each batch's transactions in index order (see EndTxnBatch). The
+// builder assigns the transaction its Candidate.Sequence, a counter over all
+// transactions fed, which therefore orders transactions by (batch, index).
+func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, index int) ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil transaction batch builder")
 	}
 	if b.builder == nil {
 		return nil, fmt.Errorf("nil packed block builder")
 	}
-	candidate, err := b.observeCandidate(tx, batchID, sequence, true)
+	sequence := b.nextSequence
+	b.nextSequence++
+	entry := pendingEntry{
+		tx:            tx,
+		batchID:       batchID,
+		sequence:      sequence,
+		sourceIndex:   index,
+		arrivalHeight: b.builder.CurrentBlockHeight(),
+	}
+	candidate, err := b.observeCandidate(entry, true)
 	if err != nil {
 		return nil, err
 	}
-	entry := pendingEntry{tx: tx, batchID: batchID, sequence: sequence, sender: candidate.Sender}
+	entry.sender = candidate.Sender
 
 	// Per-slot service cap: once this window's block has been emitted, later
 	// arrivals wait for the next window rather than starting a second block.
@@ -591,7 +618,7 @@ func (b *TxnBatchBuilder) replayPending(o replayOpts) ([]*EmittedBlock, bool, er
 			if !ok {
 				break
 			}
-			candidate, err := b.observeCandidate(entry.tx, entry.batchID, entry.sequence, false)
+			candidate, err := b.observeCandidate(entry, false)
 			if err != nil {
 				return nil, false, err
 			}
@@ -930,15 +957,19 @@ func (b *TxnBatchBuilder) replayPendingOneBlock() ([]*EmittedBlock, error) {
 
 // observeCandidate speculatively executes a transaction to obtain its
 // metadata/sender, capturing it on first observation when a capture writer is
-// attached.
-func (b *TxnBatchBuilder) observeCandidate(tx *types.Transaction, batchID uint64, sequence uint64, firstObservation bool) (Candidate, error) {
-	candidate, err := b.builder.ObserveCandidate(tx, batchID, sequence)
+// attached. The assembler rebuilds the Candidate on every observation, so the
+// builder's own bookkeeping (source index, arrival height) is re-applied from
+// the pending entry each time.
+func (b *TxnBatchBuilder) observeCandidate(entry pendingEntry, firstObservation bool) (Candidate, error) {
+	candidate, err := b.builder.ObserveCandidate(entry.tx, entry.batchID, entry.sequence)
 	if err != nil {
 		return Candidate{}, err
 	}
+	candidate.SourceIndex = entry.sourceIndex
+	candidate.ArrivalHeight = entry.arrivalHeight
 	if firstObservation && b.capture != nil {
 		if err := b.capture.ObserveCandidate(candidate); err != nil {
-			return Candidate{}, fmt.Errorf("capture candidate %d: %w", sequence, err)
+			return Candidate{}, fmt.Errorf("capture candidate %d: %w", entry.sequence, err)
 		}
 	}
 	return candidate, nil

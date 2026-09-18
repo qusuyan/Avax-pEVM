@@ -63,21 +63,46 @@ func newOfflineCandidate(rec *CandidateRecord) *offlineCandidate {
 // (receipt) gas; EmitCurrent materializes a header-only block whose GasUsed()
 // equals the sum of realized gas — exactly the value the real pipeline's
 // applyPackedOrder installs, and the numerator SummaryBuilder reads.
+//
+// Captured candidates are keyed by the hash of the synthetic tx the replay
+// feeds through ProcessTx (see offlineCandidates), so the lookup does not
+// depend on the builder's sequence assignment.
 type offlineAssembler struct {
-	candidates map[uint64]*offlineCandidate
+	candidates map[common.Hash]*offlineCandidate
 	height     uint64
 	gasLimit   uint64
 	committed  int
 }
 
-func newOfflineAssembler(candidates map[uint64]*offlineCandidate, startHeight uint64) *offlineAssembler {
+func newOfflineAssembler(candidates map[common.Hash]*offlineCandidate, startHeight uint64) *offlineAssembler {
 	return &offlineAssembler{candidates: candidates, height: startHeight}
 }
 
+// offlineCandidates decodes every captured candidate, keyed by its synthetic
+// tx hash. The replay loops look each candidate record up by that same hash
+// (offlineCandidateKey) to fetch the tx to feed.
+func offlineCandidates(events []CaptureEvent) map[common.Hash]*offlineCandidate {
+	candidates := make(map[common.Hash]*offlineCandidate)
+	for i := range events {
+		if rec := events[i].Candidate; rec != nil {
+			oc := newOfflineCandidate(rec)
+			candidates[oc.tx.Hash()] = oc
+		}
+	}
+	return candidates
+}
+
+// offlineCandidateKey is the map key of a captured record in offlineCandidates:
+// the hash of the synthetic tx newOfflineCandidate builds for it, which is
+// unique per record because the tx nonce is the captured sequence.
+func offlineCandidateKey(rec *CandidateRecord) common.Hash {
+	return types.NewTransaction(rec.Sequence, offlineDummyTo, nil, rec.GasLimit, nil, nil).Hash()
+}
+
 func (a *offlineAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, sequence uint64) (Candidate, error) {
-	oc, ok := a.candidates[sequence]
+	oc, ok := a.candidates[tx.Hash()]
 	if !ok {
-		return Candidate{}, fmt.Errorf("offline replay: no captured candidate for sequence %d", sequence)
+		return Candidate{}, fmt.Errorf("offline replay: no captured candidate for tx %s (sequence %d)", tx.Hash(), sequence)
 	}
 	return Candidate{
 		Tx:       tx,
@@ -103,6 +128,8 @@ func (a *offlineAssembler) SetCurrentBlockGasLimit(gasLimit uint64) error {
 }
 
 func (a *offlineAssembler) CurrentBlockGasLimit() uint64 { return a.gasLimit }
+
+func (a *offlineAssembler) CurrentBlockHeight() uint64 { return a.height }
 
 func (a *offlineAssembler) EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error) {
 	_ = schedule
@@ -179,13 +206,7 @@ func senderNonceViolations(block *PackedBlock) int {
 // EndTxnBatch, then Finish. pendingOrder selects how deferred candidates are
 // retried.
 func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64, opts ReplayOptions) (Summary, []float64, int, error) {
-	candidates := make(map[uint64]*offlineCandidate)
-	for i := range events {
-		if rec := events[i].Candidate; rec != nil {
-			candidates[rec.Sequence] = newOfflineCandidate(rec)
-		}
-	}
-
+	candidates := offlineCandidates(events)
 	assembler := newOfflineAssembler(candidates, startHeight)
 	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
 	builder.SetPendingOrder(opts.PendingOrder)
@@ -229,8 +250,8 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 			continue
 		}
 		rec := ev.Candidate
-		oc := candidates[rec.Sequence]
-		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Sequence)
+		oc := candidates[offlineCandidateKey(rec)]
+		emitted, err := builder.ProcessTx(oc.tx, rec.BatchID, rec.Index)
 		if err != nil {
 			return Summary{}, nil, 0, err
 		}

@@ -42,7 +42,7 @@ func TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen(t *testing.T) {
 
 			// Batch 1: tx0 admitted into the empty block; tx1, tx2 RAW-clean -> pending.
 			for seq := uint64(0); seq < 3; seq++ {
-				if out, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+				if out, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq)); err != nil {
 					t.Fatalf("process tx %d: %v", seq, err)
 				} else if len(out) != 0 {
 					t.Fatalf("expected no emission during batch 1, got %d at seq %d", len(out), seq)
@@ -98,7 +98,7 @@ func TestVeryBadBuilderPreEmitFillExhaustsPendingAtBoundary(t *testing.T) {
 
 	// tx0 admitted; tx1, tx2 RAW-clean -> pending.
 	for seq := uint64(0); seq < 3; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -161,7 +161,7 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow(t *testing.T) {
 	builder := newTestTxnBatchBuilder(policy, assembler, 1)
 
 	for seq := uint64(0); seq < 7; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -231,7 +231,7 @@ func TestVeryBadBuilderBoundaryDrainBadPacksBeforeSequentialFill(t *testing.T) {
 	// Streaming: tx0 seeds the block, tx1 conflicts and fills [tx0,tx1], and tx2..tx4
 	// are all RAW-clean against {a} so they defer to pending.
 	for seq := uint64(0); seq < 5; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -295,7 +295,7 @@ func TestVeryBadBuilderFinishBadPacksOverflowAndForceEmitsTail(t *testing.T) {
 	builder := newTestTxnBatchBuilder(policy, assembler, 100) // large max age: nothing is stale before Finish
 
 	for seq := uint64(0); seq < 5; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -356,7 +356,7 @@ func TestVeryBadBuilderPostEmitReplayUsesFirstPassAdmission(t *testing.T) {
 
 	var out []*EmittedBlock
 	for seq := uint64(0); seq < 4; seq++ {
-		o, err := builder.ProcessTx(veryBadTx(seq), 1, seq)
+		o, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq))
 		if err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
@@ -401,7 +401,7 @@ func TestVeryBadPerBatchEmissionTopsOffBeforeForceEmit(t *testing.T) {
 
 	// Window 0: tx0 admitted into the empty block; tx1, tx2 RAW-clean -> pending.
 	for seq := uint64(0); seq < 3; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 0, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 0, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -444,7 +444,7 @@ func TestVeryBadPerBatchEmissionOverflowRespectsServiceCap(t *testing.T) {
 	builder.SetPerBatchEmission(100)
 
 	for seq := uint64(0); seq < 3; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 0, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 0, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -497,7 +497,7 @@ func TestVeryBadPerBatchEmissionNextWindowReplayUsesFirstPassAdmission(t *testin
 
 	// Window 0: tx0 seeds the block; tx1, tx2, tx3 are all RAW-clean -> pending.
 	for seq := uint64(0); seq < 4; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 0, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 0, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -569,7 +569,7 @@ func TestVeryBadBuilderMaxAgeFlushKeepsPerBlockShape(t *testing.T) {
 	builder := newTestTxnBatchBuilder(policy, assembler, 2)
 
 	for seq := uint64(0); seq < 5; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -581,7 +581,7 @@ func TestVeryBadBuilderMaxAgeFlushKeepsPerBlockShape(t *testing.T) {
 		t.Fatalf("expected no emission at boundary 1 (cutoff 0), got %d", len(out))
 	}
 	for seq := uint64(5); seq < 7; seq++ {
-		if _, err := builder.ProcessTx(veryBadTx(seq), 2, seq); err != nil {
+		if _, err := builder.ProcessTx(veryBadTx(seq), 2, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}

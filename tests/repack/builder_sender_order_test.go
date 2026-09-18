@@ -45,7 +45,7 @@ func TestEnforceSenderOrderHoldsLaterSameSenderBehindPending(t *testing.T) {
 	builder := newTestTxnBatchBuilder(policy, assembler, 8)
 
 	for _, seq := range []uint64{0, 1, 2} {
-		if _, err := builder.ProcessTx(newTestTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(newTestTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process seq %d: %v", seq, err)
 		}
 	}

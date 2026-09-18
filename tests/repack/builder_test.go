@@ -176,6 +176,11 @@ func (a *fakeAssembler) CurrentBlockGasLimit() uint64 {
 	return a.limits[len(a.limits)-1]
 }
 
+// CurrentBlockHeight numbers blocks from 1 in emission order.
+func (a *fakeAssembler) CurrentBlockHeight() uint64 {
+	return uint64(len(a.emitted)) + 1
+}
+
 func (a *fakeAssembler) EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error) {
 	_ = schedule
 	if len(a.current) == 0 {
@@ -267,17 +272,17 @@ func TestTxnBatchBuilderFinishForceEmitsAndReplaysPending(t *testing.T) {
 	builder := newTestTxnBatchBuilder(policy, assembler, 8)
 
 	for _, tx := range []struct {
-		tx       *types.Transaction
-		batchID  uint64
-		sequence uint64
+		tx      *types.Transaction
+		batchID uint64
+		index   int
 	}{
 		{newTestTx(0), 1, 0},
 		{newTestTx(1), 1, 1},
-		{newTestTx(2), 2, 2},
+		{newTestTx(2), 2, 0},
 	} {
-		out, err := builder.ProcessTx(tx.tx, tx.batchID, tx.sequence)
+		out, err := builder.ProcessTx(tx.tx, tx.batchID, tx.index)
 		if err != nil {
-			t.Fatalf("process tx %d: %v", tx.sequence, err)
+			t.Fatalf("process tx %d: %v", tx.tx.Nonce(), err)
 		}
 		if len(out) != 0 {
 			t.Fatalf("expected no emitted blocks while building current block, got %d", len(out))
@@ -449,12 +454,12 @@ func TestTxnBatchBuilderBoundaryStalePendingPulledIntoOpenBlock(t *testing.T) {
 
 func TestTxnBatchBuilderFinishBestEffortLeavesPermanentlyDeferredPending(t *testing.T) {
 	policy := newScriptedPolicy()
-	policy.deferAlways[42] = true
+	policy.deferAlways[0] = true // the builder assigns the first tx sequence 0
 	assembler := &fakeAssembler{}
 	builder := newTestTxnBatchBuilder(policy, assembler, 2)
 
-	// nonce intentionally differs from sequence to validate we do not collapse
-	// ordering semantics in the test double.
+	// nonce and index intentionally differ from the sequence to validate we do
+	// not collapse ordering semantics in the test double.
 	if _, err := builder.ProcessTx(newTestTxWithNonce(7), 1, 42); err != nil {
 		t.Fatalf("process permanently deferred tx: %v", err)
 	}
@@ -469,8 +474,8 @@ func TestTxnBatchBuilderFinishBestEffortLeavesPermanentlyDeferredPending(t *test
 	if builder.pending.len() != 1 {
 		t.Fatalf("expected pending to remain after best-effort finish, got %d", builder.pending.len())
 	}
-	if builder.pending.ready[0].sequence != 42 {
-		t.Fatalf("expected pending sequence 42, got %d", builder.pending.ready[0].sequence)
+	if e := builder.pending.ready[0]; e.sequence != 0 || e.sourceIndex != 42 || e.tx.Nonce() != 7 {
+		t.Fatalf("expected pending (sequence 0, index 42, nonce 7), got (%d, %d, %d)", e.sequence, e.sourceIndex, e.tx.Nonce())
 	}
 }
 
@@ -778,7 +783,7 @@ func TestTxnBatchBuilderReplayPendingOneBlockStopsAfterEmit(t *testing.T) {
 		t.Fatalf("process tx 0: %v", err)
 	}
 	for seq := uint64(1); seq <= 3; seq++ { // all deferred once
-		if _, err := builder.ProcessTx(newTestTx(seq), 1, seq); err != nil {
+		if _, err := builder.ProcessTx(newTestTx(seq), 1, int(seq)); err != nil {
 			t.Fatalf("process tx %d: %v", seq, err)
 		}
 	}
@@ -1006,7 +1011,7 @@ func runMaxAgeInvariantStream(t *testing.T, pname string, L uint, order PendingO
 	seq := uint64(0)
 	for batch := uint64(1); batch <= maxAgeStreamBatches; batch++ {
 		for range maxAgeStreamTxsPerBatch {
-			out, err := builder.ProcessTx(txs[seq], batch, seq)
+			out, err := builder.ProcessTx(txs[seq], batch, int(seq))
 			if err != nil {
 				t.Fatalf("process tx %d: %v", seq, err)
 			}

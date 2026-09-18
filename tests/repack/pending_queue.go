@@ -13,6 +13,11 @@ type pendingEntry struct {
 	batchID  uint64
 	sequence uint64
 	sender   common.Address
+	// sourceIndex and arrivalHeight are the Candidate.SourceIndex /
+	// Candidate.ArrivalHeight recorded by ProcessTx, carried here so a
+	// re-observed candidate keeps them (see TxnBatchBuilder.observeCandidate).
+	sourceIndex   int
+	arrivalHeight uint64
 }
 
 // PendingOrder selects the order the pending queue hands ready candidates back

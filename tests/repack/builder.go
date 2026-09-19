@@ -113,7 +113,7 @@ type TxnBatchBuilder struct {
 	nextSequence uint64
 	// fillers, when non-nil, supplies filler transactions that top off the open
 	// block right before it is force-emitted (SetFillerSource, fillFromSource,
-	// doc/filler_injection_design.md). The builder pulls from it inside the fill
+	// doc/done/filler_injection_design.md). The builder pulls from it inside the fill
 	// and reports each outcome; it holds no fillers of its own, and the source is
 	// kept apart from pending: a filler that is never placed must not block a
 	// real sender, count toward pending.len(), or be aged or TTL-evicted.

@@ -1,14 +1,14 @@
 # Filler Transaction Injection: Topping Off Force-Emitted Blocks From A Filler Source
 
-Status: **implemented** (`filler.go`: `FillerSource`, `Filler`,
+Status: **implemented** (2026-09-19; `filler.go`: `FillerSource`, `Filler`,
 `fillFromSource`; `builder.go`: `SetFillerSource` and the force-emit hook;
 `summary.go`; tests in `filler_test.go`). This is part 2 of the filler work:
 given a source of candidate filler transactions, put them into the repacked
 chain. The builder consumes fillers through the `FillerSource` interface and
 holds no pool of its own; what implements the interface, and where its fillers
-come from (part 1, currently planned as replicas of on-chain transactions), is
-out of scope here and is discussed in `filler_generation_design.md`. Until
-part 1 lands, nothing wires a source into `pack`.
+come from, is part 1, `filler_generation_design.md`: `ReplicaFillerSource`,
+replicas of the run's own input transactions, wired into `pack` by
+`-filler-ratio`.
 
 (An earlier revision kept the pool inside the builder as a second
 `pendingQueue`, fed by an `AddFiller` method and a `-filler-file` flag. That
@@ -108,7 +108,7 @@ type Filler struct {
 type FillerSource interface {
     Next() (Filler, bool) // next filler to offer, or false: nothing more for this block
     Placed(Filler)        // committed into the block; consumed
-    Declined(Filler)      // not placed (or not offered) this block; keep for a later one
+    Declined(Filler)      // not placed (or not offered) this block; the source keeps or drops it
 }
 
 func (b *TxnBatchBuilder) SetFillerSource(source FillerSource) // nil disables filling
@@ -152,7 +152,7 @@ A filler goes through exactly the path a deferred transaction does:
 | outcome | meaning | action |
 |---|---|---|
 | included | the policy placed it | commit it, `Placed`: it is consumed |
-| declined | it does not fit this block (conflict floor or size) | set aside, `Declined` after the fill: it stays with the source for a later block |
+| declined | it does not fit this block (conflict floor or size) | set aside, `Declined` after the fill: the source keeps it for a later block (the compliant default) or drops it (`ReplicaFillerSource`) |
 | block emitted | the policy judged the block full and sealed it | `Declined` after the fill for the filler that triggered it, stop |
 
 These match the policy contract `pushCandidate` enforces (an emitted block and
@@ -368,8 +368,8 @@ will report replicas as nonce violations.
 
 ## Configuration
 
-None yet. `pack` does not wire a source; doing so is part 1's job, together
-with whatever format or generator the source is built from. With no source,
+The source and its `pack` flags are part 1's (`filler_generation_design.md`,
+"Configuration": `-filler-ratio`, `-filler-seed`). With no source,
 emitted blocks, schedules, `txlog.csv` and every existing `summary.json` /
 `ibp.csv` value are identical to before; the two files carry filler count and
 gas fields that are zero, and stream utilization fields equal to the total
@@ -500,27 +500,28 @@ Cross-worker: a block force-emitted with interior holes receives fillers into
 them, and a floor-free filler that fits nowhere seals it; under `ExecLazyOpen`
 fillers open reserve lanes before the block can seal.
 
-End to end (once a source is wired into `pack`): pack a window with a source
+End to end (with `pack -filler-ratio`): pack a window with a source
 that holds replicas of stream transactions, re-execute with the serial, prebuilt and algorithmic executors,
 and `Verify` passes, including over a run of consecutive filled forced blocks.
 A no-source `pack` fixture and the microbench produce the same blocks as before.
 
-## Open Questions For Part 1
+## Open Questions For Part 1 (resolved by `filler_generation_design.md`)
 
-- If fillers replicate on-chain transactions, a replica shares its sender and
-  state accesses with the original. The builder keeps a replica out of any block
-  that already holds the same hash, and the source's separation from pending
-  keeps it from blocking the original. Whether a replica may be placed in an
-  earlier block than its original is a source rule.
-- Pool size and order. A fill costs one execution per offer. For
-  `sequential_fill`, `very_bad`, and floor-free fillers under the cross-worker
-  policies, the first filler that fits nowhere seals the block, so a large
-  filler early in the pool ends a fill that smaller ones could have continued.
-  The filler that triggered a seal goes back to the source; a source that
-  keeps it first in line makes it the first offer of the next fill too, where
-  it can seal that block before any filler is placed.
-- Conflict structure of the pool, which decides how much the cross-worker
-  floors and (for probe configs) the taint gate decline.
-- Pool lifetime: fixed up front, or refreshed as the stream advances so
-  replicas stay plausible against current state.
-- Whether a filler that reverts (status 0) still counts as useful fill.
+These were open when this document was written; part 1 settled them as
+follows.
+
+- **Replica versus original placement.** A replica may run ahead of its
+  original when the source's cursor overtakes the stream, and then executes
+  against earlier state and can perturb the original. Accepted, with the
+  consequences spelled out in the generation design's "Supply and demand";
+  clamping the cursor is a listed follow-up.
+- **Pool size and order.** There is no pool: the source is a forward cursor
+  over the stream's own transactions at a rate `p`, in block and index order.
+  A replica that triggers a seal is dropped, not kept first in line, so it
+  cannot seal the next block too.
+- **Conflict structure.** The stream's own.
+- **Pool lifetime.** Passes over the same range; the cursor trails the
+  stream only while demand is below `min(p, 1)` times the stream, and
+  overtakes it at the target configurations (see "Supply and demand").
+- **Reverting fillers.** Still open; tracked in the generation design's
+  follow-ups.

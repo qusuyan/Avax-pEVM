@@ -37,6 +37,8 @@ var (
 	ibpFileArg       string
 	txLogFileArg     string
 	candidateDumpArg string
+	fillerRatioArg   float64
+	fillerSeedArg    uint64
 )
 
 func init() {
@@ -55,6 +57,8 @@ func init() {
 	flag.StringVar(&ibpFileArg, "ibp-file", "", "Optional path to write the per-block intra-block-parallelism (IBP) distribution as CSV.")
 	flag.StringVar(&txLogFileArg, "txlog-file", "", "Optional path to write the per-transaction placement log as CSV: source block and index, the block under construction on arrival, scheduler gas, and the emitted block, worker and start-gas position (one row per transaction; large).")
 	flag.StringVar(&candidateDumpArg, "candidate-dump", "", "Optional path to write the captured candidate stream for offline policy replay.")
+	flag.Float64Var(&fillerRatioArg, "filler-ratio", 0, "Filler supply as a multiple of the stream: replicas of the run's own input transactions are offered to force-emitted blocks, in whole passes over the range while a whole unit of p remains and a last pass thinned to the fraction (0 = no fillers). Cannot be combined with -candidate-dump.")
+	flag.Uint64Var(&fillerSeedArg, "filler-seed", 1, "Seed for the filler source's draws (only fractional -filler-ratio values draw).")
 	flag.Parse()
 }
 
@@ -74,6 +78,13 @@ func main() {
 	}
 	emissionMode, err := repack.ParseEmissionMode(emissionArg)
 	r.NoError(err)
+	r.NoError(repack.ValidateFillerRatio(fillerRatioArg))
+	if fillerRatioArg > 0 && candidateDumpArg != "" {
+		// Fillers change the live state, so later stream transactions would be
+		// captured against filler-modified state, and an offline replay of that
+		// capture would be validated against a summary that includes fillers.
+		r.FailNow("-filler-ratio cannot be combined with -candidate-dump")
+	}
 
 	ctx := tc.GetDefaultContextParent()
 	prefixGatherer := metrics.NewPrefixGatherer()
@@ -158,6 +169,26 @@ func main() {
 	}()
 	r.NoError(txnBatchBuilder.SetEmissionMode(emissionMode))
 
+	// The filler source walks the same block range as the stream below, from
+	// its own read-only opens of the block directory, one per pass. The source
+	// cannot return errors through FillerSource, so it is polled after every
+	// source batch and after Finish; the height at which it runs dry is
+	// recorded here, since the source sees no heights.
+	var (
+		fillerSource      *repack.ReplicaFillerSource
+		fillerExhaustedAt repack.FillerExhaustionTracker
+	)
+	if fillerRatioArg > 0 {
+		signer := types.LatestSigner(evm.BlockChain().Config())
+		reader := func() (<-chan repack.DecodedBlockResult, error) {
+			return repack.CreateDecodedBlockChanFromLevelDB(tc, blockDirArg, startBlock, endBlockArg, chanSizeArg)
+		}
+		fillerSource, err = repack.NewReplicaFillerSource(reader, signer, fillerRatioArg, fillerSeedArg)
+		r.NoError(err)
+		txnBatchBuilder.SetFillerSource(fillerSource)
+		log.Info("Attached replica filler source", "ratio", fillerRatioArg, "seed", fillerSeedArg)
+	}
+
 	var captureWriter *repack.CaptureWriter
 	if candidateDumpArg != "" {
 		captureWriter, err = repack.NewCaptureWriter(candidateDumpArg)
@@ -215,12 +246,23 @@ func main() {
 		for _, emitted := range emittedBlocks {
 			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
 		}
+		if fillerSource != nil {
+			r.NoError(fillerSource.Err())
+			fillerExhaustedAt.Observe(fillerSource.Exhausted(), result.Height)
+		}
 	}
 
 	emittedBlocks, err := txnBatchBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
 		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
+	}
+	if fillerSource != nil {
+		r.NoError(fillerSource.Err())
+		fillerExhaustedAt.Observe(fillerSource.Exhausted(), endBlockArg+1)
+		stats := fillerSource.Stats()
+		stats.ExhaustedAtSourceHeight = fillerExhaustedAt.Height()
+		summaryBuilder.SetFillerSourceStats(stats)
 	}
 
 	summary := summaryBuilder.Summary()

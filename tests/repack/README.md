@@ -89,21 +89,37 @@ the builder force-emits a non-empty block (max-age flush, lookahead barrier,
 `Finish`, per-batch emission), it pulls fillers from the source one at a time
 and offers each to that block through the same observe-and-push path a
 deferred transaction takes, until the source runs out or the policy seals the
-block. Placed fillers are consumed; declined ones are handed back after the fill
-for a later forced block. Whether a filler fits is the policy's decision alone,
+block. Placed fillers are consumed; declined ones are handed back after the
+fill, and the source decides whether to keep them for a later forced block or
+drop them. Whether a filler fits is the policy's decision alone,
 exactly as for a stream transaction: the builder applies no gas rule of its
 own, so a filler the policy admits by widening the block widens it. Blocks the
 policy seals by itself are not topped off, empty blocks are
 never filled, and fillers never enter the pending queue, the capture, or the tx
 log. A block sealed during a fill is still `Forced`. See
-`doc/filler_injection_design.md`.
+`doc/done/filler_injection_design.md`.
 
-No source is wired into `pack` yet: where fillers come from is the
-pool-construction work (`doc/filler_generation_design.md`). Without a source,
-emitted blocks and every existing output are unchanged.
+`pack -filler-ratio <p>` (`repack.sh -l/--filler-ratio "<p> <p> ..."`, one
+full sweep per value, each under `<output>/filler-<p>/`; use plain decimals
+such as `0.5 1 2`, since the value names the directory) attaches the one
+source there is, `ReplicaFillerSource` (`replica_filler_source.go`,
+`doc/done/filler_generation_design.md`): replicas of the run's own input
+transactions, read from the same block directory, in whole passes over the
+range while a whole unit of `p` remains and a last pass thinned to the
+fraction, so the source can supply about `p` fillers per stream transaction. It is a forward
+cursor that never re-offers: a declined replica is dropped. `p` caps the
+supply; how much is used depends on the free room in forced blocks, and at
+the configurations with many forced blocks a small `p` runs dry before the
+range ends (see the design doc's "Supply and demand"). `-filler-seed` seeds
+the draws a fractional `p` makes. `-filler-ratio` cannot be combined with
+`-candidate-dump`. With no source (the default, `p = 0`), emitted blocks and
+every existing output are unchanged.
 
 `summary.json` carries `packed_filler_tx_count`, `packed_filler_gas` (scheduler
-gas, like `packed_total_gas`) and `average_stream_utilization`; `ibp.csv`
+gas, like `packed_total_gas`) and `average_stream_utilization`, plus, when a
+source was attached, a `filler_source` object with the source's own counters
+(ratio, seed, passes, scanned, offered, placed, declined, max_walk, exhausted,
+exhausted_at_source_height); `ibp.csv`
 carries `filler_tx_count`, `filler_gas` and `stream_utilization`, appended last.
 The existing figures keep describing whole blocks, fillers included. Stream
 utilization removes the fillers' gas from each block's numerator and equals the

@@ -17,7 +17,7 @@ import (
 // The builder assigns the filler a Candidate.Sequence on its first offer and
 // carries it in unexported fields. A source must hand back to Next exactly the
 // value it received from Declined, so a filler keeps its sequence across
-// offers, as a deferred stream transaction does.
+// offers if the source offers it again, as a deferred stream transaction does.
 type Filler struct {
 	Tx     *types.Transaction
 	Sender common.Address
@@ -28,7 +28,7 @@ type Filler struct {
 
 // FillerSource supplies filler transactions that top off a block the builder is
 // about to force-emit (see TxnBatchBuilder.SetFillerSource and
-// doc/filler_injection_design.md). What the fillers are and how they are
+// doc/done/filler_injection_design.md). What the fillers are and how they are
 // ordered is the source's business; the builder only pulls and reports.
 //
 // Inside one fill the builder calls Next repeatedly, offering each filler to
@@ -37,9 +37,12 @@ type Filler struct {
 // Placed or Declined returns it:
 //
 //   - Placed: the policy committed it into the block. It is consumed.
-//   - Declined: it did not fit this block, or was not offered to it. It stays
-//     with the source for a later block. The builder reports declines only
-//     after the fill, so a declined filler is not re-offered to the same block.
+//   - Declined: the policy did not place it in this block (it declined it, or
+//     sealed the block on it), or the builder never offered it because its
+//     hash was already in the block. It is returned to the source, which
+//     decides whether to offer it to a later block or drop it. The builder
+//     reports declines only after the fill, so a declined filler is not
+//     re-offered to the same block.
 //
 // Whether a filler fits is the policy's call alone, exactly as for a stream
 // transaction: the builder applies no gas rule of its own, so a filler the
@@ -47,9 +50,13 @@ type Filler struct {
 // never place comes back Declined at every forced block. Keeping such fillers
 // out is the source's job.
 //
-// Per-sender order is the source's responsibility: it must not hand out a
+// Per-sender order is the source's responsibility, and only matters to a
+// source whose fillers need nonce validity: such a source must not hand out a
 // sender's later filler while an earlier one from that sender is outstanding or
-// still unplaced, so that a sender's fillers are committed in nonce order.
+// still unplaced, so that the sender's fillers are committed in nonce order. A
+// source whose fillers execute only under the repack account-check bypass and
+// whose nonces are already spent (replicas of on-chain transactions) may ignore
+// this; the builder enforces nothing here.
 //
 // The builder enforces the outstanding rule for the fill it is running: a
 // filler handed out twice in one fill fails the run. Fillers are told apart by
@@ -214,7 +221,7 @@ func (b *TxnBatchBuilder) observeFiller(filler Filler) (Candidate, error) {
 // transaction hash, so a second occurrence in one block would collect both
 // transactions' logs into its receipt. Only a filler can arrive second:
 // nothing is pushed into a block after its fill. The filler goes back to the
-// source, unobserved, for a later block.
+// source, unobserved, after the fill.
 func (b *TxnBatchBuilder) skipFiller(filler Filler) bool {
 	_, dup := b.openBlockHashes[filler.Tx.Hash()]
 	return dup

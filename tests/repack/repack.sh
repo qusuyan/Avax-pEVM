@@ -16,8 +16,16 @@ OUTPUT_DIR="output/"
 # block open on arrival, gas, emitted block/worker/start gas) next to ibp.csv.
 # Opt-in (-t/--txlog) because a full-corpus run produces one row per source tx.
 TXLOG=""
+# FILLER_RATIOS (-l/--filler-ratio, a space-separated list) are passed to pack
+# as -filler-ratio, one full sweep per value: replicas of the run's own input
+# transactions top off force-emitted blocks, this many per stream transaction.
+# Output subdirectory names are unchanged (the re-execution and analysis scripts
+# parse them), so each ratio's sweep goes under its own root,
+# $OUTPUT_DIR/filler-<ratio>/. Empty (the default) runs one sweep without
+# fillers directly under $OUTPUT_DIR.
+FILLER_RATIOS=("0.2" "0.4" "0.6" "0.8" "1.0" "1.2" "1.4" "1.6" "1.8" "2.0")
 
-OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:ft --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,force,profile,txlog -- "$@")
+OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:l:ft --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,filler-ratio:,force,profile,txlog -- "$@")
 eval set -- "$OPTIONS"
 while true; do
   case "$1" in
@@ -32,6 +40,7 @@ while true; do
     --output|-o)    OUTPUT_DIR="$2";    shift 2 ;;
     --force|-f)     FORCE=true;         shift;;
     --txlog|-t)     TXLOG=true;         shift;;
+    --filler-ratio|-l) FILLER_RATIO_ARG="$2"; shift 2 ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -53,6 +62,15 @@ fi
 
 if [[ -n "$BATCH_ARG" ]]; then
     read -ra BATCH_SIZES <<< "$BATCH_ARG"
+fi
+
+if [[ -n "$FILLER_RATIO_ARG" ]]; then
+    read -ra FILLER_RATIOS <<< "$FILLER_RATIO_ARG"
+fi
+# One sweep per ratio; the empty string is the sweep without fillers.
+SWEEP_RATIOS=("${FILLER_RATIOS[@]}")
+if [[ ${#SWEEP_RATIOS[@]} -eq 0 ]]; then
+    SWEEP_RATIOS=("")
 fi
 
 if [[ -n $FORCE ]]; then
@@ -89,16 +107,26 @@ block_subdir() {
 }
 
 # Running parallel configs
+for FILLER_RATIO in "${SWEEP_RATIOS[@]}"; do
+  SWEEP_ROOT="$OUTPUT_DIR"
+  FILLER_ARGS=()
+  if [[ -n "$FILLER_RATIO" ]]; then
+    SWEEP_ROOT="$OUTPUT_DIR/filler-$FILLER_RATIO"
+    FILLER_ARGS=(-filler-ratio "$FILLER_RATIO")
+  fi
 for POLICY in "${POLICIES[@]}"; do
   for WORKER_COUNT in "${WORKERS[@]}"; do
     for BATCH_SIZE in "${BATCH_SIZES[@]}"; do
-      OUTPUT_SUBDIR="$OUTPUT_DIR/$(block_subdir "$POLICY" "$WORKER_COUNT" "$BATCH_SIZE")"
+      OUTPUT_SUBDIR="$SWEEP_ROOT/$(block_subdir "$POLICY" "$WORKER_COUNT" "$BATCH_SIZE")"
       echo "Generating blocks: $OUTPUT_SUBDIR"
 
       if [[ -d "$OUTPUT_SUBDIR" ]]; then
         echo "Skipping: $OUTPUT_SUBDIR already exists"
         continue
       fi
+      # pack's CSV and summary writers do not create parents (the block writer
+      # happens to), so make the run directory, including a new filler root.
+      mkdir -p "$OUTPUT_SUBDIR"
 
       rm -rf $WORK_DIR
       if [[ -n "$STATE_DIR" ]]; then
@@ -125,8 +153,10 @@ for POLICY in "${POLICIES[@]}"; do
           -repacked-block-dir $OUTPUT_SUBDIR \
           -summary-file $OUTPUT_SUBDIR/summary.json \
           -ibp-file $OUTPUT_SUBDIR/ibp.csv \
-          "${TXLOG_ARGS[@]}"
+          "${TXLOG_ARGS[@]}" \
+          "${FILLER_ARGS[@]}"
 
     done
   done
+done
 done

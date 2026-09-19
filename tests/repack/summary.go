@@ -49,6 +49,10 @@ type Summary struct {
 	PackedFillerTxCount      int     `json:"packed_filler_tx_count"`
 	PackedFillerGas          uint64  `json:"packed_filler_gas"`
 	AverageStreamUtilization float64 `json:"average_stream_utilization"`
+	// FillerSource is the filler source's own report (ReplicaFillerSource),
+	// present only when a source was attached; PackedFillerTxCount equals its
+	// Placed.
+	FillerSource *FillerSourceStats `json:"filler_source,omitempty"`
 }
 
 // IBPRecord is one emitted block's intra-block-parallelism datapoint. The slice
@@ -162,6 +166,11 @@ func (b *SummaryBuilder) SetIBPWriter(w *IBPCSVWriter) {
 // after packing.
 func (b *SummaryBuilder) SetTxLogWriter(w *TxLogCSVWriter) {
 	b.txLog = w
+}
+
+// SetFillerSourceStats attaches the filler source's report to the summary.
+func (b *SummaryBuilder) SetFillerSourceStats(stats FillerSourceStats) {
+	b.summary.FillerSource = &stats
 }
 
 // ObserveSourceBlock records source-chain block statistics before repacking.

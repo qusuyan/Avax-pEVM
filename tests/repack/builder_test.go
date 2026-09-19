@@ -143,6 +143,10 @@ type fakeAssembler struct {
 	// senderBySeq. Fillers are stamped with a sequence only on their first offer,
 	// so filler tests pin senders by transaction instead.
 	senderByTx map[*types.Transaction]common.Address
+	// signer, when set, recovers the sender of any transaction not pinned by
+	// senderByTx, for tests that feed real signed transactions (the replica
+	// filler source recovers senders the same way and the builder compares).
+	signer types.Signer
 	// metadataBySeq optionally supplies per-sequence read/write sets (and gas), so a
 	// test can shape RAW conflicts for conflict-aware policies end-to-end. Absent
 	// sequences get zero-valued metadata (no conflicts).
@@ -170,6 +174,12 @@ func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, 
 	if s, ok := a.senderByTx[tx]; ok {
 		sender = s
 	} else if s, ok := a.senderBySeq[sequence]; ok {
+		sender = s
+	} else if a.signer != nil {
+		s, err := types.Sender(a.signer, tx)
+		if err != nil {
+			return Candidate{}, err
+		}
 		sender = s
 	} else {
 		binary.BigEndian.PutUint64(sender[:8], sequence+1)

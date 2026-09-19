@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 
+export GOEXPERIMENT="nojsonv2"
+
 WORK_DIR="/tmp/avalanche-reexecute"
 # Max-age windows (-lookahead-batches) to generate, one output subdirectory each.
 BATCH_SIZES=("1000")
-EMISSION="maxage" # maxage (deferred txs age), maxage-all (open-block txs age too) or lookahead (original periodic barrier)
+EMISSION="lookahead" # maxage (deferred txs age), maxage-all (open-block txs age too) or lookahead (original periodic barrier)
 END_BLOCK="69000000"
 # Repack policies.
-POLICIES=("sequential_fill" "cw_lazyopen75")
+POLICIES=("cw_lazyopen75" "sequential_fill")
 WORKERS=("1" "2" "4" "6" "8" "10" "12" "14" "16")
 OUTPUT_DIR="output/"
 
@@ -79,12 +81,10 @@ block_subdir() {
   local workers="$2"
   local batch="$3"
   local subdir="${policy//_/-}-$workers"
-  if [[ "$batch" != "1000" ]]; then
-    subdir="$subdir-batch-$batch"
-  fi
-  if [[ "$EMISSION" != "maxage" ]]; then
+  if [[ "$EMISSION" != "lookahead" ]]; then
     subdir="$subdir-$EMISSION"
   fi
+  subdir="$subdir-batch-$batch"
   echo "$subdir"
 }
 

@@ -1217,6 +1217,8 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 					TotalGas: totalGas, LongestGasChain: gasChain, IBPGas: ibpGas,
 					TotalTimeNanos: totalTime, LongestTimeChain: timeChain, IBPTime: ibpTime,
 					Utilization: utilization,
+					// No filler source in the microbench, so stream and total coincide.
+					StreamUtilization: utilization,
 				}
 				if err := ibpCSV.Write(rec); err != nil {
 					tb.Fatalf("write ibp csv row: %v", err)

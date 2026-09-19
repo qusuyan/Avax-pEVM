@@ -80,11 +80,42 @@ block emission.
 `Finish()` performs a best-effort drain. If some entries are permanently not
 includable under policy constraints, they may remain in the pending queue.
 
+## Filler Source
+
+The builder can top off the blocks it force-emits from a `FillerSource`
+(`TxnBatchBuilder.SetFillerSource`, `filler.go`): an interface that hands the
+builder filler transactions standing in for the rest of a mempool. Right before
+the builder force-emits a non-empty block (max-age flush, lookahead barrier,
+`Finish`, per-batch emission), it pulls fillers from the source one at a time
+and offers each to that block through the same observe-and-push path a
+deferred transaction takes, until the source runs out or the policy seals the
+block. Placed fillers are consumed; declined ones are handed back after the fill
+for a later forced block. Whether a filler fits is the policy's decision alone,
+exactly as for a stream transaction: the builder applies no gas rule of its
+own, so a filler the policy admits by widening the block widens it. Blocks the
+policy seals by itself are not topped off, empty blocks are
+never filled, and fillers never enter the pending queue, the capture, or the tx
+log. A block sealed during a fill is still `Forced`. See
+`doc/filler_injection_design.md`.
+
+No source is wired into `pack` yet: where fillers come from is the
+pool-construction work (`doc/filler_generation_design.md`). Without a source,
+emitted blocks and every existing output are unchanged.
+
+`summary.json` carries `packed_filler_tx_count`, `packed_filler_gas` (scheduler
+gas, like `packed_total_gas`) and `average_stream_utilization`; `ibp.csv`
+carries `filler_tx_count`, `filler_gas` and `stream_utilization`, appended last.
+The existing figures keep describing whole blocks, fillers included. Stream
+utilization removes the fillers' gas from each block's numerator and equals the
+total when there are no fillers. Analyses that filter on `forced == 0` discard
+exactly the blocks fillers top off.
+
 ## Per-Transaction Log
 
 `pack -txlog-file <path>` (`repack.sh -t/--txlog`, which writes `txlog.csv`
 next to `ibp.csv`) streams one CSV row per packed transaction as its block is
-emitted, so rows are grouped by emitted block in packed order. Columns:
+emitted, so rows are grouped by emitted block in packed order. Filler
+transactions are not logged. Columns:
 
 | column           | meaning                                                                 |
 |------------------|-------------------------------------------------------------------------|

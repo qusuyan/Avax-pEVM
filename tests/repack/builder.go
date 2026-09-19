@@ -38,7 +38,9 @@ type EmittedBlock struct {
 	// boundary flush (max-age: a declined stale pending transaction needed the
 	// room, or under EmissionMaxAgeAll a stale transaction was in it; lookahead
 	// barrier: every L-th boundary) or at Finish. Natural emissions triggered
-	// inside a boundary flush stay false.
+	// inside a boundary flush stay false. A block the policy seals while the
+	// builder is topping it off from the filler source, inside a force-emit, is
+	// also true: that seal was builder-initiated (see fillFromSource).
 	Forced bool
 }
 
@@ -101,11 +103,29 @@ type TxnBatchBuilder struct {
 	// pushCandidate and every emission through emitPackedBlock, so the builder
 	// can track it without policy support. See hasStale.
 	currentBlockOldestBatch uint64
-	// nextSequence is the Candidate.Sequence the next ProcessTx assigns: a
-	// counter of transactions fed so far. Callers feed batches in nondecreasing
-	// order and each batch's transactions in index order, so it increases in
-	// (batch, index) order and is the single-number form of that pair.
+	// nextSequence is the Candidate.Sequence the next ProcessTx assigns, or the
+	// next filler is stamped with on its first offer: a counter of transactions
+	// fed or offered so far. Callers feed batches in nondecreasing order and each
+	// batch's transactions in index order, so among stream transactions it
+	// increases in (batch, index) order and is the single-number form of that
+	// pair. Fillers draw from the same counter (they need a unique sequence), so
+	// stream sequences may have gaps.
 	nextSequence uint64
+	// fillers, when non-nil, supplies filler transactions that top off the open
+	// block right before it is force-emitted (SetFillerSource, fillFromSource,
+	// doc/filler_injection_design.md). The builder pulls from it inside the fill
+	// and reports each outcome; it holds no fillers of its own, and the source is
+	// kept apart from pending: a filler that is never placed must not block a
+	// real sender, count toward pending.len(), or be aged or TTL-evicted.
+	fillers FillerSource
+	// openBlockHashes holds the hashes of the transactions committed into the
+	// open block (added in pushCandidate, cleared in emitPackedBlock). A filler
+	// that replicates an on-chain transaction shares its hash, and two equal
+	// hashes in one block break the serial re-executor, which keys logs by
+	// transaction hash; the fill skips a filler whose hash is already present.
+	openBlockHashes map[common.Hash]struct{}
+	// fill counts what the current fillFromSource call did, for its log line.
+	fill fillStats
 }
 
 // SetCapture attaches a capture writer that records the candidate stream as it
@@ -223,6 +243,7 @@ func NewTxnBatchBuilder(policy Policy, builder TxnBatchAssembler, lookaheadBatch
 		lookaheadBatches:        lookaheadBatches,
 		pending:                 newPendingQueue(PendingFIFO),
 		currentBlockOldestBatch: math.MaxUint64,
+		openBlockHashes:         make(map[common.Hash]struct{}),
 	}
 }
 
@@ -431,8 +452,8 @@ func (b *packedBlockBuilder) CurrentBlockHeight() uint64 {
 // ProcessTx feeds the next transaction of source batch batchID, where index is
 // its position within that batch. Batches must be fed in nondecreasing batchID
 // order and each batch's transactions in index order (see EndTxnBatch). The
-// builder assigns the transaction its Candidate.Sequence, a counter over all
-// transactions fed, which therefore orders transactions by (batch, index).
+// builder assigns the transaction its Candidate.Sequence from a counter shared
+// with fillers, which therefore orders stream transactions by (batch, index).
 func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, index int) ([]*EmittedBlock, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil transaction batch builder")
@@ -538,6 +559,7 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 	}
 	// The assembler has started a fresh, empty block.
 	b.currentBlockOldestBatch = math.MaxUint64
+	clear(b.openBlockHashes)
 	log.Info("Emit new block", "height", block.NumberU64(), "txns", block.Transactions().Len(), "gasLimit", packed.GasLimit*b.policy.NumWorkers())
 	if len(packed.Txs) != block.Transactions().Len() {
 		return nil, fmt.Errorf("mismatch between policy-packed tx count %d and emitted block tx count %d", len(packed.Txs), block.Transactions().Len())
@@ -591,8 +613,9 @@ type replayOpts struct {
 // lookahead barrier also top off the block they leave open. ProcessTx's
 // post-emission refill of a fresh block — which will keep receiving stream
 // transactions — passes retry=false so the policy's first-pass admission still
-// applies. retry is only ever true when the policy implements
-// PendingBeforeEmitFiller.
+// applies. fillFromSource uses retry=true for fillers, which were never
+// deferred (see PendingBeforeEmitFiller). retry is only ever true when the
+// policy implements PendingBeforeEmitFiller.
 //
 // It returns:
 // - emitted blocks produced during replay,
@@ -852,7 +875,15 @@ func (b *TxnBatchBuilder) drainLookaheadBoundary() ([]*EmittedBlock, error) {
 
 // forceEmitCurrentBlock asks the policy to emit whatever it currently holds and
 // materializes it, returning (nil, nil) when the policy's current block is empty.
+//
+// Before sealing, the open block is topped off from the filler source
+// (fillFromSource). If the policy seals the block during the fill, that block is
+// the forced emission: callers only need "the open block is sealed and a fresh
+// one is open", which holds whichever branch seals it.
 func (b *TxnBatchBuilder) forceEmitCurrentBlock() (*EmittedBlock, error) {
+	if filled, err := b.fillFromSource(); err != nil || filled != nil {
+		return filled, err
+	}
 	block, schedule, err := b.policy.ForceEmitCurrent()
 	if err != nil {
 		return nil, err
@@ -900,8 +931,9 @@ func (b *TxnBatchBuilder) hasStale(cutoff uint64, scope maxAgeScope) bool {
 // make room.
 //
 // Termination: every non-exiting iteration emits a non-empty block, nothing
-// joins the un-emitted set during the flush, and a stale pending transaction is
-// placed no later than its first offer against an empty block.
+// joins the un-emitted set during the flush (fillers join a block only inside
+// the force-emit that seals it, and never enter pending), and a stale pending
+// transaction is placed no later than its first offer against an empty block.
 func (b *TxnBatchBuilder) flushOlderThan(cutoff uint64, scope maxAgeScope) ([]*EmittedBlock, error) {
 	var out []*EmittedBlock
 	for {
@@ -983,9 +1015,10 @@ func (b *TxnBatchBuilder) observeCandidate(entry pendingEntry, firstObservation 
 // candidate that is allowed to be placed now.
 //
 // retry selects the policy entry point: fresh stream observations use
-// PushCandidate, while re-offers of an already-deferred (pending) candidate use
-// RetryPushCandidate for policies that implement PendingBeforeEmitFiller. retry
-// is only ever true when that interface is satisfied (see replayPending), so the
+// PushCandidate, while re-offers of an already-deferred (pending) candidate, and
+// every offer of a filler (fillFromSource), use RetryPushCandidate for policies
+// that implement PendingBeforeEmitFiller. retry is only ever true when that
+// interface is satisfied (see replayPending and fillFromSource), so the
 // assertion below is guaranteed.
 func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*EmittedBlock, bool, error) {
 	var result PushResult
@@ -1023,6 +1056,7 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*Emitt
 		return nil, false, err
 	}
 	b.currentBlockOldestBatch = min(b.currentBlockOldestBatch, candidate.BatchID)
+	b.openBlockHashes[candidate.Tx.Hash()] = struct{}{}
 	return nil, true, nil
 }
 

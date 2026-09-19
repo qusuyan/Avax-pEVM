@@ -84,9 +84,11 @@ type Candidate struct {
 	// BatchID is the source batch (block) the transaction came from and
 	// SourceIndex its position in it, both given to TxnBatchBuilder.ProcessTx.
 	// Sequence is assigned by the builder: a counter over all transactions fed,
-	// so it orders transactions by (BatchID, SourceIndex) as one number. It is
-	// the transaction's id in the speculative block state, the pending FIFO key,
-	// the sort tie-break and the capture key.
+	// so it orders stream transactions by (BatchID, SourceIndex) as one number.
+	// It is the transaction's id in the speculative block state, the pending
+	// FIFO key, the sort tie-break and the capture key. Fillers draw from the
+	// same counter on their first offer, so stream sequences may have gaps and a
+	// filler's sequence says nothing about stream order.
 	BatchID  uint64
 	Sequence uint64
 	// Sender is the recovered transaction sender. Policies that reorder the
@@ -103,8 +105,21 @@ type Candidate struct {
 	// transaction's lifetime.
 	SourceIndex   int
 	ArrivalHeight uint64
-	txState       parallel.TxnState
-	receipt       *types.Receipt
+	// filler is set by the builder when it observes a filler
+	// (TxnBatchBuilder.observeFiller); read it through IsFiller.
+	filler  bool
+	txState parallel.TxnState
+	receipt *types.Receipt
+}
+
+// IsFiller reports whether the candidate is a filler placed from the builder's
+// filler source (TxnBatchBuilder.SetFillerSource) rather than fed from the
+// stream. The builder marks it when it observes the filler. A filler has no
+// source block: its BatchID is the fillerBatchID sentinel and its SourceIndex
+// and ArrivalHeight are zero. Fillers are counted separately in the summary and
+// ibp.csv and are left out of the tx log.
+func (c Candidate) IsFiller() bool {
+	return c.filler
 }
 
 // Placement records queue-local timing assigned by a policy.

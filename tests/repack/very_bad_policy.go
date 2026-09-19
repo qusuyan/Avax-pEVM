@@ -88,9 +88,10 @@ func (p *VeryBadPolicy) PushCandidate(cand Candidate) (PushResult, error) {
 }
 
 // RetryPushCandidate handles a re-offer of an already-deferred (pending)
-// candidate. The first-pass RAW preference is dropped: the candidate is admitted
-// on a pure gas-fit basis, so set-aside RAW-clean transactions fill spare
-// capacity instead of being deferred forever.
+// candidate, and every offer of a filler transaction (see
+// TxnBatchBuilder.fillFromSource). The first-pass RAW preference is dropped: the
+// candidate is admitted on a pure gas-fit basis, so set-aside RAW-clean
+// transactions fill spare capacity instead of being deferred forever.
 func (p *VeryBadPolicy) RetryPushCandidate(cand Candidate) (PushResult, error) {
 	if cand.Tx == nil {
 		return PushResult{}, fmt.Errorf("nil tx at sequence %d", cand.Sequence)

@@ -41,8 +41,13 @@ type Policy interface {
 //     block being sealed first.
 //
 // The two are folded into one interface because the fill pass is meaningless
-// without a retry entry point and RetryPushCandidate is only ever called by
-// pending replay.
+// without a retry entry point.
+//
+// RetryPushCandidate is also the entry point for filler transactions
+// (TxnBatchBuilder.fillFromSource): candidates that were never deferred, offered
+// to a block that is about to be force-emitted. They are offered through it
+// alone, with no first-pass attempt, since a first-pass rule like very_bad's
+// would decline the low-conflict fillers.
 type PendingBeforeEmitFiller interface {
 	RetryPushCandidate(candidate Candidate) (PushResult, error)
 }

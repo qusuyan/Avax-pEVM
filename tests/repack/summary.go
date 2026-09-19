@@ -38,6 +38,17 @@ type Summary struct {
 	AggregateIBP      float64 `json:"aggregate_ibp"`
 	TotalLongestChain int     `json:"total_longest_chain"`
 	MaxLongestChain   int     `json:"max_longest_chain"`
+	// Filler transactions (Candidate.IsFiller) placed from the builder's filler
+	// source. They are included in every figure above: PackedTxCount,
+	// PackedTotalGas, utilization and IBP describe the blocks the executor sees.
+	// PackedFillerGas is scheduler gas, the unit of PackedTotalGas, so stream gas
+	// is PackedTotalGas - PackedFillerGas. AverageStreamUtilization is
+	// AveragePackedUtilization with filler gas taken out of each block's
+	// numerator (see IBPRecord.StreamUtilization): the packing quality of the
+	// real workload. With no fillers it equals AveragePackedUtilization.
+	PackedFillerTxCount      int     `json:"packed_filler_tx_count"`
+	PackedFillerGas          uint64  `json:"packed_filler_gas"`
+	AverageStreamUtilization float64 `json:"average_stream_utilization"`
 }
 
 // IBPRecord is one emitted block's intra-block-parallelism datapoint. The slice
@@ -71,13 +82,24 @@ type IBPRecord struct {
 	Utilization float64 `json:"utilization"`
 	// Forced is true when the builder force-sealed this block at a max-age
 	// boundary or at Finish rather than the policy sealing it naturally when it
-	// filled. Lets the IBP distribution separate the two.
+	// filled. Lets the IBP distribution separate the two. A forced block that the
+	// filler source topped off stays Forced, including when a filler filled it up.
 	Forced bool `json:"forced"`
+	// FillerTxCount / FillerGas count the block's filler transactions and their
+	// scheduler gas (the unit of TotalGas). StreamUtilization is Utilization with
+	// the fillers' gas removed from the numerator, in the numerator's own unit:
+	// block gas used minus the fillers' receipt gas, or, when there is no block
+	// or a filler has no receipt, packed scheduler gas minus the fillers'
+	// scheduler gas. Units are never mixed. Without fillers it equals Utilization.
+	FillerTxCount     int     `json:"filler_tx_count"`
+	FillerGas         uint64  `json:"filler_gas"`
+	StreamUtilization float64 `json:"stream_utilization"`
 }
 
 // TxLogRecord is one emitted transaction's placement datapoint, written to
-// txlog.csv (one row per packed transaction, in emission order: rows are grouped
-// by emitted block, in the block's packed order). It ties a transaction's
+// txlog.csv (one row per packed source transaction, in emission order: rows are
+// grouped by emitted block, in the block's packed order; filler transactions are
+// not logged). It ties a transaction's
 // origin (SourceHeight, SourceIndex) to where the repacker put it (BlockHeight,
 // Worker, StartGas) and to the block that was open when it arrived
 // (ArrivalHeight); BlockHeight - ArrivalHeight is how many blocks it was
@@ -107,7 +129,9 @@ type TxLogRecord struct {
 type SummaryBuilder struct {
 	summary          Summary
 	totalUtilization float64
-	totalIBP         float64 // sum of per-block IBP, for the block-averaged mean
+	// totalStreamUtilization is the sum of per-block stream utilization.
+	totalStreamUtilization float64
+	totalIBP               float64 // sum of per-block IBP, for the block-averaged mean
 	// ibp, when set, receives one record per emitted block as it is observed, so
 	// the per-block distribution is streamed out instead of buffered (a run can
 	// emit many blocks). The aggregate Summary fields are still kept in-memory.
@@ -155,16 +179,41 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block, forced bool) error {
 	var packedGasUsed uint64
 	var packedTimeNanos int64
+	var (
+		fillerTxCount        int
+		fillerSchedulerGas   uint64
+		fillerReceiptGas     uint64
+		fillerMissingReceipt bool
+	)
 	for _, packedTx := range packed.Txs {
-		tx := packedTx.Candidate.Tx
-		packedGasUsed += packedTx.Candidate.Metadata.EffectiveGas(tx.Gas())
-		packedTimeNanos += packedTx.Candidate.Metadata.ExecNanos
+		cand := packedTx.Candidate
+		schedulerGas := cand.Metadata.EffectiveGas(cand.Tx.Gas())
+		packedGasUsed += schedulerGas
+		packedTimeNanos += cand.Metadata.ExecNanos
+		if cand.IsFiller() {
+			fillerTxCount++
+			fillerSchedulerGas += schedulerGas
+			if cand.receipt != nil {
+				fillerReceiptGas += cand.receipt.GasUsed
+			} else {
+				fillerMissingReceipt = true
+			}
+		}
 	}
 	paddingGas := packed.PaddingGas(b.summary.Constraints.GasLimit)
 	utilizationGasUsed := packedGasUsed
 	utilizationGasLimit := packed.GasLimit * b.summary.Constraints.Workers
 	if block != nil {
 		utilizationGasUsed = block.GasUsed()
+	}
+	// Stream gas: the utilization numerator without the fillers, all-or-nothing
+	// in one unit. Receipt gas when the numerator is the block's gas used and
+	// every filler has a receipt; otherwise scheduler gas throughout. The last
+	// clause only guards a synthetic block whose header gas is below its fillers'
+	// receipt gas; a real block's gas used is the sum of its receipts.
+	streamGasUsed := packedGasUsed - fillerSchedulerGas
+	if block != nil && !fillerMissingReceipt && fillerReceiptGas <= block.GasUsed() {
+		streamGasUsed = block.GasUsed() - fillerReceiptGas
 	}
 
 	txCount := len(packed.Txs)
@@ -201,10 +250,15 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 		b.summary.MaxPackedBlockGas = packedGasUsed
 	}
 	utilization := 0.0
+	streamUtilization := 0.0
 	if utilizationGasLimit > 0 {
 		utilization = float64(utilizationGasUsed) / float64(utilizationGasLimit)
 		b.totalUtilization += utilization
+		streamUtilization = float64(streamGasUsed) / float64(utilizationGasLimit)
+		b.totalStreamUtilization += streamUtilization
 	}
+	b.summary.PackedFillerTxCount += fillerTxCount
+	b.summary.PackedFillerGas += fillerSchedulerGas
 
 	// Stream this block's per-transaction placements out as it is emitted.
 	if b.txLog != nil {
@@ -214,6 +268,12 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 		}
 		for _, packedTx := range packed.Txs {
 			cand := packedTx.Candidate
+			if cand.IsFiller() {
+				// The tx log records where each source transaction went; a filler
+				// has no source block or index. Its slot shows up as a gap in a
+				// worker's timeline.
+				continue
+			}
 			if err := b.txLog.Write(TxLogRecord{
 				SourceHeight:  cand.BatchID,
 				SourceIndex:   cand.SourceIndex,
@@ -231,19 +291,22 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	// Stream this block's IBP record out as it is emitted, rather than buffering.
 	if b.ibp != nil {
 		return b.ibp.Write(IBPRecord{
-			Index:            index,
-			Height:           packed.Height,
-			TxCount:          txCount,
-			LongestChain:     longestChain,
-			IBP:              ibp,
-			TotalGas:         packedGasUsed,
-			LongestGasChain:  packed.LongestGasChain,
-			IBPGas:           ibpGas,
-			TotalTimeNanos:   packedTimeNanos,
-			LongestTimeChain: packed.LongestTimeChain,
-			IBPTime:          ibpTime,
-			Utilization:      utilization,
-			Forced:           forced,
+			Index:             index,
+			Height:            packed.Height,
+			TxCount:           txCount,
+			LongestChain:      longestChain,
+			IBP:               ibp,
+			TotalGas:          packedGasUsed,
+			LongestGasChain:   packed.LongestGasChain,
+			IBPGas:            ibpGas,
+			TotalTimeNanos:    packedTimeNanos,
+			LongestTimeChain:  packed.LongestTimeChain,
+			IBPTime:           ibpTime,
+			Utilization:       utilization,
+			Forced:            forced,
+			FillerTxCount:     fillerTxCount,
+			FillerGas:         fillerSchedulerGas,
+			StreamUtilization: streamUtilization,
 		})
 	}
 	return nil
@@ -255,6 +318,7 @@ func (b *SummaryBuilder) Summary() Summary {
 	if summary.PackedBlockCount > 0 {
 		summary.AveragePackedBlockGas = float64(summary.PackedTotalGas+summary.PaddingGas) / float64(summary.PackedBlockCount)
 		summary.AveragePackedUtilization = b.totalUtilization / float64(summary.PackedBlockCount)
+		summary.AverageStreamUtilization = b.totalStreamUtilization / float64(summary.PackedBlockCount)
 		summary.AverageIBP = b.totalIBP / float64(summary.PackedBlockCount)
 	}
 	if summary.TotalLongestChain > 0 {
@@ -282,6 +346,8 @@ func NewIBPCSVWriter(path string) (*IBPCSVWriter, error) {
 		"block_index", "height", "tx_count", "longest_chain", "ibp",
 		"total_gas", "longest_gas_chain", "ibp_gas",
 		"total_time_ns", "longest_time_chain", "ibp_time", "utilization", "forced",
+		// Appended last: every consumer reads columns by name.
+		"filler_tx_count", "filler_gas", "stream_utilization",
 	}); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write ibp csv header: %w", err)
@@ -305,6 +371,9 @@ func (c *IBPCSVWriter) Write(r IBPRecord) error {
 		strconv.FormatFloat(r.IBPTime, 'f', 4, 64),
 		strconv.FormatFloat(r.Utilization, 'f', 4, 64),
 		boolToInt(r.Forced),
+		strconv.Itoa(r.FillerTxCount),
+		strconv.FormatUint(r.FillerGas, 10),
+		strconv.FormatFloat(r.StreamUtilization, 'f', 4, 64),
 	})
 }
 

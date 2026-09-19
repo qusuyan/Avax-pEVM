@@ -13,10 +13,12 @@ import (
 )
 
 type scriptedPolicy struct {
-	gasLimit    uint64
-	workers     uint64
-	current     []*types.Transaction
-	seqByHash   map[common.Hash]uint64
+	gasLimit uint64
+	workers  uint64
+	// current holds whole candidates, as every shipped policy does, so the
+	// builder's stamps (BatchID, ...) survive into the emitted block and a
+	// replica filler (same hash and nonce as its original) stays distinguishable.
+	current     []Candidate
 	seen        map[uint64]int
 	deferOnce   map[uint64]bool
 	emitOnSeq   map[uint64]bool
@@ -34,13 +36,25 @@ type scriptedPolicy struct {
 	flushEvery int
 	pushCalls  []uint64
 	forceEmit  int
+	// retryCalls records the sequences offered through RetryPushCandidate; only
+	// retryScriptedPolicy exposes that method.
+	retryCalls []uint64
+}
+
+// retryScriptedPolicy is a scriptedPolicy that also implements
+// PendingBeforeEmitFiller, with the same scripted admission on the retry entry
+// point, so tests can tell which entry point the builder used.
+type retryScriptedPolicy struct{ *scriptedPolicy }
+
+func (p retryScriptedPolicy) RetryPushCandidate(candidate Candidate) (PushResult, error) {
+	p.retryCalls = append(p.retryCalls, candidate.Sequence)
+	return p.scriptedPolicy.PushCandidate(candidate)
 }
 
 func newScriptedPolicy() *scriptedPolicy {
 	return &scriptedPolicy{
 		gasLimit:           1_000_000,
 		workers:            1,
-		seqByHash:          make(map[common.Hash]uint64),
 		seen:               make(map[uint64]int),
 		deferOnce:          make(map[uint64]bool),
 		emitOnSeq:          make(map[uint64]bool),
@@ -54,7 +68,6 @@ func (p *scriptedPolicy) Name() string { return "scripted" }
 func (p *scriptedPolicy) PushCandidate(candidate Candidate) (PushResult, error) {
 	seq := candidate.Sequence
 	p.pushCalls = append(p.pushCalls, seq)
-	p.seqByHash[candidate.Tx.Hash()] = seq
 	if p.emitOnSeq[seq] {
 		delete(p.emitOnSeq, seq)
 		block := p.flush()
@@ -81,7 +94,7 @@ func (p *scriptedPolicy) PushCandidate(candidate Candidate) (PushResult, error) 
 		}
 		return PushResult{EmittedBlock: block, CandidateIncluded: false}, nil
 	}
-	p.current = append(p.current, candidate.Tx)
+	p.current = append(p.current, candidate)
 	return PushResult{CandidateIncluded: true}, nil
 }
 
@@ -98,13 +111,11 @@ func (p *scriptedPolicy) flush() *PackedBlock {
 		GasLimit: p.gasLimit,
 		Txs:      make([]PackedTx, len(p.current)),
 	}
-	for i, tx := range p.current {
+	for i, candidate := range p.current {
 		if p.reverseFlush {
-			tx = p.current[len(p.current)-1-i]
+			candidate = p.current[len(p.current)-1-i]
 		}
-		block.Txs[i] = PackedTx{
-			Candidate: Candidate{Tx: tx, Sequence: p.seqByHash[tx.Hash()]},
-		}
+		block.Txs[i] = PackedTx{Candidate: candidate}
 	}
 	p.current = nil
 	return block
@@ -120,11 +131,18 @@ type fakeAssembler struct {
 	emitted             [][]uint64
 	observeCount        map[uint64]int
 	currentLenAtObserve map[uint64][]int
+	// observedBatch records, per sequence, the batch ID handed to each
+	// observation (a filler carries the fillerBatchID sentinel at every offer).
+	observedBatch map[uint64][]uint64
 	// senderBySeq optionally overrides the per-sequence sender, so a test can route
 	// multiple sequences to the same sender and exercise same-sender (nonce-order /
 	// suffix) behavior end-to-end. When a sequence is absent, the default distinct-
 	// per-sequence sender is used.
 	senderBySeq map[uint64]common.Address
+	// senderByTx overrides the sender for a specific transaction, checked before
+	// senderBySeq. Fillers are stamped with a sequence only on their first offer,
+	// so filler tests pin senders by transaction instead.
+	senderByTx map[*types.Transaction]common.Address
 	// metadataBySeq optionally supplies per-sequence read/write sets (and gas), so a
 	// test can shape RAW conflicts for conflict-aware policies end-to-end. Absent
 	// sequences get zero-valued metadata (no conflicts).
@@ -138,14 +156,20 @@ func (a *fakeAssembler) ObserveCandidate(tx *types.Transaction, batchID uint64, 
 	if a.currentLenAtObserve == nil {
 		a.currentLenAtObserve = make(map[uint64][]int)
 	}
+	if a.observedBatch == nil {
+		a.observedBatch = make(map[uint64][]uint64)
+	}
 	a.observeCount[sequence]++
 	a.currentLenAtObserve[sequence] = append(a.currentLenAtObserve[sequence], len(a.current))
+	a.observedBatch[sequence] = append(a.observedBatch[sequence], batchID)
 	// A distinct sender per candidate keeps the (now default-on) per-sender
 	// ordering guard inert for these builder-mechanics tests; sender-ordering
 	// behavior is covered by builder_sender_order_test.go. Tests that need
 	// same-sender behavior set senderBySeq to override specific sequences.
 	var sender common.Address
-	if s, ok := a.senderBySeq[sequence]; ok {
+	if s, ok := a.senderByTx[tx]; ok {
+		sender = s
+	} else if s, ok := a.senderBySeq[sequence]; ok {
 		sender = s
 	} else {
 		binary.BigEndian.PutUint64(sender[:8], sequence+1)

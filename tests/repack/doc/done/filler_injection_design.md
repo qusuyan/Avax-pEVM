@@ -8,7 +8,7 @@ chain. The builder consumes fillers through the `FillerSource` interface and
 holds no pool of its own; what implements the interface, and where its fillers
 come from, is part 1, `filler_generation_design.md`: `ReplicaFillerSource`,
 replicas of the run's own input transactions, wired into `pack` by
-`-filler-ratio`.
+`-filler-control` / `-filler-p`.
 
 (An earlier revision kept the pool inside the builder as a second
 `pendingQueue`, fed by an `AddFiller` method and a `-filler-file` flag. That
@@ -369,7 +369,8 @@ will report replicas as nonce violations.
 ## Configuration
 
 The source and its `pack` flags are part 1's (`filler_generation_design.md`,
-"Configuration": `-filler-ratio`, `-filler-seed`). With no source,
+"Configuration": `-filler-control`, `-filler-p`, `-filler-seed`). With no
+source,
 emitted blocks, schedules, `txlog.csv` and every existing `summary.json` /
 `ibp.csv` value are identical to before; the two files carry filler count and
 gas fields that are zero, and stream utilization fields equal to the total
@@ -500,7 +501,7 @@ Cross-worker: a block force-emitted with interior holes receives fillers into
 them, and a floor-free filler that fits nowhere seals it; under `ExecLazyOpen`
 fillers open reserve lanes before the block can seal.
 
-End to end (with `pack -filler-ratio`): pack a window with a source
+End to end (with `pack -filler-p`): pack a window with a source
 that holds replicas of stream transactions, re-execute with the serial, prebuilt and algorithmic executors,
 and `Verify` passes, including over a run of consecutive filled forced blocks.
 A no-source `pack` fixture and the microbench produce the same blocks as before.

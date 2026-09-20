@@ -17,12 +17,43 @@ import (
 // doc/done/filler_generation_design.md.
 type BlockRangeReader func() (<-chan DecodedBlockResult, error)
 
+// FillerControl selects what the ReplicaFillerSource's parameter p limits.
+type FillerControl string
+
+const (
+	// FillerControlRatio: p is the supply, as a multiple of the stream's
+	// transactions. The source makes whole passes over the range while a whole
+	// unit of p remains and a last pass thinned to the fraction (each
+	// transaction offered with probability p mod 1), then is exhausted.
+	// Declined fillers consume supply.
+	FillerControlRatio FillerControl = "ratio"
+	// FillerControlCount: p is a cap on placed fillers. The source cycles
+	// through the range as often as needed, offering every transaction, and
+	// hands out nothing once p fillers have been placed. Declined fillers do
+	// not consume the cap. A fill that has been handed a whole pass with
+	// nothing placed is ended (Next returns false for that fill only), so a
+	// policy that declines everything cannot spin the source forever.
+	FillerControlCount FillerControl = "count"
+)
+
+// ParseFillerControl parses a -filler-control flag value.
+func ParseFillerControl(s string) (FillerControl, error) {
+	switch FillerControl(s) {
+	case FillerControlRatio, FillerControlCount:
+		return FillerControl(s), nil
+	}
+	return "", fmt.Errorf("unknown filler control %q (want %q or %q)", s, FillerControlRatio, FillerControlCount)
+}
+
 // FillerSourceStats is what a ReplicaFillerSource reports about a run, written
 // to summary.json as "filler_source" when a source was attached.
 type FillerSourceStats struct {
-	// Ratio is the configured rate p, Seed the RNG seed.
-	Ratio float64 `json:"ratio"`
-	Seed  uint64  `json:"seed"`
+	// Control is the control mode and P its parameter: the supply ratio under
+	// "ratio", the cap on placed fillers under "count". Seed is the RNG seed
+	// (only ratio control draws).
+	Control FillerControl `json:"control"`
+	P       float64       `json:"p"`
+	Seed    uint64        `json:"seed"`
 	// Passes is the number of passes over the range started.
 	Passes int `json:"passes"`
 	// Scanned counts transactions the cursor moved past (offered or skipped by
@@ -39,42 +70,55 @@ type FillerSourceStats struct {
 	// walk counter is reset by Placed and by Declined; declines are reported
 	// only after a fill, so the counter never spans two fills.
 	MaxWalk int `json:"max_walk"`
-	// Exhausted is whether the range genuinely ran dry (never set on an error
-	// stop). ExhaustedAtSourceHeight is the source block height of the batch
-	// being processed when it did, recorded by the caller (the source sees no
-	// heights): end + 1 when it happened inside Finish, 0 when it did not.
+	// StarvedFills counts fills ended by count control's bound: a whole pass
+	// went by inside one fill without a placement.
+	StarvedFills int `json:"starved_fills"`
+	// Exhausted is whether the source ran out for good: the range ran dry
+	// under ratio control, or the cap was reached under count control (never
+	// set on an error stop). ExhaustedAtSourceHeight is the source block height
+	// of the batch being processed when it did, recorded by the caller (the
+	// source sees no heights): end + 1 when it happened inside Finish, 0 when
+	// it did not.
 	Exhausted               bool   `json:"exhausted"`
 	ExhaustedAtSourceHeight uint64 `json:"exhausted_at_source_height"`
 }
 
 // ReplicaFillerSource is a FillerSource whose fillers are replicas of the
-// transactions in the packer's own input block range, supplied at a tunable
-// rate p: the source makes whole passes over the range while a whole unit of
-// p remains and a last pass thinned to the fraction (p = 2.5 is two full
-// passes and one offering each transaction with probability 0.5). It
-// walks the range as a forward cursor and never re-offers: a declined filler
-// is dropped, as is one the draw skipped. Design and rationale, including why
-// per-sender order is deliberately not kept for replicas, are in
-// doc/done/filler_generation_design.md.
+// transactions in the packer's own input block range, walked as a forward
+// cursor under one of two controls (FillerControl) on the parameter p. It
+// never re-offers: a declined filler is dropped, as is one the draw skipped.
+// Design and rationale, including why per-sender order is deliberately not
+// kept for replicas, are in doc/done/filler_generation_design.md.
 //
-// Next returns false only when the source is exhausted for good or stopped by
-// an error; a missed draw never ends a fill. Errors (a reader failure, a
-// sender that cannot be recovered) cannot be returned through FillerSource, so
-// the source records the first one, returns false from then on, and exposes it
-// through Err; the caller polls Err after every source batch and after Finish.
+// Next returns false when the source is exhausted for good, when it was
+// stopped by an error, or (count control only) to end a fill that a whole
+// pass could not place into; a missed draw never ends a fill. Errors (a
+// reader failure, a sender that cannot be recovered) cannot be returned
+// through FillerSource, so the source records the first one, returns false
+// from then on, and exposes it through Err; the caller polls Err after every
+// source batch and after Finish.
 type ReplicaFillerSource struct {
-	reader BlockRangeReader
-	signer types.Signer
-	// remaining is the rate left for the current pass: p, decremented by one
-	// at each restart. Draws happen only while it is below 1.
+	reader  BlockRangeReader
+	signer  types.Signer
+	control FillerControl
+	// remaining is the ratio left for the current pass under ratio control:
+	// p, decremented by one at each restart. Draws happen only while it is
+	// below 1. Unused under count control.
 	remaining float64
-	rng       *rand.Rand
+	// cap is the placed-filler cap under count control.
+	cap uint64
+	rng *rand.Rand
 
 	// The cursor: the current pass's channel (nil between passes), the current
 	// block's transactions and the index of the next one.
 	blocks  <-chan DecodedBlockResult
 	current types.Transactions
 	index   int
+	// passOffered counts hand-outs in the current pass. At a pass end under
+	// count control, walk >= passOffered means every hand-out of the pass
+	// happened with no Placed or Declined in between, i.e. inside one fill
+	// that placed nothing: the starvation bound.
+	passOffered uint64
 
 	exhausted bool
 	err       error
@@ -82,30 +126,49 @@ type ReplicaFillerSource struct {
 	stats     FillerSourceStats
 }
 
-// ValidateFillerRatio reports whether p is a usable rate: finite and
-// non-negative. Zero is valid but means "attach no source"; the constructor
+// maxFillerP bounds p so that uint64(p) is exact on every platform (the Go
+// spec leaves out-of-range float-to-integer conversion implementation
+// defined); 2^53 is far beyond any useful cap or ratio.
+const maxFillerP = float64(1 << 53)
+
+// ValidateFillerP reports whether p is usable under control: finite and
+// non-negative for ratio control, a non-negative integer for count control.
+// Zero is valid under both but means "attach no source"; the constructor
 // rejects it, so callers check the flag against this and construct only for
 // p > 0.
-func ValidateFillerRatio(p float64) error {
+func ValidateFillerP(control FillerControl, p float64) error {
 	if math.IsNaN(p) || math.IsInf(p, 0) {
-		return fmt.Errorf("filler ratio must be finite, got %v", p)
+		return fmt.Errorf("filler p must be finite, got %v", p)
 	}
 	if p < 0 {
-		return fmt.Errorf("filler ratio must be non-negative, got %v", p)
+		return fmt.Errorf("filler p must be non-negative, got %v", p)
+	}
+	if p > maxFillerP {
+		return fmt.Errorf("filler p must be at most %v, got %v", maxFillerP, p)
+	}
+	switch control {
+	case FillerControlRatio:
+	case FillerControlCount:
+		if p != math.Trunc(p) {
+			return fmt.Errorf("filler p under %q control is a cap on placed fillers and must be an integer, got %v", control, p)
+		}
+	default:
+		return fmt.Errorf("unknown filler control %q", control)
 	}
 	return nil
 }
 
-// NewReplicaFillerSource builds a source over reader with rate p > 0 and the
-// given RNG seed. signer recovers each offered transaction's sender and must
-// agree with the executor's signer for every transaction type in the range,
-// since the builder checks the two on every offer.
-func NewReplicaFillerSource(reader BlockRangeReader, signer types.Signer, p float64, seed uint64) (*ReplicaFillerSource, error) {
-	if err := ValidateFillerRatio(p); err != nil {
+// NewReplicaFillerSource builds a source over reader under control with
+// parameter p > 0 and the given RNG seed. signer recovers each offered
+// transaction's sender and must agree with the executor's signer for every
+// transaction type in the range, since the builder checks the two on every
+// offer.
+func NewReplicaFillerSource(reader BlockRangeReader, signer types.Signer, control FillerControl, p float64, seed uint64) (*ReplicaFillerSource, error) {
+	if err := ValidateFillerP(control, p); err != nil {
 		return nil, err
 	}
 	if p == 0 {
-		return nil, fmt.Errorf("filler ratio 0 means no filler source; do not construct one")
+		return nil, fmt.Errorf("filler p of 0 means no filler source; do not construct one")
 	}
 	if reader == nil || signer == nil {
 		return nil, fmt.Errorf("replica filler source needs a block reader and a signer")
@@ -113,15 +176,21 @@ func NewReplicaFillerSource(reader BlockRangeReader, signer types.Signer, p floa
 	return &ReplicaFillerSource{
 		reader:    reader,
 		signer:    signer,
+		control:   control,
 		remaining: p,
+		cap:       uint64(p),
 		rng:       rand.New(rand.NewPCG(seed, 0)),
-		stats:     FillerSourceStats{Ratio: p, Seed: seed},
+		stats:     FillerSourceStats{Control: control, P: p, Seed: seed},
 	}, nil
 }
 
 // Next implements FillerSource.
 func (s *ReplicaFillerSource) Next() (Filler, bool) {
 	if s.exhausted || s.err != nil {
+		return Filler{}, false
+	}
+	if s.control == FillerControlCount && s.stats.Placed >= s.cap {
+		s.exhaust()
 		return Filler{}, false
 	}
 	for {
@@ -131,12 +200,28 @@ func (s *ReplicaFillerSource) Next() (Filler, bool) {
 			if s.blocks == nil {
 				if s.stats.Passes > 0 {
 					// A pass just ended.
-					if s.remaining <= 1 {
-						s.exhausted = true
-						s.stats.Exhausted = true
-						return Filler{}, false
+					switch s.control {
+					case FillerControlRatio:
+						if s.remaining <= 1 {
+							s.exhaust()
+							return Filler{}, false
+						}
+						s.remaining--
+					case FillerControlCount:
+						if s.passOffered == 0 {
+							// An empty range can never reach the cap.
+							s.exhaust()
+							return Filler{}, false
+						}
+						if uint64(s.walk) >= s.passOffered {
+							// A whole pass was handed out inside this fill with nothing
+							// placed: end the fill rather than spin through the range
+							// again. The builder's Declined burst resets walk, so the
+							// next fill opens a fresh pass.
+							s.stats.StarvedFills++
+							return Filler{}, false
+						}
 					}
-					s.remaining--
 				}
 				blocks, err := s.reader()
 				if err != nil {
@@ -150,6 +235,7 @@ func (s *ReplicaFillerSource) Next() (Filler, bool) {
 				}
 				s.blocks = blocks
 				s.stats.Passes++
+				s.passOffered = 0
 			}
 			result, ok := <-s.blocks
 			if !ok {
@@ -166,7 +252,7 @@ func (s *ReplicaFillerSource) Next() (Filler, bool) {
 		tx := s.current[s.index]
 		s.index++
 		s.stats.Scanned++
-		if s.remaining < 1 && s.rng.Float64() >= s.remaining {
+		if s.control == FillerControlRatio && s.remaining < 1 && s.rng.Float64() >= s.remaining {
 			continue
 		}
 		sender, err := types.Sender(s.signer, tx)
@@ -175,6 +261,7 @@ func (s *ReplicaFillerSource) Next() (Filler, bool) {
 			return Filler{}, false
 		}
 		s.stats.Offered++
+		s.passOffered++
 		s.walk++
 		s.stats.MaxWalk = max(s.stats.MaxWalk, s.walk)
 		return Filler{Tx: tx, Sender: sender}, true
@@ -193,6 +280,11 @@ func (s *ReplicaFillerSource) Declined(Filler) {
 	s.walk = 0
 }
 
+func (s *ReplicaFillerSource) exhaust() {
+	s.exhausted = true
+	s.stats.Exhausted = true
+}
+
 func (s *ReplicaFillerSource) fail(err error) {
 	if s.err == nil {
 		s.err = err
@@ -202,7 +294,9 @@ func (s *ReplicaFillerSource) fail(err error) {
 // Err returns the first error that stopped the source, or nil.
 func (s *ReplicaFillerSource) Err() error { return s.err }
 
-// Exhausted reports whether the range ran dry (not set on an error stop).
+// Exhausted reports whether the source ran out for good: the range ran dry
+// under ratio control, or the cap was reached under count control (not set on
+// an error stop).
 func (s *ReplicaFillerSource) Exhausted() bool { return s.exhausted }
 
 // Stats returns the counters so far. ExhaustedAtSourceHeight is left for the

@@ -1,8 +1,9 @@
 # Filler Transaction Generation: Replicas Of The Stream At A Tunable Rate
 
-Status: **implemented** (2026-09-19; `replica_filler_source.go`: `ReplicaFillerSource`,
-`BlockRangeReader`, `FillerSourceStats`, `FillerExhaustionTracker`; `pack`
-flags `-filler-ratio` / `-filler-seed`; `repack.sh --filler-ratio`; tests in
+Status: **implemented** (2026-09-19, count control added 2026-09-20; `replica_filler_source.go`: `ReplicaFillerSource`,
+`BlockRangeReader`, `FillerControl`, `FillerSourceStats`,
+`FillerExhaustionTracker`; `pack` flags `-filler-control` / `-filler-p` /
+`-filler-seed`; `repack.sh --filler-control` / `--filler-p`; tests in
 `replica_filler_source_test.go`). Part 1 of the filler work: what the fillers
 are and where the builder's `FillerSource` gets them. Part 2, how the
 builder places them, is implemented and described in
@@ -31,6 +32,43 @@ twice, `p = 2.5` every transaction twice and about half of them a third time.
 `p = 0` means no source is attached. `p` is a supply cap, not the amount of
 fill: how much of the supply is used is decided by the builder's demand (see
 "Supply and demand" below).
+
+## Two controls on `p` (added 2026-09-20)
+
+The ratio control below was tried first and turned out ineffective: sweeps at
+`p = 0.4` and `p = 2.0` placed about the same number of fillers, because
+declined fillers consume supply and some blocks decline most of what they are
+offered. So `p`'s meaning is now selected on the command line
+(`-filler-control`, `repack.sh -m`), with the same source and the same
+parameter:
+
+- **`ratio`** (the original design, described in the rest of this
+  document): `p` is the supply as a multiple of the stream, thinned passes,
+  declines consume supply, exhaustion when the range runs dry.
+- **`count`**: `p` is an integer cap on *placed* fillers. The source cycles
+  through the range as often as needed, every transaction offered (no draws,
+  so the seed is unused), and hands out nothing once `p` fillers have been
+  placed; declines do not consume the cap. `Exhausted` means the cap was
+  reached. Because the range never runs dry, a fill in which the policy
+  declines everything would otherwise cycle forever; the source ends such a
+  fill (`Next` returns `false` for that fill only, counted in
+  `starved_fills`) when a whole pass has been handed out with no `Placed` or
+  `Declined` in between, which the walk counter detects exactly (`walk >=
+  hand-outs in the pass` at the pass end). The builder's `Declined` burst
+  then resets the walk, and the next fill opens a fresh pass. So the
+  "`false` means nothing more, ever" convention of ratio control is relaxed
+  under count control to "nothing more for this fill, or ever once the cap
+  is reached"; the builder needs no change, it force-emits either way. An
+  empty range exhausts the source at once, since the cap can never be
+  reached. Total work is bounded: every barren stretch inside a fill, after
+  the fill's start or after a placement, is under two passes, so hand-outs
+  are at most about `(fills + p) * 2N`.
+
+Everything else in this document (the cursor, one object per filler,
+per-sender order, sender recovery, error surfacing, the reader, the outputs)
+applies to both controls. `summary.json`'s `filler_source` object carries
+`control` and `p` instead of `ratio`, plus `starved_fills`. The run script's
+output roots are `<output>/filler-<control>-<p>/`.
 
 ## The source
 
@@ -82,7 +120,8 @@ Consequences of the definition:
   exhaustion, since the restart test is strict). The run uses that supply only
   if the builder pulls the source dry.
 - With `p <= 1` there is exactly one pass and no restart.
-- A pass that is still open when the packer finishes is simply abandoned.
+- A pass that is still open when the packer finishes is simply abandoned, as
+  is the pass in progress when count control reaches its cap.
 
 ### Contract points (see `FillerSource` in `filler.go`)
 
@@ -205,7 +244,9 @@ RLP bytes on every call, or one over a temporary LevelDB).
 Opening the same LevelDB several times read-only is safe: the reader opens
 with `readOnly`, which takes a shared `flock` on `LOCK`, and each open gets its
 own metrics registry. A run makes at most `ceil(p) + 1` opens of the block
-directory (the stream's plus one per pass), each registered with the test
+directory under ratio control, the stream's plus one per pass (count control
+opens one per pass, bounded by hand-outs over the range size plus fills),
+each registered with the test
 context's cleanup, so they are closed at exit, not before. A pass abandoned at
 the end of the run leaves its reader goroutine parked on a channel send with
 an open iterator; goleveldb's `Close` does not wait on iterators and `pack` is
@@ -272,18 +313,21 @@ on every future source for a condition only this one has; polling is enough.)
 
 `pack`:
 
-- `-filler-ratio <float>` (default `0`, off): the rate `p`. Any `p > 0`
+- `-filler-control ratio|count` (default `ratio`): what `p` limits (see
+  "Two controls on `p`").
+- `-filler-p <float>` (default `0`, off): the parameter `p`. Any `p > 0`
   attaches a `ReplicaFillerSource` over the run's own block range. Negative,
   NaN and infinite values are rejected (`+Inf` would never exhaust and break
-  the pass accounting).
+  the pass accounting), as are values above 2^53 (so `uint64(p)` is exact);
+  under `count` control `p` must also be an integer.
 - `-filler-seed <uint64>` (default `1`): seeds the RNG. The seed affects only
-  the draws; an integer `p` makes no draws at all, and a fractional `p` draws
-  only in its final thinned pass.
-- `-filler-ratio` with `-candidate-dump` is rejected, as
+  ratio control's draws; an integer `p` makes no draws at all, and a
+  fractional `p` draws only in its final thinned pass.
+- `-filler-p` with `-candidate-dump` is rejected, as
   `filler_injection_design.md` requires: fillers change the live state, so a
   capture taken with fillers is not replayable.
 
-Wiring order in `pack`: validate the flags (the two above, plus the existing
+Wiring order in `pack`: validate the flags (the three above, plus the existing
 `block-dir` / `current-state-dir` checks) before any database is opened;
 construct the source after `OpenMainnetCChainCorethVM`, since it needs
 `evm.BlockChain().Config()` for the signer and `startBlock`; call
@@ -295,14 +339,15 @@ recorded height to the summary builder
 (`SummaryBuilder.SetFillerSourceStats`). The source itself sees no heights,
 which is why `pack` records this one.
 
-`repack.sh` gets `--filler-ratio "<p> <p> ..."` (`-l`), a space-separated
-list, and runs one full policy/worker/batch sweep per value, passing each
-through as `-filler-ratio`; the seed stays at its default. Output subdirectory
-names are unchanged, so each ratio's sweep is written under its own root,
-`<output>/filler-<p>/`: the re-execution scripts derive
+`repack.sh` gets `--filler-p "<p> <p> ..."` (`-l`), a space-separated list
+whose default is a ratio sweep, and `--filler-control` (`-m`), and runs one
+full policy/worker/batch sweep per value, passing each through as
+`-filler-control` / `-filler-p`; the seed stays at its default. Output
+subdirectory names are unchanged, so each value's sweep is written under its
+own root, `<output>/filler-<control>-<p>/`: the re-execution scripts derive
 `<layout>-<workers>[-batch-N]` under the blocks root and the analysis regexes
 anchor on that suffix, so a suffix on the subdirectory itself would break
-them, while a parent directory per ratio does not. With no list, one sweep
+them, while a parent directory per value does not. With no list, one sweep
 without fillers is written directly under `<output>`.
 
 The microbench (`tests/microbench/repack_e2e_test.go`) never attaches a
@@ -316,14 +361,16 @@ nil pointer with `omitempty`):
 
 ```json
 "filler_source": {
-  "ratio": 2.5, "seed": 1,
+  "control": "ratio", "p": 2.5, "seed": 1,
   "passes": 3, "scanned": 123456, "offered": 61728,
-  "placed": 41000, "declined": 20728, "max_walk": 37,
+  "placed": 41000, "declined": 20728, "max_walk": 37, "starved_fills": 0,
   "exhausted": false, "exhausted_at_source_height": 0
 }
 ```
 
-`ratio` is the configured `p`, not the decremented remainder. `scanned`
+`control` and `p` are the configured control and parameter (`p` is never the
+decremented remainder), and `starved_fills` counts fills ended by count
+control's bound. `scanned`
 counts transactions the cursor moved past (offered or skipped by the draw),
 `offered` the fillers handed to the builder, `placed` and `declined` the
 builder's reports (`offered == placed + declined` once the run is done),
@@ -335,11 +382,17 @@ being processed when it did, recorded by `pack` (`end + 1` when it happened
 inside `Finish`, `0` when it did not happen). The existing per-block and per-run filler fields
 (`packed_filler_tx_count`, `packed_filler_gas`, `stream_utilization`,
 `ibp.csv` columns) need no change; `packed_filler_tx_count` equals `placed`.
+For the headline figures the summary also repeats, at the top level next to
+the filler counts, `packed_filler_gas_used` (the fillers' receipt gas, as
+opposed to the scheduler gas in `packed_filler_gas`), `packed_total_gas_used`
+(all emitted blocks' receipt gas, so the ratio is the fillers' share of
+executed gas) and `filler_passes` (`passes`), and `pack` logs a "Filler
+summary" line with them at the end.
 
 ## Determinism
 
 A run is a function of the full `pack` parameter set (block range, policy,
-workers, gas limit, emission mode, lookahead), `p` and the seed. The RNG is
+workers, gas limit, emission mode, lookahead), the control, `p` and the seed. The RNG is
 `math/rand/v2`'s `rand.New(rand.NewPCG(seed, 0))` and the draw is `Float64()`,
 advanced only by draws in `Next`, which happen only while `remaining < 1`. The
 number of `Next` calls per fill depends on policy decisions, which depend on
@@ -371,7 +424,15 @@ re-decoded on every call:
   false.
 - Sender recovery failure (a transaction signed for another chain) stops the
   source with `Err` set.
-- Invalid `p` (negative, NaN, `+Inf`) is rejected by the constructor.
+- Invalid `p` (negative, NaN, `+Inf`, above 2^53) is rejected by the
+  constructor, as is a fractional `p` or an unknown control under count
+  control.
+- Count control: exactly `p` fillers are placed over as many passes as it
+  takes with declines not consuming the cap, then the source is exhausted; a
+  fill handed a whole pass with nothing placed is ended without exhausting
+  the source and the next fill opens a fresh pass; a barren fill that starts
+  mid-pass is ended at the end of the following pass; against the builder,
+  a cap of 1 places one replica and skips the duplicate.
 - LevelDB-backed: blocks written with `LevelDBBlockWriter` are read back
   through `CreateDecodedBlockChanFromLevelDB` at `p = 2`, so the second pass
   opens the directory read-only while the first pass's handle is still open
@@ -385,7 +446,7 @@ blocks fill from the source, a replica whose original is in the open block is
 skipped and lost, and the builder's double-offer check is not tripped across a
 pass boundary inside one fill (`p = 2`, small range, one forced block).
 
-`pack`: `-filler-ratio` with `-candidate-dump` is rejected before any state is
+`pack`: `-filler-p` with `-candidate-dump` is rejected before any state is
 opened. The height bookkeeping (`exhausted_at_source_height` as the batch
 height when the source runs dry inside a batch, `end + 1` inside `Finish`,
 `0` otherwise) is a small pure helper exercised by a unit test, since `pack`
@@ -396,12 +457,10 @@ itself has no test.
 - Whether a reverting replica (status 0) should count as useful fill, and
   whether to clamp the cursor so it never runs ahead of the stream (which
   would also remove the perturbation of originals).
-- Whether to cap the walk per fill (a `-filler-max-walk` the source can
-  enforce by returning `false` once `walk` passes the cap), once `max_walk`
-  from real runs says whether it is needed. It would relax "`false` means
-  nothing more, ever" to "nothing more for this fill"; the builder is fine
-  with that (it seals), and the source can tell fills apart only by the
-  `Declined` burst that ends each one.
+- Whether ratio control also needs a per-fill walk cap. Count control ends
+  a fill after a barren pass (see "Two controls on `p`"), which is the
+  mechanism such a cap would use; `max_walk` from real ratio runs says
+  whether it is worth adding there.
 - Whether `Declined` replicas should be sampled back in on a later pass rather
   than lost (today they are skipped for good).
 - Whether the seed should be exposed in `repack.sh`.

@@ -3,6 +3,7 @@ package repack
 import (
 	"cmp"
 	"encoding/csv"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -991,6 +992,10 @@ func TestSummaryBuilderFillerMetrics(t *testing.T) {
 		if s.PackedFillerTxCount != 2 || s.PackedFillerGas != 53_300 {
 			t.Fatalf("filler count %d gas %d, want 2 and 53300 (scheduler gas)", s.PackedFillerTxCount, s.PackedFillerGas)
 		}
+		// Receipt gas of the two fillers: 21000 + 30000, out of the block's 91000.
+		if s.PackedFillerGasUsed != 51_000 || s.PackedTotalGasUsed != 91_000 {
+			t.Fatalf("filler gas used %d of %d, want 51000 of 91000 (receipt gas)", s.PackedFillerGasUsed, s.PackedTotalGasUsed)
+		}
 		if s.PackedTotalGas != 95_600 {
 			t.Fatalf("total gas %d: fillers must stay in the total", s.PackedTotalGas)
 		}
@@ -1037,6 +1042,10 @@ func TestSummaryBuilderFillerMetrics(t *testing.T) {
 			}
 			if got, want := sb.Summary().AverageStreamUtilization, 42_300/capacity; got != want {
 				t.Fatalf("%s: stream utilization %v want %v", name, got, want)
+			}
+			// Only the filler with a receipt counts toward gas used.
+			if got := sb.Summary().PackedFillerGasUsed; got != 30_000 {
+				t.Fatalf("%s: filler gas used %d, want 30000", name, got)
 			}
 		}
 		// Every filler has a receipt, but the (synthetic) header's gas used is
@@ -1101,6 +1110,11 @@ func TestSummaryBuilderFillerMetrics(t *testing.T) {
 			g, _ := strconv.ParseUint(row[col("filler_gas")], 10, 64)
 			txs, gas = txs+n, gas+g
 		}
+		// Cross-block accumulation of the receipt-gas totals: 20000 + 40000 of
+		// 60000 + 120000.
+		if s.PackedFillerGasUsed != 60_000 || s.PackedTotalGasUsed != 180_000 {
+			t.Fatalf("filler gas used %d of %d, want 60000 of 180000", s.PackedFillerGasUsed, s.PackedTotalGasUsed)
+		}
 		if len(rows) != 3 || txs != uint64(s.PackedFillerTxCount) || gas != s.PackedFillerGas || txs != 3 || gas != 60_000 {
 			t.Fatalf("ibp filler columns sum to %d txs / %d gas over %d rows; summary has %d / %d", txs, gas, len(rows)-1, s.PackedFillerTxCount, s.PackedFillerGas)
 		}
@@ -1114,12 +1128,48 @@ func TestSummaryBuilderFillerMetrics(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := sb.Summary()
-			if s.PackedFillerTxCount != 0 || s.PackedFillerGas != 0 {
-				t.Fatalf("filler fields must be zero without fillers")
+			if s.PackedFillerTxCount != 0 || s.PackedFillerGas != 0 || s.PackedFillerGasUsed != 0 || s.FillerPasses != 0 || s.FillerSource != nil {
+				t.Fatalf("filler fields must be zero without fillers: %+v", s)
 			}
 			if s.AverageStreamUtilization != s.AveragePackedUtilization {
 				t.Fatalf("stream utilization %v must equal utilization %v without fillers", s.AverageStreamUtilization, s.AveragePackedUtilization)
 			}
 		}
 	})
+}
+
+// TestSummaryIBPGas: the summary reports the gas-weighted IBP next to the
+// count-based one: per-block IBPGas = packed scheduler gas / longest gas chain,
+// averaged over blocks, and the aggregate = total gas / total gas chain; a
+// block without a gas chain counts as 0 and adds nothing to the totals.
+func TestSummaryIBPGas(t *testing.T) {
+	mk := func(nonce, gas uint64) PackedTx {
+		return PackedTx{Candidate: Candidate{Tx: newTestTx(nonce), Sequence: nonce, BatchID: nonce, Metadata: TxMetadata{GasUsed: gas}}}
+	}
+	sb := NewSummaryBuilder("test", Constraints{Workers: 2, GasLimit: 100_000})
+	// Block 1: 3 txs of 10_000 gas, chain of 2 txs / 20_000 gas: IBP 1.5, IBPGas 1.5.
+	first := PackedBlock{GasLimit: 100_000, LongestChain: 2, LongestGasChain: 20_000, Txs: []PackedTx{mk(0, 10_000), mk(1, 10_000), mk(2, 10_000)}}
+	// Block 2: 2 txs of 30_000 and 10_000, chain of 1 tx / 30_000 gas: IBP 2, IBPGas 4/3.
+	second := PackedBlock{GasLimit: 100_000, LongestChain: 1, LongestGasChain: 30_000, Txs: []PackedTx{mk(3, 30_000), mk(4, 10_000)}}
+	// Block 3: no gas chain computed: IBP 1, IBPGas 0.
+	third := PackedBlock{GasLimit: 100_000, LongestChain: 1, Txs: []PackedTx{mk(5, 10_000)}}
+	for _, packed := range []PackedBlock{first, second, third} {
+		if err := sb.ObserveEmittedBlock(packed, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := sb.Summary()
+	if s.TotalLongestGasChain != 50_000 || s.MaxLongestGasChain != 30_000 {
+		t.Fatalf("gas chain totals %d max %d, want 50000 and 30000", s.TotalLongestGasChain, s.MaxLongestGasChain)
+	}
+	// Runtime summation differs from a folded constant in the last bit.
+	if want := (1.5 + 40_000/30_000.0 + 0) / 3; math.Abs(s.AverageIBPGas-want) > 1e-12 {
+		t.Fatalf("average IBP gas %v, want %v", s.AverageIBPGas, want)
+	}
+	if want := 80_000 / 50_000.0; s.AggregateIBPGas != want {
+		t.Fatalf("aggregate IBP gas %v, want %v", s.AggregateIBPGas, want)
+	}
+	if want := (1.5 + 2 + 1) / 3; s.AverageIBP != want {
+		t.Fatalf("average IBP %v, want %v (unchanged)", s.AverageIBP, want)
+	}
 }

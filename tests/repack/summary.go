@@ -38,6 +38,17 @@ type Summary struct {
 	AggregateIBP      float64 `json:"aggregate_ibp"`
 	TotalLongestChain int     `json:"total_longest_chain"`
 	MaxLongestChain   int     `json:"max_longest_chain"`
+	// The same three figures with the dependency chain weighted by scheduler
+	// gas instead of transaction count (see IBPRecord.IBPGas): AverageIBPGas
+	// is the mean of per-block IBPGas over emitted blocks, AggregateIBPGas is
+	// PackedTotalGas over TotalLongestGasChain, and MaxLongestGasChain the
+	// worst single-block gas critical path. Blocks whose policy did not
+	// compute a gas chain (LongestGasChain 0) count as IBPGas 0 in the
+	// average and add nothing to the total, as for the ibp.csv column.
+	AverageIBPGas        float64 `json:"average_ibp_gas"`
+	AggregateIBPGas      float64 `json:"aggregate_ibp_gas"`
+	TotalLongestGasChain uint64  `json:"total_longest_gas_chain"`
+	MaxLongestGasChain   uint64  `json:"max_longest_gas_chain"`
 	// Filler transactions (Candidate.IsFiller) placed from the builder's filler
 	// source. They are included in every figure above: PackedTxCount,
 	// PackedTotalGas, utilization and IBP describe the blocks the executor sees.
@@ -46,9 +57,23 @@ type Summary struct {
 	// AveragePackedUtilization with filler gas taken out of each block's
 	// numerator (see IBPRecord.StreamUtilization): the packing quality of the
 	// real workload. With no fillers it equals AveragePackedUtilization.
-	PackedFillerTxCount      int     `json:"packed_filler_tx_count"`
-	PackedFillerGas          uint64  `json:"packed_filler_gas"`
+	PackedFillerTxCount int    `json:"packed_filler_tx_count"`
+	PackedFillerGas     uint64 `json:"packed_filler_gas"`
+	// PackedFillerGasUsed is the gas the fillers actually used, summed from
+	// their receipts (the unit of a block's GasUsed), as opposed to the
+	// scheduler gas above; PackedTotalGasUsed is the same sum over every
+	// emitted block's GasUsed, so PackedFillerGasUsed / PackedTotalGasUsed is
+	// the fillers' share of the gas the executor runs. Fillers without a
+	// receipt and emissions without a block (a run without execution)
+	// contribute nothing to either.
+	PackedFillerGasUsed      uint64  `json:"packed_filler_gas_used"`
+	PackedTotalGasUsed       uint64  `json:"packed_total_gas_used"`
 	AverageStreamUtilization float64 `json:"average_stream_utilization"`
+	// FillerPasses is how many passes over the input range the filler source
+	// made (FillerSourceStats.Passes), 0 with no source. It is repeated at the
+	// top level, next to the filler counts, so the three headline filler
+	// figures (transactions placed, their gas, passes) sit together.
+	FillerPasses int `json:"filler_passes"`
 	// FillerSource is the filler source's own report (ReplicaFillerSource),
 	// present only when a source was attached; PackedFillerTxCount equals its
 	// Placed.
@@ -136,6 +161,7 @@ type SummaryBuilder struct {
 	// totalStreamUtilization is the sum of per-block stream utilization.
 	totalStreamUtilization float64
 	totalIBP               float64 // sum of per-block IBP, for the block-averaged mean
+	totalIBPGas            float64 // sum of per-block IBPGas, likewise
 	// ibp, when set, receives one record per emitted block as it is observed, so
 	// the per-block distribution is streamed out instead of buffered (a run can
 	// emit many blocks). The aggregate Summary fields are still kept in-memory.
@@ -171,6 +197,7 @@ func (b *SummaryBuilder) SetTxLogWriter(w *TxLogCSVWriter) {
 // SetFillerSourceStats attaches the filler source's report to the summary.
 func (b *SummaryBuilder) SetFillerSourceStats(stats FillerSourceStats) {
 	b.summary.FillerSource = &stats
+	b.summary.FillerPasses = stats.Passes
 }
 
 // ObserveSourceBlock records source-chain block statistics before repacking.
@@ -255,6 +282,9 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 		b.summary.MaxLongestChain = longestChain
 	}
 	b.totalIBP += ibp
+	b.totalIBPGas += ibpGas
+	b.summary.TotalLongestGasChain += packed.LongestGasChain
+	b.summary.MaxLongestGasChain = max(b.summary.MaxLongestGasChain, packed.LongestGasChain)
 	if packedGasUsed > b.summary.MaxPackedBlockGas {
 		b.summary.MaxPackedBlockGas = packedGasUsed
 	}
@@ -268,6 +298,10 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	}
 	b.summary.PackedFillerTxCount += fillerTxCount
 	b.summary.PackedFillerGas += fillerSchedulerGas
+	b.summary.PackedFillerGasUsed += fillerReceiptGas
+	if block != nil {
+		b.summary.PackedTotalGasUsed += block.GasUsed()
+	}
 
 	// Stream this block's per-transaction placements out as it is emitted.
 	if b.txLog != nil {
@@ -329,9 +363,13 @@ func (b *SummaryBuilder) Summary() Summary {
 		summary.AveragePackedUtilization = b.totalUtilization / float64(summary.PackedBlockCount)
 		summary.AverageStreamUtilization = b.totalStreamUtilization / float64(summary.PackedBlockCount)
 		summary.AverageIBP = b.totalIBP / float64(summary.PackedBlockCount)
+		summary.AverageIBPGas = b.totalIBPGas / float64(summary.PackedBlockCount)
 	}
 	if summary.TotalLongestChain > 0 {
 		summary.AggregateIBP = float64(summary.PackedTxCount) / float64(summary.TotalLongestChain)
+	}
+	if summary.TotalLongestGasChain > 0 {
+		summary.AggregateIBPGas = float64(summary.PackedTotalGas) / float64(summary.TotalLongestGasChain)
 	}
 	return summary
 }

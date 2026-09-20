@@ -37,7 +37,8 @@ var (
 	ibpFileArg       string
 	txLogFileArg     string
 	candidateDumpArg string
-	fillerRatioArg   float64
+	fillerControlArg string
+	fillerPArg       float64
 	fillerSeedArg    uint64
 )
 
@@ -57,8 +58,9 @@ func init() {
 	flag.StringVar(&ibpFileArg, "ibp-file", "", "Optional path to write the per-block intra-block-parallelism (IBP) distribution as CSV.")
 	flag.StringVar(&txLogFileArg, "txlog-file", "", "Optional path to write the per-transaction placement log as CSV: source block and index, the block under construction on arrival, scheduler gas, and the emitted block, worker and start-gas position (one row per transaction; large).")
 	flag.StringVar(&candidateDumpArg, "candidate-dump", "", "Optional path to write the captured candidate stream for offline policy replay.")
-	flag.Float64Var(&fillerRatioArg, "filler-ratio", 0, "Filler supply as a multiple of the stream: replicas of the run's own input transactions are offered to force-emitted blocks, in whole passes over the range while a whole unit of p remains and a last pass thinned to the fraction (0 = no fillers). Cannot be combined with -candidate-dump.")
-	flag.Uint64Var(&fillerSeedArg, "filler-seed", 1, "Seed for the filler source's draws (only fractional -filler-ratio values draw).")
+	flag.StringVar(&fillerControlArg, "filler-control", "ratio", "What -filler-p limits: ratio (the filler supply as a multiple of the stream: whole passes over the range while a whole unit of p remains and a last pass thinned to the fraction; declined fillers consume supply) or count (a cap on placed fillers: the range is cycled as often as needed; declines do not consume the cap).")
+	flag.Float64Var(&fillerPArg, "filler-p", 0, "Filler parameter p, read per -filler-control; replicas of the run's own input transactions are offered to force-emitted blocks (0 = no fillers; count control needs an integer). Cannot be combined with -candidate-dump.")
+	flag.Uint64Var(&fillerSeedArg, "filler-seed", 1, "Seed for the filler source's draws (only fractional p under ratio control draws).")
 	flag.Parse()
 }
 
@@ -78,12 +80,14 @@ func main() {
 	}
 	emissionMode, err := repack.ParseEmissionMode(emissionArg)
 	r.NoError(err)
-	r.NoError(repack.ValidateFillerRatio(fillerRatioArg))
-	if fillerRatioArg > 0 && candidateDumpArg != "" {
+	fillerControl, err := repack.ParseFillerControl(fillerControlArg)
+	r.NoError(err)
+	r.NoError(repack.ValidateFillerP(fillerControl, fillerPArg))
+	if fillerPArg > 0 && candidateDumpArg != "" {
 		// Fillers change the live state, so later stream transactions would be
 		// captured against filler-modified state, and an offline replay of that
 		// capture would be validated against a summary that includes fillers.
-		r.FailNow("-filler-ratio cannot be combined with -candidate-dump")
+		r.FailNow("-filler-p cannot be combined with -candidate-dump")
 	}
 
 	ctx := tc.GetDefaultContextParent()
@@ -178,15 +182,15 @@ func main() {
 		fillerSource      *repack.ReplicaFillerSource
 		fillerExhaustedAt repack.FillerExhaustionTracker
 	)
-	if fillerRatioArg > 0 {
+	if fillerPArg > 0 {
 		signer := types.LatestSigner(evm.BlockChain().Config())
 		reader := func() (<-chan repack.DecodedBlockResult, error) {
 			return repack.CreateDecodedBlockChanFromLevelDB(tc, blockDirArg, startBlock, endBlockArg, chanSizeArg)
 		}
-		fillerSource, err = repack.NewReplicaFillerSource(reader, signer, fillerRatioArg, fillerSeedArg)
+		fillerSource, err = repack.NewReplicaFillerSource(reader, signer, fillerControl, fillerPArg, fillerSeedArg)
 		r.NoError(err)
 		txnBatchBuilder.SetFillerSource(fillerSource)
-		log.Info("Attached replica filler source", "ratio", fillerRatioArg, "seed", fillerSeedArg)
+		log.Info("Attached replica filler source", "control", fillerControl, "p", fillerPArg, "seed", fillerSeedArg)
 	}
 
 	var captureWriter *repack.CaptureWriter
@@ -266,6 +270,14 @@ func main() {
 	}
 
 	summary := summaryBuilder.Summary()
+	if fillerSource != nil {
+		log.Info("Filler summary",
+			"txs", summary.PackedFillerTxCount, "gasUsed", summary.PackedFillerGasUsed,
+			"totalGasUsed", summary.PackedTotalGasUsed, "schedulerGas", summary.PackedFillerGas,
+			"passes", summary.FillerPasses,
+			"offered", summary.FillerSource.Offered, "declined", summary.FillerSource.Declined,
+			"exhausted", summary.FillerSource.Exhausted)
+	}
 
 	if summaryFileArg != "" {
 		r.NoError(repack.WriteSummary(summaryFileArg, summary))

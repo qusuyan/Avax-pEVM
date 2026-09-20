@@ -131,7 +131,7 @@ func rangeHashes(r *replicaRange) []common.Hash {
 func TestReplicaSourceOffersEveryTxOnceAtRatioOne(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 3, 0, 2)
-	src, err := NewReplicaFillerSource(rng.reader(-1), signer, 1, 1)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,8 +157,8 @@ func TestReplicaSourceOffersEveryTxOnceAtRatioOne(t *testing.T) {
 	if stats.Passes != 1 || rng.calls != 1 || stats.Scanned != 5 || stats.Offered != 5 || stats.Placed != 5 || stats.Declined != 0 || !stats.Exhausted {
 		t.Fatalf("stats %+v (reader calls %d)", stats, rng.calls)
 	}
-	if stats.Ratio != 1 || stats.Seed != 1 {
-		t.Fatalf("stats must carry the configured ratio and seed: %+v", stats)
+	if stats.Control != FillerControlRatio || stats.P != 1 || stats.Seed != 1 {
+		t.Fatalf("stats must carry the configured control, p and seed: %+v", stats)
 	}
 }
 
@@ -167,7 +167,7 @@ func TestReplicaSourceOffersEveryTxOnceAtRatioOne(t *testing.T) {
 func TestReplicaSourceExhaustedFlipsAtEndOfLastPass(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 2)
-	src, err := NewReplicaFillerSource(rng.reader(-1), signer, 1, 1)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestReplicaSourceFractionalRatioIsDeterministic(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 100, 100, 100, 100)
 	offered := func(seed uint64) []common.Hash {
-		src, err := NewReplicaFillerSource(rng.reader(-1), signer, 0.5, seed)
+		src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, 0.5, seed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +228,7 @@ func TestReplicaSourceFractionalRatioIsDeterministic(t *testing.T) {
 func TestReplicaSourceMultiplePasses(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 100, 100)
-	src, err := NewReplicaFillerSource(rng.reader(-1), signer, 2.5, 3)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, 2.5, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestReplicaSourceMultiplePasses(t *testing.T) {
 func TestReplicaSourceNeverReoffersAndCounts(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 8)
-	src, err := NewReplicaFillerSource(rng.reader(-1), signer, 1, 1)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestReplicaSourceNeverReoffersAndCounts(t *testing.T) {
 func TestReplicaSourceReaderErrorStops(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 2, 2)
-	src, err := NewReplicaFillerSource(rng.reader(1), signer, 1, 1)
+	src, err := NewReplicaFillerSource(rng.reader(1), signer, FillerControlRatio, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func TestReplicaSourceReaderErrorStops(t *testing.T) {
 func TestReplicaSourceReaderOpenErrorStops(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	reader := func() (<-chan DecodedBlockResult, error) { return nil, errors.New("cannot open") }
-	src, err := NewReplicaFillerSource(reader, signer, 1, 1)
+	src, err := NewReplicaFillerSource(reader, signer, FillerControlRatio, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestReplicaSourceReaderOpenErrorStops(t *testing.T) {
 // another chain cannot be recovered with the source's signer; the run fails.
 func TestReplicaSourceSenderRecoveryFailureStops(t *testing.T) {
 	rng := newReplicaRange(t, types.LatestSignerForChainID(replicaTestChainID), 1)
-	src, err := NewReplicaFillerSource(rng.reader(-1), types.LatestSignerForChainID(big.NewInt(1)), 1, 1)
+	src, err := NewReplicaFillerSource(rng.reader(-1), types.LatestSignerForChainID(big.NewInt(1)), FillerControlRatio, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,24 +349,43 @@ func TestReplicaSourceSenderRecoveryFailureStops(t *testing.T) {
 	}
 }
 
-// TestReplicaSourceRejectsInvalidRatio: negative, NaN, infinite and zero rates
-// are rejected by the constructor; ValidateFillerRatio accepts zero (it means
-// "no source").
-func TestReplicaSourceRejectsInvalidRatio(t *testing.T) {
+// TestReplicaSourceRejectsInvalidP: negative, NaN, infinite and zero values
+// are rejected by the constructor; ValidateFillerP accepts zero (it means "no
+// source"), requires an integer under count control, and rejects an unknown
+// control.
+func TestReplicaSourceRejectsInvalidP(t *testing.T) {
 	signer := types.LatestSignerForChainID(replicaTestChainID)
 	rng := newReplicaRange(t, signer, 1)
 	for _, p := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1), 0} {
-		if _, err := NewReplicaFillerSource(rng.reader(-1), signer, p, 1); err == nil {
+		if _, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, p, 1); err == nil {
 			t.Fatalf("ratio %v accepted", p)
 		}
 	}
-	if err := ValidateFillerRatio(0); err != nil {
+	if err := ValidateFillerP(FillerControlRatio, 0); err != nil {
 		t.Fatalf("zero must validate (it means no source): %v", err)
 	}
-	if err := ValidateFillerRatio(math.Inf(1)); err == nil {
+	if err := ValidateFillerP(FillerControlRatio, math.Inf(1)); err == nil {
 		t.Fatal("+Inf must not validate")
 	}
-	if _, err := NewReplicaFillerSource(nil, signer, 1, 1); err == nil {
+	if err := ValidateFillerP(FillerControlCount, 2.5); err == nil {
+		t.Fatal("a fractional cap must not validate under count control")
+	}
+	if err := ValidateFillerP(FillerControlCount, 3); err != nil {
+		t.Fatalf("an integer cap must validate: %v", err)
+	}
+	if err := ValidateFillerP(FillerControlCount, 1e30); err == nil {
+		t.Fatal("a cap beyond the exact-conversion range must not validate")
+	}
+	if err := ValidateFillerP("bogus", 1); err == nil {
+		t.Fatal("an unknown control must not validate")
+	}
+	if _, err := ParseFillerControl("ratio"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseFillerControl("cap"); err == nil {
+		t.Fatal("unknown control string accepted")
+	}
+	if _, err := NewReplicaFillerSource(nil, signer, FillerControlRatio, 1, 1); err == nil {
 		t.Fatal("nil reader accepted")
 	}
 }
@@ -419,7 +438,7 @@ func TestReplicaSourceFillsBuilder(t *testing.T) {
 			policy := newScriptedPolicy()
 			assembler := &fakeAssembler{signer: signer}
 			builder := NewTxnBatchBuilder(policy, assembler, 8)
-			src, err := NewReplicaFillerSource(rng.reader(-1), signer, tc.ratio, 1)
+			src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlRatio, tc.ratio, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -497,7 +516,7 @@ func TestReplicaSourceReadsLevelDBRange(t *testing.T) {
 		opens++
 		return CreateDecodedBlockChanFromLevelDB(tc, dir, 1, 3, 1)
 	}
-	src, err := NewReplicaFillerSource(reader, signer, 2, 1)
+	src, err := NewReplicaFillerSource(reader, signer, FillerControlRatio, 2, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,5 +539,177 @@ func TestReplicaSourceReadsLevelDBRange(t *testing.T) {
 	stats := src.Stats()
 	if stats.Passes != 2 || stats.Scanned != 10 || stats.Offered != 10 || stats.Placed != 10 {
 		t.Fatalf("stats %+v", stats)
+	}
+}
+
+// TestReplicaSourceCountControl: under count control p caps placed fillers.
+// The source cycles through the range as often as needed (the cap exceeds the
+// range), declines do not consume the cap, exactly p fillers are placed, and
+// the source is then exhausted for good.
+func TestReplicaSourceCountControl(t *testing.T) {
+	signer := types.LatestSignerForChainID(replicaTestChainID)
+	rng := newReplicaRange(t, signer, 2, 1) // 3 txs
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlCount, 5, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placed := 0
+	for i := 0; ; i++ {
+		f, ok := src.Next()
+		if !ok {
+			break
+		}
+		// Decline every other offer; only placements count toward the cap.
+		if i%2 == 0 {
+			src.Placed(f)
+			placed++
+		} else {
+			src.Declined(f)
+		}
+	}
+	if placed != 5 {
+		t.Fatalf("placed %d, want the cap 5", placed)
+	}
+	if !src.Exhausted() || src.Err() != nil {
+		t.Fatalf("exhausted %v err %v, want exhausted at the cap", src.Exhausted(), src.Err())
+	}
+	if _, ok := src.Next(); ok {
+		t.Fatal("Next after the cap handed out a filler")
+	}
+	stats := src.Stats()
+	// 9 offers (5 placed, 4 declined) over a 3-tx range is 3 passes.
+	if stats.Control != FillerControlCount || stats.P != 5 || stats.Offered != 9 || stats.Placed != 5 || stats.Declined != 4 || stats.Passes != 3 || rng.calls != 3 || !stats.Exhausted || stats.StarvedFills != 0 {
+		t.Fatalf("stats %+v (reader calls %d)", stats, rng.calls)
+	}
+}
+
+// TestReplicaSourceCountControlEndsStarvedFill: under count control a fill in
+// which a whole pass places nothing is ended (Next false) without exhausting
+// the source; the next fill gets a fresh pass, and the cap still holds.
+func TestReplicaSourceCountControlEndsStarvedFill(t *testing.T) {
+	signer := types.LatestSignerForChainID(replicaTestChainID)
+	rng := newReplicaRange(t, signer, 3)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlCount, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill 1: decline everything. The pass ends inside the fill with nothing
+	// placed, so Next returns false; the builder would then force-emit.
+	var leftover []Filler
+	for {
+		f, ok := src.Next()
+		if !ok {
+			break
+		}
+		leftover = append(leftover, f)
+	}
+	if len(leftover) != 3 || src.Exhausted() {
+		t.Fatalf("starved fill handed out %d (want the whole pass, 3) exhausted %v", len(leftover), src.Exhausted())
+	}
+	for _, f := range leftover {
+		src.Declined(f)
+	}
+	if got := src.Stats(); got.StarvedFills != 1 || got.Passes != 1 {
+		t.Fatalf("stats after the starved fill %+v", got)
+	}
+	// Fill 2: a fresh pass; place the first two and hit the cap.
+	for i := 0; i < 2; i++ {
+		f, ok := src.Next()
+		if !ok {
+			t.Fatalf("fill 2 pull %d: nothing", i)
+		}
+		src.Placed(f)
+	}
+	if _, ok := src.Next(); ok || !src.Exhausted() {
+		t.Fatal("expected the cap to exhaust the source")
+	}
+	if got := src.Stats(); got.Passes != 2 || got.Placed != 2 || got.Declined != 3 || got.StarvedFills != 1 {
+		t.Fatalf("final stats %+v", got)
+	}
+}
+
+// TestReplicaSourceCountControlFillsBuilder: count control against the
+// builder. The stream feeds A; the cap is 1; the fill skips A' by hash, places
+// B', and the source is exhausted with B' the only filler.
+func TestReplicaSourceCountControlFillsBuilder(t *testing.T) {
+	signer := types.LatestSignerForChainID(replicaTestChainID)
+	rng := newReplicaRange(t, signer, 3)
+	policy := newScriptedPolicy()
+	assembler := &fakeAssembler{signer: signer}
+	builder := NewTxnBatchBuilder(policy, assembler, 8)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlCount, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder.SetFillerSource(src)
+	if _, err := builder.ProcessTx(rng.txs[0], 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	out, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || len(out[0].Packed.Txs) != 2 || out[0].Packed.Txs[1].Candidate.Tx.Hash() != rng.txs[1].Hash() {
+		t.Fatalf("expected [A B'], got %v", out)
+	}
+	if src.Err() != nil || !src.Exhausted() {
+		t.Fatalf("err %v exhausted %v", src.Err(), src.Exhausted())
+	}
+	if got := src.Stats(); got.Placed != 1 || got.Declined != 1 || got.Offered != 2 || got.Passes != 1 || got.StarvedFills != 0 {
+		t.Fatalf("stats %+v", got)
+	}
+}
+
+// TestReplicaSourceCountControlStarvedFillStartingMidPass: the starvation
+// bound fires only when a whole pass has been handed out inside one fill. A
+// fill that starts mid-pass and places nothing is not ended at that pass's
+// end (fewer than a pass's hand-outs since the fill began) but at the end of
+// the next pass, so a barren fill walks at most about two passes.
+func TestReplicaSourceCountControlStarvedFillStartingMidPass(t *testing.T) {
+	signer := types.LatestSignerForChainID(replicaTestChainID)
+	rng := newReplicaRange(t, signer, 3)
+	src, err := NewReplicaFillerSource(rng.reader(-1), signer, FillerControlCount, 10, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fill 1: one hand-out, placed; the fill ends with no leftovers, so no
+	// Declined burst. The pass is at offset 1 of 3.
+	f, ok := src.Next()
+	if !ok {
+		t.Fatal("fill 1: nothing")
+	}
+	src.Placed(f)
+	// Fill 2: decline everything. The current pass ends after 2 more hand-outs
+	// (walk 2 < passOffered 3: no fire), the next pass is handed out whole
+	// (walk 5 >= passOffered 3 at its end: fire).
+	handed := 0
+	var leftover []Filler
+	for {
+		f, ok := src.Next()
+		if !ok {
+			break
+		}
+		handed++
+		leftover = append(leftover, f)
+	}
+	if handed != 5 {
+		t.Fatalf("barren fill handed out %d, want 2 (rest of pass 1) + 3 (all of pass 2)", handed)
+	}
+	for _, f := range leftover {
+		src.Declined(f)
+	}
+	if got := src.Stats(); got.Passes != 2 || got.StarvedFills != 1 || got.Placed != 1 || got.Declined != 5 || src.Exhausted() {
+		t.Fatalf("stats %+v exhausted %v", got, src.Exhausted())
+	}
+}
+
+// TestSummaryFillerPasses: the summary repeats the source's pass count at the
+// top level next to the filler counts.
+func TestSummaryFillerPasses(t *testing.T) {
+	sb := NewSummaryBuilder("test", Constraints{Workers: 1, GasLimit: 1})
+	sb.SetFillerSourceStats(FillerSourceStats{Control: FillerControlCount, P: 5, Passes: 3, Placed: 5})
+	s := sb.Summary()
+	if s.FillerPasses != 3 || s.FillerSource == nil || s.FillerSource.Passes != 3 {
+		t.Fatalf("summary %+v", s)
 	}
 }

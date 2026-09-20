@@ -16,16 +16,20 @@ OUTPUT_DIR="output/"
 # block open on arrival, gas, emitted block/worker/start gas) next to ibp.csv.
 # Opt-in (-t/--txlog) because a full-corpus run produces one row per source tx.
 TXLOG=""
-# FILLER_RATIOS (-l/--filler-ratio, a space-separated list) are passed to pack
-# as -filler-ratio, one full sweep per value: replicas of the run's own input
-# transactions top off force-emitted blocks, this many per stream transaction.
+# FILLER_PS (-l/--filler-p, a space-separated list) are passed to pack as
+# -filler-p, one full sweep per value, under the control selected by
+# FILLER_CONTROL (-m/--filler-control): "ratio" (p = filler supply as a
+# multiple of the stream) or "count" (p = integer cap on placed fillers).
+# Replicas of the run's own input transactions top off force-emitted blocks.
 # Output subdirectory names are unchanged (the re-execution and analysis scripts
-# parse them), so each ratio's sweep goes under its own root,
-# $OUTPUT_DIR/filler-<ratio>/. Empty (the default) runs one sweep without
-# fillers directly under $OUTPUT_DIR.
-FILLER_RATIOS=("0.2" "0.4" "0.6" "0.8" "1.0" "1.2" "1.4" "1.6" "1.8" "2.0")
+# parse them), so each value's sweep goes under its own root,
+# $OUTPUT_DIR/filler-<control>-<p>/. An empty list (-l "") runs one sweep
+# without fillers directly under $OUTPUT_DIR. The default list is a ratio
+# sweep; pass integers with -m count.
+FILLER_PS=("0.2" "0.4" "0.6" "0.8" "1.0" "1.2" "1.4" "1.6" "1.8" "2.0")
+FILLER_CONTROL="ratio"
 
-OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:l:ft --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,filler-ratio:,force,profile,txlog -- "$@")
+OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:l:m:ft --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,filler-p:,filler-control:,force,profile,txlog -- "$@")
 eval set -- "$OPTIONS"
 while true; do
   case "$1" in
@@ -40,7 +44,8 @@ while true; do
     --output|-o)    OUTPUT_DIR="$2";    shift 2 ;;
     --force|-f)     FORCE=true;         shift;;
     --txlog|-t)     TXLOG=true;         shift;;
-    --filler-ratio|-l) FILLER_RATIO_ARG="$2"; shift 2 ;;
+    --filler-p|-l)  FILLER_P_ARG="$2"; FILLER_P_SET=true; shift 2 ;;
+    --filler-control|-m) FILLER_CONTROL="$2"; shift 2 ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -64,13 +69,28 @@ if [[ -n "$BATCH_ARG" ]]; then
     read -ra BATCH_SIZES <<< "$BATCH_ARG"
 fi
 
-if [[ -n "$FILLER_RATIO_ARG" ]]; then
-    read -ra FILLER_RATIOS <<< "$FILLER_RATIO_ARG"
+if [[ -n "$FILLER_P_SET" ]]; then
+    read -ra FILLER_PS <<< "$FILLER_P_ARG"
 fi
-# One sweep per ratio; the empty string is the sweep without fillers.
-SWEEP_RATIOS=("${FILLER_RATIOS[@]}")
-if [[ ${#SWEEP_RATIOS[@]} -eq 0 ]]; then
-    SWEEP_RATIOS=("")
+# Refuse what pack would refuse per run, before any snapshot copy: an unknown
+# control, or non-integer values under count control (the default list is a
+# ratio sweep).
+case "$FILLER_CONTROL" in
+  ratio|count) ;;
+  *) echo "Error: --filler-control must be ratio or count, got '$FILLER_CONTROL'"; exit 1 ;;
+esac
+if [[ "$FILLER_CONTROL" == count ]]; then
+  for P in "${FILLER_PS[@]}"; do
+    if [[ ! "$P" =~ ^[0-9]+$ ]]; then
+      echo "Error: --filler-control count needs integer --filler-p values (the default list is a ratio sweep), got '$P'"
+      exit 1
+    fi
+  done
+fi
+# One sweep per p; the empty string is the sweep without fillers.
+SWEEP_PS=("${FILLER_PS[@]}")
+if [[ ${#SWEEP_PS[@]} -eq 0 ]]; then
+    SWEEP_PS=("")
 fi
 
 if [[ -n $FORCE ]]; then
@@ -107,12 +127,12 @@ block_subdir() {
 }
 
 # Running parallel configs
-for FILLER_RATIO in "${SWEEP_RATIOS[@]}"; do
+for FILLER_P in "${SWEEP_PS[@]}"; do
   SWEEP_ROOT="$OUTPUT_DIR"
   FILLER_ARGS=()
-  if [[ -n "$FILLER_RATIO" ]]; then
-    SWEEP_ROOT="$OUTPUT_DIR/filler-$FILLER_RATIO"
-    FILLER_ARGS=(-filler-ratio "$FILLER_RATIO")
+  if [[ -n "$FILLER_P" ]]; then
+    SWEEP_ROOT="$OUTPUT_DIR/filler-$FILLER_CONTROL-$FILLER_P"
+    FILLER_ARGS=(-filler-control "$FILLER_CONTROL" -filler-p "$FILLER_P")
   fi
 for POLICY in "${POLICIES[@]}"; do
   for WORKER_COUNT in "${WORKERS[@]}"; do

@@ -99,27 +99,45 @@ never filled, and fillers never enter the pending queue, the capture, or the tx
 log. A block sealed during a fill is still `Forced`. See
 `doc/done/filler_injection_design.md`.
 
-`pack -filler-ratio <p>` (`repack.sh -l/--filler-ratio "<p> <p> ..."`, one
-full sweep per value, each under `<output>/filler-<p>/`; use plain decimals
-such as `0.5 1 2`, since the value names the directory) attaches the one
-source there is, `ReplicaFillerSource` (`replica_filler_source.go`,
-`doc/done/filler_generation_design.md`): replicas of the run's own input
-transactions, read from the same block directory, in whole passes over the
-range while a whole unit of `p` remains and a last pass thinned to the
-fraction, so the source can supply about `p` fillers per stream transaction. It is a forward
-cursor that never re-offers: a declined replica is dropped. `p` caps the
-supply; how much is used depends on the free room in forced blocks, and at
-the configurations with many forced blocks a small `p` runs dry before the
-range ends (see the design doc's "Supply and demand"). `-filler-seed` seeds
-the draws a fractional `p` makes. `-filler-ratio` cannot be combined with
-`-candidate-dump`. With no source (the default, `p = 0`), emitted blocks and
-every existing output are unchanged.
+`pack -filler-p <p>` (`repack.sh -l/--filler-p "<p> <p> ..."`, one full sweep
+per value, each under `<output>/filler-<control>-<p>/`; use plain decimals or
+integers, since the value names the directory; the script's default list is a
+ratio sweep) attaches the one source there is, `ReplicaFillerSource`
+(`replica_filler_source.go`, `doc/done/filler_generation_design.md`):
+replicas of the run's own input transactions, read from the same block
+directory as a forward cursor that never re-offers (a declined replica is
+dropped). What `p` limits is chosen by `-filler-control`
+(`repack.sh -m/--filler-control`):
 
-`summary.json` carries `packed_filler_tx_count`, `packed_filler_gas` (scheduler
-gas, like `packed_total_gas`) and `average_stream_utilization`, plus, when a
+- `ratio` (default): `p` is the filler supply as a multiple of the stream,
+  offered in whole passes over the range while a whole unit of `p` remains
+  and a last pass thinned to the fraction (`-filler-seed` seeds those draws).
+  Declined fillers consume supply, so at configurations with many forced
+  blocks the supply runs dry before the range ends and the run is
+  front-loaded (see the design doc's "Supply and demand").
+- `count`: `p` is an integer cap on placed fillers (the seed is unused). The
+  range is cycled as often as needed and declines do not consume the cap, so
+  the run places exactly `p` fillers unless the forced blocks cannot take
+  that many. A fill in which a whole pass is handed out with nothing placed
+  is ended, so a policy that declines everything cannot spin the source. The
+  script refuses non-integer values under this control up front.
+
+`-filler-p` cannot be combined with `-candidate-dump`. With no source (the
+default, `p = 0`), emitted blocks and every existing output are unchanged.
+
+`summary.json` reports IBP both by transaction count (`average_ibp`,
+`aggregate_ibp`, `total_longest_chain`, `max_longest_chain`) and weighted by
+scheduler gas (`average_ibp_gas`, `aggregate_ibp_gas`,
+`total_longest_gas_chain`, `max_longest_gas_chain`; the per-block `ibp_gas`
+column of `ibp.csv`, averaged and aggregated the same way). It also carries
+`packed_filler_tx_count`, `packed_filler_gas` (scheduler
+gas, like `packed_total_gas`), `packed_filler_gas_used` and
+`packed_total_gas_used` (receipt gas: the fillers' and all emitted blocks',
+so their ratio is the fillers' share of executed gas), `filler_passes` and
+`average_stream_utilization`, plus, when a
 source was attached, a `filler_source` object with the source's own counters
-(ratio, seed, passes, scanned, offered, placed, declined, max_walk, exhausted,
-exhausted_at_source_height); `ibp.csv`
+(control, p, seed, passes, scanned, offered, placed, declined, max_walk,
+starved_fills, exhausted, exhausted_at_source_height); `ibp.csv`
 carries `filler_tx_count`, `filler_gas` and `stream_utilization`, appended last.
 The existing figures keep describing whole blocks, fillers included. Stream
 utilization removes the fillers' gas from each block's numerator and equals the

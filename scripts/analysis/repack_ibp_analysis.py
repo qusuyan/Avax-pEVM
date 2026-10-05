@@ -70,9 +70,11 @@ plt.rcParams['axes.spines.top'] = False
 plt.rcParams['axes.spines.right'] = False
 
 # The gas-weighted IBP column. `forced` is loaded too so --voluntary-only can keep
-# only blocks the packer emitted voluntarily (forced=0); tx_count is retained for
-# reference in the loaded frames.
+# only blocks the packer emitted voluntarily (forced=0); tx_count and total_gas feed
+# the printed left-out fractions under --voluntary-only.
 IBP_COLUMN = "ibp_gas"
+# Per-block columns summed for the --voluntary-only left-out report: (column, label).
+LEFT_OUT_COLUMNS = (("tx_count", "txns"), ("total_gas", "gas"))
 
 # ``<policy>-<workers>-ibp``. The policy may itself contain digits/hyphens (e.g.
 # ``cw-fill21k``); the trailing ``-<workers>-ibp`` is matched non-greedily off the end.
@@ -273,7 +275,8 @@ def load_ibp_files(
             continue
         workers = int(match.group("workers"))
         frame = pd.read_csv(
-            path, usecols=lambda c: c in {"block_index", "tx_count", "forced", IBP_COLUMN}
+            path,
+            usecols=lambda c: c in {"block_index", "tx_count", "total_gas", "forced", IBP_COLUMN},
         )
         if IBP_COLUMN not in frame.columns:
             raise ValueError(f"{path} is missing the '{IBP_COLUMN}' column")
@@ -302,7 +305,7 @@ def fig_policy_legend(
 ) -> None:
     """Standalone legend-only strip shared by the IBP figures (which carry no
     in-plot policy legend to save space): one marked-line entry per packing
-    policy present, plus the dotted '# workers' reference line of the
+    policy present, plus the dashed 'Workers' reference line of the
     mean-IBP-vs-workers figure."""
     handles = []
     for i, policy in enumerate(by_policy):
@@ -310,21 +313,44 @@ def fig_policy_legend(
         handles.append(Line2D([], [], color=color, marker=marker, label=policy_label(policy)))
     handles.append(Line2D([], [], color="#888888", linestyle="--", label="Workers"))
     fig = plt.figure(figsize=(2.5, 0.1))
-    # loc="lower right" + bbox_to_anchor pins the legend's lower-RIGHT corner to
-    # the anchor, so the strip sits flush with the figure's right edge (x=1)
-    # regardless of how wide the legend renders. borderaxespad=0 keeps the pin
-    # exact: the default pad would nudge the legend up-and-left, clipping its
-    # top (only the legend's own padding may overflow the figure bounds).
+    # loc="lower center" + bbox_to_anchor pins the legend's lower-center to the
+    # anchor. borderaxespad=0 keeps the pin exact: the default pad would nudge
+    # the legend up, clipping its top (only the legend's own padding may
+    # overflow the figure bounds).
     fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.53, -0.6),
                ncol=len(handles), handletextpad=0.2, handlelength=1.1, columnspacing=0.8, borderaxespad=0)
     _save(fig, out_dir, "ibp-policy-legend", fmt)
 
 
+def column_totals(
+    by_policy: dict[str, dict[int, pd.DataFrame]]
+) -> dict[str, dict[int, dict[str, int]]]:
+    """policy -> {workers -> {column -> sum over every block in the frame}} for
+    each column in LEFT_OUT_COLUMNS."""
+    return {
+        policy: {
+            w: {col: int(frame[col].sum()) for col, _ in LEFT_OUT_COLUMNS}
+            for w, frame in by_workers.items()
+        }
+        for policy, by_workers in by_policy.items()
+    }
+
+
+def left_out_fraction(included: int, total: int) -> float:
+    """Share of `total` not in `included`; NaN when there is no total."""
+    return 1 - included / total if total else float("nan")
+
+
 def fig_mean_ibp_vs_workers(
-    by_policy: dict[str, dict[int, pd.DataFrame]], out_dir: Path, fmt: str
+    by_policy: dict[str, dict[int, pd.DataFrame]],
+    out_dir: Path,
+    fmt: str,
 ) -> None:
-    """Mean IBP (gas-weighted) vs worker count, one line per packing policy."""
-    fig, ax = plt.subplots(figsize=(2.5, 1.0))
+    """Mean IBP (gas-weighted) vs worker count, one line per packing policy, with
+    the dashed y = x reference (IBP equal to the worker count)."""
+    fig, ax = plt.subplots(figsize=(1.875, 1.0))
+    all_workers = sorted({w for wk in by_policy.values() for w in wk})
+
     for i, policy in enumerate(by_policy):
         by_workers = by_policy[policy]
         workers = sorted(by_workers)
@@ -332,16 +358,15 @@ def fig_mean_ibp_vs_workers(
         color, marker = policy_style(policy, i)
         ax.plot(workers, means, color=color, marker=marker, label=policy_label(policy))
 
-    all_workers = sorted({w for wk in by_policy.values() for w in wk})
     # Reference line y = x (IBP equal to the worker count), as in
     # repack_sweep_analysis.py: IBP above it is parallelism the workers cannot
     # exploit; below it the workers are underutilized.
     ax.plot(all_workers, all_workers, color="#888888", linestyle="--", label="# workers")
-    ax.set_xticks(all_workers)
+    ax.set_xticks([1, 4, 8, 12, 16])
     ax.set_xlabel("Workers", labelpad=0)
     ax.set_ylabel("IBP", labelpad=0)
     ax.set_ylim(bottom=0)
-    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     _save(fig, out_dir, "ibp-gas-vs-workers", fmt)
 
 
@@ -462,6 +487,20 @@ def main() -> int:
         )
         if filtered:
             make_plots(filtered, sub, args.format, args.workers)
+            # Report what the forced-block filter drops: tx_count and total_gas
+            # of the filtered set against the sums over every loaded block.
+            totals = column_totals(by_policy)
+            labels = "/".join(label for _, label in LEFT_OUT_COLUMNS)
+            print(f"Voluntary-only left-out fraction ({labels}) per policy per worker count:")
+            for policy in filtered:
+                fracs = "  ".join(
+                    f"{w}w=" + "/".join(
+                        f"{left_out_fraction(int(frame[col].sum()), totals[policy][w][col]):.3f}"
+                        for col, _ in LEFT_OUT_COLUMNS
+                    )
+                    for w, frame in sorted(filtered[policy].items())
+                )
+                print(f"  {policy} ({policy_label(policy)}): {fracs}")
 
     print(f"Wrote 3 IBP plots to {output_dir}")
     print("Mean IBP per policy per worker count:")

@@ -146,9 +146,9 @@ BREAKDOWN_WORKER_COUNTS = [4, 8, 12, 16]
 BREAKDOWN_GROUP_LABELS = {
     "sequential-validate": "OCC",
     "block-stm": "RapidLane",
-    "deterministic": "Det-OCC",
-    "deterministic-block-stm": "Det-BlockSTM",
-    "deterministic-prebuilt": "Det-Prebuilt",
+    "deterministic": "Rota-OCC",
+    "deterministic-block-stm": "Rota-BlockSTM",
+    "deterministic-prebuilt": "Rota-Prebuilt",
 }
 # (column, label); "scheduler" and "idle" are appended at render time. Order is
 # bottom-to-top stacking order.

@@ -70,6 +70,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
 
 # -- matplotlib style ------------
 
@@ -385,41 +386,44 @@ def _ibp_worker_refline(ax, sweep):
 
 
 def draw_txns_per_sec(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(2.5, 1))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     _line(ax, plotted)
     ax.set_xlabel(sweep["xlabel"], labelpad=0)
     ax.set_ylabel("Tput (ktps)", labelpad=0)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
-    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
 
 def draw_mgas_per_sec(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(4.5, 2.3))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
+    # Source values are Mgas/s (x10^6); divide by 100 so the axis reads x10^8.
+    plotted = [(e, pk, xs, [y / 100.0 for y in ys], label) for e, pk, xs, ys, label in plotted]
     _line(ax, plotted)
-    ax.set_xlabel(sweep["xlabel"])
-    ax.set_ylabel(ylabel)
+    ax.set_xlabel(sweep["xlabel"], labelpad=0)
+    ax.set_ylabel("Gas/s ($\\times10^8$)", labelpad=0.5)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
-    ax.legend(fontsize=7)
-    fig.tight_layout()
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
 
 def draw_reexec(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(2.5, 1))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     _line(ax, plotted)
+    formatter = ticker.FuncFormatter(lambda v, _: f"{v:.0f}k" if v > 0 else "0")
+    ax.yaxis.set_major_formatter(formatter)
     ax.set_xlabel(sweep["xlabel"], labelpad=0)
-    ax.set_ylabel("Count (×10³)", labelpad=0)
+    ax.set_ylabel("Count", labelpad=0)
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
     ax.set_ylim(bottom=0)
-    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
@@ -501,7 +505,7 @@ def draw_ibp_avg(plotted, sweep, ylabel, out_path):
 
 
 def draw_ibp_gas_avg(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(2.5, 1))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     _line(ax, plotted, styles=PACKING_STYLE)
     _ibp_worker_refline(ax, sweep)
     ax.set_xlabel(sweep["xlabel"], labelpad=0)
@@ -509,10 +513,10 @@ def draw_ibp_gas_avg(plotted, sweep, ylabel, out_path):
     if sweep["axis"] == "workers":
         ax.set_xticks(sweep["xvals"])
         ax.set_ylim(bottom=0)  # gas-weighted IBP runs higher than the unweighted one
-        plt.subplots_adjust(left=0.12, right=0.99, top=0.99, bottom=0.27)
+        plt.subplots_adjust(left=0.15, right=0.99, top=0.99, bottom=0.27)
     else:
         ax.set_yscale("log")
-        plt.subplots_adjust(left=0.15, right=0.99, top=0.99, bottom=0.27)
+        plt.subplots_adjust(left=0.18, right=0.99, top=0.99, bottom=0.27)
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
 

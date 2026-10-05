@@ -8,7 +8,9 @@ this script derives and emits:
   * Per-block latency and throughput summaries (CSV + CDF plots, both
     per-executor panels and a cross-executor overlay at max workers).
   * Aggregate throughput and speedup vs. worker-count line plots, with serial
-    drawn as a horizontal reference (Figure 8 in the paper).
+    drawn as a horizontal reference (Figure 8 in the paper). Throughput is
+    reported both in transactions/s and, when the IBP metadata (--ibp-dir)
+    supplies each repacked block's ``total_gas``, in gas/s.
   * Reexecution statistics: mean per-block reexecution count vs. worker-count
     line plot, CDF of the per-block reexecution count, and CDF of the ratio
     (reexecution_time / reexecution_first_execution_time) which quantifies the
@@ -38,6 +40,7 @@ matplotlib.use("Agg")
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+import matplotlib.ticker as ticker
 
 # Figure style aligned with scripts/analysis/repack_overhead_analysis.py so the
 # macrobench figures match the overhead figures (compact, frameless legend, thin
@@ -120,9 +123,9 @@ EXECUTOR_LABELS = {
     "serial": "Serial",
     "sequential-validate": "OCC",
     "block-stm": "RapidLane",
-    "deterministic": "Det-OCC",
-    "deterministic-block-stm": "Det-BlockSTM",
-    "deterministic-prebuilt": "Det-Prebuilt",
+    "deterministic": "Rota-OCC",
+    "deterministic-block-stm": "Rota-BlockSTM",
+    "deterministic-prebuilt": "Rota-Prebuilt",
 }
 # Per-executor colors and markers. Each executor renders in ONE fixed
 # (color, marker) in every figure it appears in, matching executor_style() in
@@ -236,9 +239,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Directory containing the IBP (in-block-parallelism) metadata CSVs. "
-        "Consulted by --voluntary-only to look up each block's `forced` flag; "
-        "runs whose IBP file has no `forced` column are treated as "
-        "all-voluntary, with a note (default: <directory>/../ibp).",
+        "Supplies each repacked block's `total_gas` (for the gas/s throughput "
+        "figure) and, under --voluntary-only, its `forced` flag; runs whose IBP "
+        "file has no `forced` column are treated as all-voluntary, with a note. "
+        "If the directory or a run's IBP file is missing, the gas/s figure is "
+        "skipped (an error only under --voluntary-only) "
+        "(default: <directory>/../ibp).",
     )
     parser.add_argument(
         "--voluntary-only",
@@ -316,19 +322,24 @@ def ibp_path_for(file_stem: str, workers: int, ibp_dir: Path) -> Path:
     return ibp_dir / f"{ibp_layout_for_stem(file_stem)}-{workers}-ibp.csv"
 
 
-def load_ibp_forced(path: Path) -> np.ndarray | None:
-    """The `forced` column of an IBP metadata file as a float array indexed by
-    block_index (blocks are logged one-per-row in execution order, from 0), or
-    None if the file carries no `forced` column."""
-    meta = pd.read_csv(path, usecols=lambda c: c in {"block_index", "forced"})
-    if "forced" not in meta.columns:
-        return None
+def load_ibp_metadata(path: Path) -> pd.DataFrame:
+    """The per-block `total_gas` and (if present) `forced` columns of an IBP
+    metadata file, one row per block in block_index order (blocks are logged
+    one-per-row in execution order, from 0), so row position == block_index."""
+    meta = pd.read_csv(
+        path, usecols=lambda c: c in {"block_index", "forced", "total_gas"}
+    )
     if "block_index" in meta.columns:
         meta = meta.sort_values("block_index")
-    return meta["forced"].to_numpy(dtype="float64")
+    return meta.reset_index(drop=True)
 
 
-def read_benchmark(path: Path, warmup_rows: int, ibp_dir: Path | None = None) -> pd.DataFrame:
+def read_benchmark(
+    path: Path,
+    warmup_rows: int,
+    ibp_dir: Path | None = None,
+    require_ibp: bool = False,
+) -> pd.DataFrame:
     wanted = set(LATENCY_COLUMNS) | set(OPTIONAL_COLUMNS)
     frame = pd.read_csv(path, usecols=lambda c: c in wanted)
     missing = sorted(set(LATENCY_COLUMNS) - set(frame.columns))
@@ -358,22 +369,46 @@ def read_benchmark(path: Path, warmup_rows: int, ibp_dir: Path | None = None) ->
     frame["txn_state"] = metadata["txn_state"]
     frame["workers"] = metadata["workers"]
 
-    # Join the IBP `forced` flag by block_index so blocks can be split into
-    # voluntarily-emitted (forced=0) vs forced-out (forced=1). Only attempted
-    # when an IBP directory is supplied (i.e. under --voluntary-only); left NaN
-    # otherwise so the default analysis is unchanged.
-    if ibp_dir is None:
-        frame["forced"] = np.nan
-        frame["voluntary"] = np.nan
-    else:
-        ibp_path = ibp_path_for(path.stem, int(metadata["workers"]), ibp_dir)
-        if not ibp_path.is_file():
+    # Join the IBP metadata by block_index: `total_gas` (each repacked block's
+    # gas, for gas/s throughput) and the `forced` flag so blocks can be split
+    # into voluntarily-emitted (forced=0) vs forced-out (forced=1). The join is
+    # attempted whenever an IBP directory is supplied; a missing IBP file is an
+    # error only when `require_ibp` (i.e. under --voluntary-only), otherwise the
+    # gas column is left NaN (and the gas/s figure skipped) with a note.
+    frame["gas"] = np.nan
+    frame["forced"] = np.nan
+    frame["voluntary"] = np.nan
+    ibp_path = (
+        None if ibp_dir is None
+        else ibp_path_for(path.stem, int(metadata["workers"]), ibp_dir)
+    )
+    if ibp_path is not None and not ibp_path.is_file():
+        if require_ibp:
             raise FileNotFoundError(
                 f"IBP metadata for {path.name} not found at {ibp_path}; "
                 "needed to resolve voluntarily-emitted blocks"
             )
-        forced = load_ibp_forced(ibp_path)
-        if forced is None:
+        print(
+            f"Note: IBP metadata for {path.name} not found at {ibp_path}; "
+            "per-block gas (gas/s throughput) unavailable for this run."
+        )
+        ibp_path = None
+    if ibp_path is not None:
+        meta = load_ibp_metadata(ibp_path)
+        idx = frame["ibp_block_index"].to_numpy()
+        if idx.max(initial=-1) >= len(meta):
+            raise ValueError(
+                f"{path.name} has block_index up to {int(idx.max())} but "
+                f"{ibp_path.name} only has {len(meta)} rows"
+            )
+        if "total_gas" in meta.columns:
+            frame["gas"] = meta["total_gas"].to_numpy(dtype="float64")[idx]
+        else:
+            print(
+                f"Note: {ibp_path.name} has no 'total_gas' column; per-block "
+                f"gas (gas/s throughput) unavailable for {path.name}."
+            )
+        if "forced" not in meta.columns:
             # No `forced` column (older sequential-fill IBP files don't
             # instrument forced emission): treat every block as voluntary.
             print(
@@ -383,22 +418,18 @@ def read_benchmark(path: Path, warmup_rows: int, ibp_dir: Path | None = None) ->
             frame["forced"] = 0.0
             frame["voluntary"] = True
         else:
-            idx = frame["ibp_block_index"].to_numpy()
-            if idx.max(initial=-1) >= len(forced):
-                raise ValueError(
-                    f"{path.name} has block_index up to {int(idx.max())} but "
-                    f"{ibp_path.name} only has {len(forced)} rows"
-                )
-            frame["forced"] = forced[idx]
+            frame["forced"] = meta["forced"].to_numpy(dtype="float64")[idx]
             frame["voluntary"] = frame["forced"] == 0
 
-    # Per-block latency (ns) and throughput (transactions per second).
+    # Per-block latency (ns) and throughput (transactions per second, and gas
+    # per second where the IBP join supplied the block's gas).
     frame["block_latency_ns"] = (
         frame["exec_time_ns"] + frame["validation_time_ns"] + frame["commit_time_ns"]
     )
     frame["block_latency_ms"] = frame["block_latency_ns"] / 1_000_000
     latency_s = frame["block_latency_ns"] / 1_000_000_000
     frame["throughput_tps"] = frame["txns"] / latency_s.where(latency_s > 0)
+    frame["throughput_gps"] = frame["gas"] / latency_s.where(latency_s > 0)
 
     # Reexecution ratio: only defined where there was at least one
     # reexecution (else reexecution_first_execution_time_ns is 0 and would
@@ -413,9 +444,12 @@ def read_benchmark(path: Path, warmup_rows: int, ibp_dir: Path | None = None) ->
 
 
 def load_benchmarks(
-    files: list[Path], warmup_rows: int, ibp_dir: Path | None = None
+    files: list[Path],
+    warmup_rows: int,
+    ibp_dir: Path | None = None,
+    require_ibp: bool = False,
 ) -> pd.DataFrame:
-    frames = [read_benchmark(path, warmup_rows, ibp_dir) for path in files]
+    frames = [read_benchmark(path, warmup_rows, ibp_dir, require_ibp) for path in files]
     all_runs = pd.concat(frames, ignore_index=True)
 
     # Drop the small tail blocks left at each 1000-block batch boundary for
@@ -479,6 +513,13 @@ def build_summary(all_runs: pd.DataFrame) -> pd.DataFrame:
     summary = summary.merge(
         (all_runs.groupby(["executor", "workers", "txn_state", "file"])["txns"].sum() / total_latency_s)
         .rename("tps_aggregate")
+        .reset_index(),
+        on=["executor", "workers", "txn_state", "file"],
+    )
+    # Same in gas/s (NaN for runs without IBP gas metadata).
+    summary = summary.merge(
+        (all_runs.groupby(["executor", "workers", "txn_state", "file"])["gas"].sum(min_count=1) / total_latency_s)
+        .rename("gps_aggregate")
         .reset_index(),
         on=["executor", "workers", "txn_state", "file"],
     )
@@ -683,6 +724,18 @@ def aggregate_tps(group: pd.DataFrame) -> float:
     return float(group["txns"].sum()) / float(total_ns) * 1e9
 
 
+def aggregate_gps(group: pd.DataFrame) -> float:
+    """sum(gas) / sum(block_latency_ns) * 1e9 over the rows in ``group``
+    (gas per second), or NaN if no row carries IBP gas metadata. Rows without
+    gas are excluded from both numerator and denominator so the ratio stays
+    consistent."""
+    with_gas = group.loc[group["gas"].notna()]
+    total_ns = with_gas["block_latency_ns"].sum()
+    if with_gas.empty or total_ns <= 0:
+        return float("nan")
+    return float(with_gas["gas"].sum()) / float(total_ns) * 1e9
+
+
 def fig_block_latency_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     """Single-panel cross-executor CDF of per-block latency at each executor's max
     worker count; serial overlaid as the baseline."""
@@ -755,9 +808,9 @@ def fig_executor_legend(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None
     if (all_runs["executor"] == "serial").any():
         handles.append(Line2D([], [], color=EXECUTOR_COLORS["serial"], linestyle="--",
                               label="Serial"))
-    fig = plt.figure(figsize=(5.0, 0.1))
-    fig.legend(handles=handles,  loc="lower center", bbox_to_anchor=(0.53, -0.6), ncol=len(handles), 
-               handletextpad=0.2, handlelength=1.1, columnspacing=0.8, borderaxespad=0)
+    fig = plt.figure(figsize=(4.2, 0.11))
+    fig.legend(handles=handles,  loc="lower center", bbox_to_anchor=(0.50, -0.38), ncol=len(handles), 
+               handletextpad=0.2, handlelength=0.9, columnspacing=0.3, borderaxespad=0)
     _save(fig, out_dir, "executor-legend", fmt)
 
 
@@ -768,7 +821,7 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     if parallel.empty:
         return
     serial_value = serial_aggregate_tps(all_runs)
-    fig, ax = plt.subplots(figsize=(2.5, 1))
+    fig, ax = plt.subplots(figsize=(1.875, 1))
     for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
         xs, ys = [], []
@@ -789,8 +842,45 @@ def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     ax.set_ylabel("Tput (ktps)", labelpad=0.5)
     ax.set_ylim(bottom=0)
     # ax.legend()
-    plt.subplots_adjust(left=0.13, right=0.99, top=0.99, bottom=0.27)
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     _save(fig, out_dir, "throughput-vs-workers", fmt)
+
+
+def fig_gas_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """One line per parallel engine: aggregate gas throughput (Mgas/s) vs worker
+    count; serial as a horizontal dashed reference. Same layout as
+    fig_throughput_vs_workers. Per-block gas comes from the IBP metadata
+    (`total_gas`); skipped if no run carries it."""
+    if all_runs["gas"].isna().all():
+        print("gas-throughput-vs-workers: no IBP gas metadata joined; skipping")
+        return
+    parallel = all_runs.loc[all_runs["executor"] != "serial"]
+    if parallel.empty:
+        return
+    serial_value = serial_aggregate_gps(all_runs)
+    fig, ax = plt.subplots(figsize=(1.875, 1))
+    for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
+        subset = parallel.loc[parallel["executor"] == executor]
+        xs, ys = [], []
+        for wv, group in subset.groupby("workers", sort=True):
+            gps = aggregate_gps(group)
+            if np.isfinite(gps):
+                xs.append(int(wv))
+                ys.append(gps / 1e8)
+        if xs:
+            ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
+                    marker=EXECUTOR_MARKERS.get(executor, "o"),
+                    label=EXECUTOR_LABELS.get(executor, executor))
+    if serial_value is not None and np.isfinite(serial_value):
+        ax.axhline(serial_value / 1e8, color=EXECUTOR_COLORS["serial"], linestyle="--",
+                   label="Serial")
+    ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel('Gas/s ($\\times10^8$)', labelpad=0.5)
+    ax.set_ylim(bottom=0)
+    # Wider left margin than the tps figure: three-digit Mgas/s ticks.
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
+    _save(fig, out_dir, "gas-throughput-vs-workers", fmt)
 
 
 def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
@@ -800,7 +890,7 @@ def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
     parallel = all_runs.loc[all_runs["executor"] != "serial"]
     if parallel.empty or parallel["reexecutes"].dropna().empty:
         return
-    fig, ax = plt.subplots(figsize=(2.5, 1.0))
+    fig, ax = plt.subplots(figsize=(1.875, 1.0))
     for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
         subset = parallel.loc[parallel["executor"] == executor]
         xs, ys = [], []
@@ -815,9 +905,11 @@ def fig_reexecutes_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -
                     label=EXECUTOR_LABELS.get(executor, executor))
     ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
     ax.set_xlabel("Workers", labelpad=0)
-    ax.set_ylabel("Count (×10³)", labelpad=0.5)
+    ax.set_ylabel("Count", labelpad=0.5)
+    formatter = ticker.FuncFormatter(lambda v, _: f"{v:.0f}k" if v > 0 else "0")
+    ax.yaxis.set_major_formatter(formatter)
     ax.set_ylim(bottom=0)
-    plt.subplots_adjust(left=0.1, right=0.99, top=0.99, bottom=0.27)
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
     _save(fig, out_dir, "reexecutes-vs-workers", fmt)
 
 
@@ -938,13 +1030,21 @@ def serial_aggregate_tps(all_runs: pd.DataFrame) -> float | None:
     return tps if np.isfinite(tps) else None
 
 
+def serial_aggregate_gps(all_runs: pd.DataFrame) -> float | None:
+    serial = all_runs.loc[all_runs["executor"] == "serial"]
+    if serial.empty:
+        return None
+    gps = aggregate_gps(serial)
+    return gps if np.isfinite(gps) else None
+
+
 def print_summary(summary: pd.DataFrame) -> None:
     pd.set_option("display.max_columns", None)
     pd.set_option("display.width", 200)
     columns = [
         "executor", "workers", "blocks", "txns_total",
         "latency_ms_mean", "latency_ms_p50", "latency_ms_p95", "latency_ms_p99",
-        "tps_mean", "tps_p50", "tps_p95", "tps_p99", "tps_aggregate",
+        "tps_mean", "tps_p50", "tps_p95", "tps_p99", "tps_aggregate", "gps_aggregate",
     ]
     print(summary.loc[:, [c for c in columns if c in summary.columns]].to_string(index=False))
 
@@ -977,6 +1077,7 @@ def make_plots(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     # fig_block_throughput_cdf_cross(all_runs, out_dir, fmt)
     fig_executor_legend(all_runs, out_dir, fmt)
     fig_throughput_vs_workers(all_runs, out_dir, fmt)
+    fig_gas_throughput_vs_workers(all_runs, out_dir, fmt)
     # fig_speedup_vs_workers(all_runs, out_dir, fmt)
     fig_reexecutes_vs_workers(all_runs, out_dir, fmt)
     # fig_reexecutes_cdf(all_runs, out_dir, fmt)
@@ -993,10 +1094,23 @@ def main() -> int:
             f"no files matched pattern {args.pattern!r} in directory {args.directory}"
         )
 
+    # The IBP metadata join supplies per-block gas (gas/s figure) and, under
+    # --voluntary-only, the `forced` flag. Without --voluntary-only a missing
+    # IBP directory just disables the gas/s figure.
+    ibp_dir = args.ibp_dir
+    if not ibp_dir.is_dir():
+        if args.voluntary_only:
+            raise FileNotFoundError(f"IBP directory does not exist: {ibp_dir}")
+        print(
+            f"Note: IBP directory {ibp_dir} not found; per-block gas (gas/s "
+            "throughput figure) unavailable. Pass --ibp-dir to enable it."
+        )
+        ibp_dir = None
     all_runs = load_benchmarks(
         files,
         warmup_rows=args.warmup_rows,
-        ibp_dir=args.ibp_dir if args.voluntary_only else None,
+        ibp_dir=ibp_dir,
+        require_ibp=args.voluntary_only,
     )
     summary = build_summary(all_runs)
     serial_tps = serial_aggregate_tps(all_runs)

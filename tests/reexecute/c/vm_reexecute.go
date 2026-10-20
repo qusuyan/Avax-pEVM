@@ -162,6 +162,18 @@ var (
 			"parallel-execution-type": "deterministic-block-stm",
 			"parallel-txn-state-type": "delta"
 		}`,
+		// Informed: BlockSTM's block state scheduled from the per-block
+		// dependency DAG the repack builder stores next to the block
+		// (pack -emit-dag); each tx runs once after its DAG predecessors,
+		// no validation. Needs a DAG for every replayed block. Delta txn
+		// state only: the builder records the DAG with it, and under the
+		// base txn state balance credits become read-modify-writes the DAG
+		// does not order (assumed, not checked). See
+		// doc/informed_executor_todo.md.
+		"parallel-informed-delta": `{
+			"parallel-execution-type": "informed",
+			"parallel-txn-state-type": "delta"
+		}`,
 	}
 
 	configNameArg  string
@@ -570,6 +582,17 @@ func (e *vmExecutor) executeSequence(ctx context.Context, blkChan <-chan reexecu
 				return fmt.Errorf("decode schedule at height %d: %w", blkResult.Height, err)
 			}
 			blockexecutor.SetCurrentSchedule(schedule)
+		}
+		// Likewise for the per-block dependency DAG (pack -emit-dag) the
+		// informed executor factory pops via takeCurrentDependencyDAG; a
+		// no-op for every other executor, and a missing DAG under the
+		// informed executor errors out at the factory naming the height.
+		if blkResult.DAGBytes != nil {
+			dag, err := reexecute.DecodeDependencyDAG(blkResult.DAGBytes)
+			if err != nil {
+				return fmt.Errorf("decode dependency DAG at height %d: %w", blkResult.Height, err)
+			}
+			blockexecutor.SetCurrentDependencyDAG(dag)
 		}
 		if err := e.execute(ctx, blkResult.BlockBytes); err != nil {
 			return err

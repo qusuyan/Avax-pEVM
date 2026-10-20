@@ -94,6 +94,7 @@ WORKER_COUNTS = [1, 2, 4, 6, 8, 10, 12, 14, 16]
 EXECUTORS = [
     "sequential-validate",
     "block-stm",
+    "informed",
     "deterministic",
     "deterministic-block-stm",
     "deterministic-prebuilt",
@@ -102,6 +103,7 @@ EXECUTOR_LABELS = {
     "serial": "Serial",
     "sequential-validate": "OCC",
     "block-stm": "RapidLane",
+    "informed": "Informed",
     "deterministic": "Det-OCC",
     "deterministic-block-stm": "Det-BlockSTM",
     "deterministic-prebuilt": "Det-Prebuilt",
@@ -110,6 +112,7 @@ EXECUTOR_COLORS = {
     "serial": "#444444",
     "sequential-validate": "#1f77b4",
     "block-stm": "#2ca02c",
+    "informed": "#8c564b",
     "deterministic": "#ff7f0e",
     "deterministic-prebuilt": "#d62728",
     "deterministic-block-stm": "#9467bd",
@@ -124,6 +127,7 @@ EXECUTOR_MARKER = {
     "deterministic": "D",
     "deterministic-prebuilt": "v",
     "deterministic-block-stm": "X",
+    "informed": "P",
 }
 
 # Worker-time breakdown is only meaningful for the executors whose logs carry the
@@ -134,6 +138,7 @@ EXECUTOR_MARKER = {
 BREAKDOWN_EXECUTORS = [
     "sequential-validate",
     "block-stm",
+    "informed",
     "deterministic",
     "deterministic-block-stm",
     "deterministic-prebuilt",
@@ -146,6 +151,7 @@ BREAKDOWN_WORKER_COUNTS = [4, 8, 12, 16]
 BREAKDOWN_GROUP_LABELS = {
     "sequential-validate": "OCC",
     "block-stm": "RapidLane",
+    "informed": "Informed",
     "deterministic": "Rota-OCC",
     "deterministic-block-stm": "Rota-BlockSTM",
     "deterministic-prebuilt": "Rota-Prebuilt",

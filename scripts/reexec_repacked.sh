@@ -9,6 +9,7 @@ TEST_CONFIGS=(
   "firewood+parallel-sequential-validate-delta"
   "firewood+parallel-block-stm-delta"
   "firewood+parallel-deterministic-block-stm-delta"
+  "firewood+parallel-informed-delta"
   "firewood+parallel-deterministic-delta"
   "firewood+parallel-deterministic-prebuilt-delta"
 )
@@ -18,7 +19,9 @@ OUTPUT_DIR="output/performance/"
 # block_subdir_for_config selects the repacked-block subdirectory for a config
 # and worker count: the prebuilt-schedule and deterministic-delta executors
 # replay the cross-worker repacked blocks, every other config replays the
-# sequential-fill blocks.
+# sequential-fill blocks. The informed executor replays the same
+# sequential-fill blocks as block-stm, but needs them packed with
+# `repack.sh -g` (pack -emit-dag) so every block carries its dependency DAG.
 block_subdir_for_config() {
   local config="$1"
   local workers="$2"

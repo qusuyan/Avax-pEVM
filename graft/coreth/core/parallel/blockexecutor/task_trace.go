@@ -52,7 +52,7 @@ type TaskTrace struct {
 	Reads       uint64 // recorded read-set size validated (Validate, det-block-stm only)
 	StartNs     int64  // task body start, relative to block execution start
 	EndNs       int64  // task body end, relative to block execution start
-	WaitNs      int64  // scheduler wait (spin) that preceded this task on this worker
+	WaitNs      int64  // scheduler wait that preceded this task on this worker (a spin for the deterministic executors, a blocking wait for informed)
 	Flag        string // TaskTraceFlag*
 
 	// Execute-only workload features (populated by the det-block-stm executor

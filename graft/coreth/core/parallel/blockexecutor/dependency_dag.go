@@ -6,6 +6,7 @@ package blockexecutor
 import (
 	"fmt"
 	"math"
+	"sort"
 )
 
 // DependencyDAG is the read-after-write dependency graph of one block's
@@ -18,11 +19,11 @@ import (
 // carry no edge: a transaction only ever reads the highest-index version
 // below its own, so none of them constrains execution order.
 //
-// The graph is produced by the repack block builder (tests/repack/dag.go)
-// from the read/write sets it records while speculatively executing each
-// transaction, stored next to the block (tests/reexecute/dag.go) and consumed
-// by the informed executor, which only hands out tx b once every tx in
-// Preds[b] has finished executing.
+// The graph is produced by BuildDependencyDAG from recorded access sets: the
+// repack block builder (tests/repack/dag.go) records them while speculatively
+// executing each transaction and stores the graph next to the block
+// (tests/reexecute/dag.go); the informed executor consumes it, handing out
+// tx b only once every tx in Preds[b] has finished executing.
 //
 // The graph can still contain transitive edges (b depends on a directly and
 // through another predecessor); they do not change the longest path or the
@@ -122,4 +123,78 @@ func (d *DependencyDAG) LongestPath() int {
 		longest = max(longest, depth[b])
 	}
 	return longest
+}
+
+// TxAccessSets is one transaction's recorded state accesses, each keyed by
+// an opaque string that identifies a state object (the producer decides the
+// encoding; identical keys mean the same object). Writes holds absolute
+// writes (sets, nonce, code, storage, lifecycle); DeltaWrites holds
+// commutative balance deltas, which fold on top of the last absolute value.
+type TxAccessSets struct {
+	Reads       map[string]struct{}
+	Writes      map[string]struct{}
+	DeltaWrites map[string]struct{}
+}
+
+// BuildDependencyDAG derives the dependency graph of a block from its
+// transactions' access sets, in block order (node b is txs[b]).
+//
+// For each key in txs[b].Reads, b gets an edge from the last transaction
+// before it whose Writes holds the key and from every transaction after that
+// one whose DeltaWrites holds it (or all delta writers, with no absolute
+// write before b). Earlier absolute writers get no edge: the MVCC block
+// state resolves b's read to the highest index below b, so only the last
+// absolute writer and the deltas after it are read. Write-after-read and
+// write-after-write pairs get no edge either, and a transaction never
+// depends on itself. A key in both Writes and DeltaWrites of one
+// transaction counts as an absolute write.
+//
+// Precondition: every writer a reader depends on precedes it in txs. A
+// writer at a higher index than a reader of the same key is
+// indistinguishable from a legitimate write-after-read, so it cannot be
+// detected here; that edge would silently be missing.
+func BuildDependencyDAG(txs []TxAccessSets) (*DependencyDAG, error) {
+	if uint64(len(txs)) > math.MaxUint32 {
+		return nil, fmt.Errorf("block has %d transactions, exceeds uint32 index space", len(txs))
+	}
+	preds := make([][]uint32, len(txs))
+	// writers[k] lists, in increasing order, the transactions a reader of k
+	// depends on: the last absolute writer of k so far, if any, followed by
+	// the delta writers after it. An absolute write resets the list.
+	writers := make(map[string][]uint32)
+	// marked[a] == b+1 iff a is already a predecessor of the b being
+	// processed, so a writer of several keys b reads is added once.
+	marked := make([]uint32, len(txs))
+	for i := range txs {
+		b := uint32(i)
+		tx := &txs[i]
+		var bPreds []uint32
+		for k := range tx.Reads {
+			for _, a := range writers[k] {
+				if marked[a] == b+1 {
+					continue
+				}
+				marked[a] = b + 1
+				bPreds = append(bPreds, a)
+			}
+		}
+		if len(bPreds) > 0 {
+			sort.Slice(bPreds, func(x, y int) bool { return bPreds[x] < bPreds[y] })
+			preds[i] = bPreds
+		}
+		for k := range tx.Writes {
+			writers[k] = []uint32{b}
+		}
+		for k := range tx.DeltaWrites {
+			if _, absolute := tx.Writes[k]; absolute {
+				continue // b already listed as the last absolute writer
+			}
+			writers[k] = append(writers[k], b)
+		}
+	}
+	dag := &DependencyDAG{Preds: preds}
+	if err := dag.Validate(); err != nil {
+		return nil, fmt.Errorf("built dependency DAG is malformed: %w", err)
+	}
+	return dag, nil
 }

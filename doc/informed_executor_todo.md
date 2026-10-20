@@ -170,15 +170,15 @@ dependency information up front; it does nothing useful without it.
 
 ### 2.1 Plumbing
 
-- [ ] DAG handoff, mirroring the schedule: `SetCurrentDependencyDAG(*DependencyDAG)`
+- [x] DAG handoff, mirroring the schedule: `SetCurrentDependencyDAG(*DependencyDAG)`
   / `takeCurrentDependencyDAG()` (atomic pointer swap) in
   `blockexecutor/informed_executor.go`. Missing DAG -> strict error naming
   the block (same choice as prebuilt).
-- [ ] Files: `informed_executor.go` (executor + handoff),
+- [x] Files: `informed_executor.go` (executor + handoff),
   `informed_scheduler.go` (ready queue / in-degree bookkeeping),
   `informed_factory.go`, tests alongside. `ExecutorTypeInformed` constant +
   one additive `FactoryByType` case in `executor.go`.
-- [ ] Block state: reuse `statedb_block_stm_block_state.go` as-is (txIndex-
+- [x] Block state: reuse `statedb_block_stm_block_state.go` as-is (txIndex-
   keyed MVCC, reads resolve the highest published writer `< b`). With an
   exact DAG and no re-execution, no estimate markers are ever written, so
   the estimate/abort paths are simply never taken. Runtime builder method
@@ -186,57 +186,62 @@ dependency information up front; it does nothing useful without it.
   file in `parallel/` (same pattern as
   `blockexecutor_runtime_deterministic_block_stm.go`), if the existing
   BlockSTM builder method cannot be reused directly.
-- [ ] `vm_reexecute.go`: presets `parallel-informed-{base,delta}`; install the
+- [x] `vm_reexecute.go`: preset `parallel-informed-delta` only (the DAG is
+  recorded with `DeltaTxnState`; under `BaseTxnState` balance credits are
+  read-modify-writes the DAG does not order; assumed, not checked); install the
   DAG from `blkResult.DAGBytes` before `e.execute`, like the schedule.
-- [ ] `scripts/reexec_repacked.sh`: add the executor case.
-- [ ] Analysis scripts (`reexec_repack_analysis.py`,
+- [x] `scripts/reexec_repacked.sh`: add the executor case.
+- [x] Analysis scripts (`reexec_repack_analysis.py`,
   `repack_overhead_analysis.py`): register in EXECUTORS / order / labels /
   colors / markers (label e.g. "Informed").
 
 ### 2.2 Scheduler
 
-- [ ] Parse: `dag.ValidateForBlock(txCount)`. Build `succs [][]uint32` and
+- [x] Parse: `dag.ValidateForBlock(txCount)`. Build `succs [][]uint32` and
   `pending []atomic.Int32` (= in-degree).
-- [ ] Ready queue: txs with `pending == 0`, lowest tx index first (mutex +
-  min-heap is fine for a first cut; measure before doing anything fancier).
-  Later option: priority by critical-path length, computed by one reverse
-  pass over the DAG at parse time.
-- [ ] Worker loop:
-  1. pop the lowest ready tx `b` (wait on a condvar when the queue is empty
-     and the block is not done);
+- [x] Ready queue: a buffered channel of capacity `txCount` (each tx is
+  sent exactly once, so sends never block); `finish` sends the released
+  successors and the finish that completes the block closes it so idle
+  workers exit; stop/cancel are `select` cases, no spinning. Order among
+  ready txs is release order: with an exact DAG no two ready txs conflict,
+  so it is immaterial (user decision 2026-10-20, replacing the mutex +
+  min-heap). Later option: priority by critical-path length.
+- [x] Worker loop:
+  1. receive a ready tx `b` (blocks while none is ready and the block is
+     not done);
   2. execute `b` once against the MVCC state (snapshot = reads `< b`);
   3. publish writes (as BlockSTM does at execution time);
   4. mark `b` executed; for each `s` in `succs[b]`, decrement `pending[s]`,
      push `s` when it hits 0; bump the done counter.
   This is exactly "only assign a task when every incoming edge comes from a
   finished tx".
-- [ ] Termination: done when the executed counter reaches `txCount`. No
+- [x] Termination: done when the executed counter reaches `txCount`. No
   cursors, no validation phase.
-- [ ] Errors: a tx execution error is stored per tx and surfaced in tx order
+- [x] Errors: a tx execution error is stored per tx and surfaced in tx order
   at finalization (BlockSTM convention); other workers drain and stop.
 
 ### 2.3 Finalization
 
-- [ ] Follow BlockSTM: fold MVCC histories at `WriteBack`, build receipts in
+- [x] Follow BlockSTM: fold MVCC histories at `WriteBack`, build receipts in
   tx order, check block gas at the end, surface `exec.Err` in tx order.
-- [ ] Gas admission: none (shared pool only for the block limit check), like
+- [x] Gas admission: none (shared pool only for the block limit check), like
   BlockSTM.
-- [ ] Correctness backstop is external: insertion already validates state and
+- [x] Correctness backstop is external: insertion already validates state and
   receipt roots against the serial headers, so an inexact DAG shows up as a
   root mismatch, not as silent divergence. Expose a counter of
   "ready-queue stalls" (worker found nothing ready) for the benchmark.
 
 ### 2.4 Tests
 
-- [ ] Unit: scheduler on synthetic DAGs (chain, fan-out, fan-in, diamond,
+- [x] Unit: scheduler on synthetic DAGs (chain, fan-out, fan-in, diamond,
   empty, dense diamond) with a task-trace hook (like `task_trace.go`)
   asserting no tx starts before all its preds finish, and that every tx runs
   exactly once.
-- [ ] Parity: add `"informed"` to `TestParallelExecutorsMatchSequentialEndToEnd`
+- [x] Parity: add `"informed"` to `TestParallelExecutorsMatchSequentialEndToEnd`
   (`coreth/core/state_processor_test.go`). Needs a DAG source there: compute
   it from a sequential pre-run of the block with a read/write-set-recording
   txn state (reuse the oracle helper from 1.5).
-- [ ] Malformed DAG (forward edge, wrong length, missing DAG) rejected at
+- [x] Malformed DAG (forward edge, wrong length, missing DAG) rejected at
   parse with a clear error.
 - [ ] End-to-end: pack a small range with `-emit-dag`, reexecute with
   `parallel-informed-delta`, compare state roots with sequential.

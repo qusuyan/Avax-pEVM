@@ -645,6 +645,11 @@ func TestParallelExecutorsMatchSequentialEndToEnd(t *testing.T) {
 		// Cross-checks: the pre-existing parallel executors over the same blocks.
 		{"block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
 		{"sequential-validate/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 4}},
+		// Informed executor over an oracle DAG computed per block from a
+		// sequential pre-run (informed_executor_e2e_test.go); no validation,
+		// so the roots only match if the DAG orders every real conflict.
+		{"informed/delta/workers=1", vm.Config{ParallelExecutionType: informedExecutorFactory(config, reference, blocks), ParallelExecutionWorkers: 1}},
+		{"informed/delta/workers=4", vm.Config{ParallelExecutionType: informedExecutorFactory(config, reference, blocks), ParallelExecutionWorkers: 4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// InsertChain re-executes every block through Process with this
@@ -672,4 +677,19 @@ func TestParallelExecutorsMatchSequentialEndToEnd(t *testing.T) {
 			}
 		})
 	}
+
+	// The informed executor's DAG plumbing fails loudly: no DAG installed,
+	// or one that does not describe the block, rejects the block at the
+	// factory with the height-independent DependencyDAGError text.
+	t.Run("informed/no-dag", func(t *testing.T) {
+		blockexecutor.SetCurrentDependencyDAG(nil)
+		requireInsertFailsWith(t, gspec, engine, blocks,
+			vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewInformedExecutorFactory), ParallelExecutionWorkers: 4},
+			"no dependency DAG installed")
+	})
+	t.Run("informed/wrong-size-dag", func(t *testing.T) {
+		requireInsertFailsWith(t, gspec, engine, blocks,
+			vm.Config{ParallelExecutionType: fixedDAGExecutorFactory(&blockexecutor.DependencyDAG{Preds: [][]uint32{nil}}), ParallelExecutionWorkers: 4},
+			"dependency DAG has 1 transactions, block has")
+	})
 }

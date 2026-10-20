@@ -32,6 +32,10 @@ type EmittedBlock struct {
 	Packed   *PackedBlock
 	Schedule *blockexecutor.Schedule
 	Block    *types.Block
+	// DependencyDAG is the block's read-after-write dependency graph over
+	// Packed.Txs (BuildDependencyDAG), present only when the builder was asked
+	// for it (SetEmitDependencyDAG); nil otherwise.
+	DependencyDAG *blockexecutor.DependencyDAG
 	// Forced is false when the policy itself emitted this block during candidate
 	// processing (PushCandidate — the block filled up: a "natural" emission), and
 	// true when the builder force-sealed the open block via ForceEmitCurrent at a
@@ -62,6 +66,16 @@ type TxnBatchAssembler interface {
 	CurrentBlockHeight() uint64
 	EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error)
 	Close() error
+}
+
+// DependencyDAGAssembler is an optional TxnBatchAssembler extension for
+// assemblers that persist the block's dependency DAG next to the block. When
+// the builder was asked to emit DAGs (SetEmitDependencyDAG) and the assembler
+// implements it, the builder calls EmitCurrentWithDAG instead of EmitCurrent;
+// an assembler without it still gets EmitCurrent, and the DAG is only
+// reported on EmittedBlock. The chain-backed packedBlockBuilder implements it.
+type DependencyDAGAssembler interface {
+	EmitCurrentWithDAG(packed *PackedBlock, schedule *blockexecutor.Schedule, dag *blockexecutor.DependencyDAG) (*types.Block, error)
 }
 
 // TxnBatchBuilder packs an incoming transaction stream into emitted blocks.
@@ -126,6 +140,19 @@ type TxnBatchBuilder struct {
 	openBlockHashes map[common.Hash]struct{}
 	// fill counts what the current fillFromSource call did, for its log line.
 	fill fillStats
+	// emitDependencyDAG, when set (SetEmitDependencyDAG), makes emitPackedBlock
+	// build each emitted block's dependency DAG from the packed transactions'
+	// access sets, report it on EmittedBlock and hand it to the assembler
+	// (DependencyDAGAssembler) for storage. Off by default: a run that is not
+	// replayed under the informed executor pays nothing and its outputs are
+	// unchanged.
+	emitDependencyDAG bool
+}
+
+// SetEmitDependencyDAG turns per-block dependency DAG emission on or off
+// (pack -emit-dag). See TxnBatchBuilder.emitDependencyDAG.
+func (b *TxnBatchBuilder) SetEmitDependencyDAG(enabled bool) {
+	b.emitDependencyDAG = enabled
 }
 
 // SetCapture attaches a capture writer that records the candidate stream as it
@@ -335,6 +362,12 @@ func (b *packedBlockBuilder) CommitCandidate(candidate Candidate) error {
 // EmitCurrent finalizes, commits, and optionally writes the current repacked
 // block and matching schedule.
 func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock, schedule *blockexecutor.Schedule) (*types.Block, error) {
+	return b.EmitCurrentWithDAG(packed, schedule, nil)
+}
+
+// EmitCurrentWithDAG is EmitCurrent that also writes the block's dependency
+// DAG, when one is given, next to the block and schedule (DependencyDAGAssembler).
+func (b *packedBlockBuilder) EmitCurrentWithDAG(packed *PackedBlock, schedule *blockexecutor.Schedule, dag *blockexecutor.DependencyDAG) (*types.Block, error) {
 	if b == nil {
 		return nil, fmt.Errorf("nil packed block builder")
 	}
@@ -362,7 +395,7 @@ func (b *packedBlockBuilder) EmitCurrent(packed *PackedBlock, schedule *blockexe
 		return nil, fmt.Errorf("accept block %d into source chain: %w", block.NumberU64(), err)
 	}
 	if b.blockWriter != nil {
-		if err := b.blockWriter.WriteBlock(block, schedule); err != nil {
+		if err := b.blockWriter.WriteBlock(block, schedule, dag); err != nil {
 			return nil, fmt.Errorf("write block %d: %w", block.NumberU64(), err)
 		}
 	}
@@ -547,7 +580,24 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 	}
 	// PackedBlock.LongestChain is set by the policy as it packs (cross-worker
 	// reuses its priorWriteV bookkeeping; sequential_fill uses a small tracker).
-	block, err := b.builder.EmitCurrent(packed, schedule)
+	// The dependency DAG, when asked for, is built here from the same access
+	// sets over the final packed order, so every policy gets one.
+	var (
+		dag   *blockexecutor.DependencyDAG
+		block *types.Block
+		err   error
+	)
+	if b.emitDependencyDAG {
+		dag, err = BuildDependencyDAG(packed.Txs)
+		if err != nil {
+			return nil, fmt.Errorf("build dependency DAG for block %d: %w", b.builder.CurrentBlockHeight(), err)
+		}
+	}
+	if dagAssembler, ok := b.builder.(DependencyDAGAssembler); ok && dag != nil {
+		block, err = dagAssembler.EmitCurrentWithDAG(packed, schedule, dag)
+	} else {
+		block, err = b.builder.EmitCurrent(packed, schedule)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -570,10 +620,11 @@ func (b *TxnBatchBuilder) emitPackedBlock(packed *PackedBlock, schedule *blockex
 		}
 	}
 	return &EmittedBlock{
-		Packed:   packed,
-		Schedule: schedule,
-		Block:    block,
-		Forced:   forced,
+		Packed:        packed,
+		Schedule:      schedule,
+		Block:         block,
+		DependencyDAG: dag,
+		Forced:        forced,
 	}, nil
 }
 

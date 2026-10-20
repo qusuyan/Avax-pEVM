@@ -28,8 +28,13 @@ TXLOG=""
 # sweep; pass integers with -m count.
 FILLER_PS=("0.2" "0.4" "0.6" "0.8" "1.0" "1.2" "1.4" "1.6" "1.8" "2.0")
 FILLER_CONTROL="ratio"
+# EMIT_DAG=true passes -emit-dag to pack: each emitted block's dependency DAG is
+# stored next to it (for the informed executor) and its figures are added to
+# summary.json and ibp.csv. Opt-in (-g/--emit-dag); off, the outputs are
+# unchanged.
+EMIT_DAG=""
 
-OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:l:m:ft --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,filler-p:,filler-control:,force,profile,txlog -- "$@")
+OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:l:m:ftg --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,filler-p:,filler-control:,force,profile,txlog,emit-dag -- "$@")
 eval set -- "$OPTIONS"
 while true; do
   case "$1" in
@@ -44,6 +49,7 @@ while true; do
     --output|-o)    OUTPUT_DIR="$2";    shift 2 ;;
     --force|-f)     FORCE=true;         shift;;
     --txlog|-t)     TXLOG=true;         shift;;
+    --emit-dag|-g)  EMIT_DAG=true;      shift;;
     --filler-p|-l)  FILLER_P_ARG="$2"; FILLER_P_SET=true; shift 2 ;;
     --filler-control|-m) FILLER_CONTROL="$2"; shift 2 ;;
     --) shift; break ;;
@@ -160,6 +166,10 @@ for POLICY in "${POLICIES[@]}"; do
       if [[ -n $TXLOG ]]; then
         TXLOG_ARGS=(-txlog-file "$OUTPUT_SUBDIR/txlog.csv")
       fi
+      DAG_ARGS=()
+      if [[ -n $EMIT_DAG ]]; then
+        DAG_ARGS=(-emit-dag)
+      fi
 
       go run ./tests/repack/pack \
           -block-dir $BLOCK_DIR \
@@ -174,6 +184,7 @@ for POLICY in "${POLICIES[@]}"; do
           -summary-file $OUTPUT_SUBDIR/summary.json \
           -ibp-file $OUTPUT_SUBDIR/ibp.csv \
           "${TXLOG_ARGS[@]}" \
+          "${DAG_ARGS[@]}" \
           "${FILLER_ARGS[@]}"
 
     done

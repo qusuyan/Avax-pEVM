@@ -40,6 +40,7 @@ var (
 	fillerControlArg string
 	fillerPArg       float64
 	fillerSeedArg    uint64
+	emitDAGArg       bool
 )
 
 func init() {
@@ -61,6 +62,7 @@ func init() {
 	flag.StringVar(&fillerControlArg, "filler-control", "ratio", "What -filler-p limits: ratio (the filler supply as a multiple of the stream: whole passes over the range while a whole unit of p remains and a last pass thinned to the fraction; declined fillers consume supply) or count (a cap on placed fillers: the range is cycled as often as needed; declines do not consume the cap).")
 	flag.Float64Var(&fillerPArg, "filler-p", 0, "Filler parameter p, read per -filler-control; replicas of the run's own input transactions are offered to force-emitted blocks (0 = no fillers; count control needs an integer). Cannot be combined with -candidate-dump.")
 	flag.Uint64Var(&fillerSeedArg, "filler-seed", 1, "Seed for the filler source's draws (only fractional p under ratio control draws).")
+	flag.BoolVar(&emitDAGArg, "emit-dag", false, "Also derive each emitted block's read-after-write dependency DAG from the packed transactions' access sets, store it next to the block in -repacked-block-dir (for the informed executor), and add its figures to the summary and ibp.csv. Off by default: without it every output is unchanged.")
 	flag.Parse()
 }
 
@@ -172,6 +174,7 @@ func main() {
 		r.NoError(txnBatchBuilder.Close())
 	}()
 	r.NoError(txnBatchBuilder.SetEmissionMode(emissionMode))
+	txnBatchBuilder.SetEmitDependencyDAG(emitDAGArg)
 
 	// The filler source walks the same block range as the stream below, from
 	// its own read-only opens of the block directory, one per pass. The source
@@ -209,10 +212,13 @@ func main() {
 	r.NoError(err)
 
 	summaryBuilder := repack.NewSummaryBuilder(policy.Name(), constraints)
+	if emitDAGArg {
+		summaryBuilder.EnableDependencyDAG()
+	}
 	// Stream per-block IBP records out as blocks are emitted, rather than
 	// buffering the whole distribution and writing it at the end.
 	if ibpFileArg != "" {
-		ibpWriter, err := repack.NewIBPCSVWriter(ibpFileArg)
+		ibpWriter, err := repack.NewIBPCSVWriterWithOptions(ibpFileArg, repack.IBPCSVOptions{DependencyDAG: emitDAGArg})
 		r.NoError(err)
 		defer func() { r.NoError(ibpWriter.Close()) }()
 		summaryBuilder.SetIBPWriter(ibpWriter)
@@ -242,13 +248,13 @@ func main() {
 			emittedBlocks, err := txnBatchBuilder.ProcessTx(tx, block.NumberU64(), i)
 			r.NoError(err)
 			for _, emitted := range emittedBlocks {
-				r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
+				r.NoError(summaryBuilder.ObserveEmittedBlockWithDAG(*emitted.Packed, emitted.Block, emitted.Forced, emitted.DependencyDAG))
 			}
 		}
 		emittedBlocks, err := txnBatchBuilder.EndTxnBatch(result.Height)
 		r.NoError(err)
 		for _, emitted := range emittedBlocks {
-			r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
+			r.NoError(summaryBuilder.ObserveEmittedBlockWithDAG(*emitted.Packed, emitted.Block, emitted.Forced, emitted.DependencyDAG))
 		}
 		if fillerSource != nil {
 			r.NoError(fillerSource.Err())
@@ -259,7 +265,7 @@ func main() {
 	emittedBlocks, err := txnBatchBuilder.Finish()
 	r.NoError(err)
 	for _, emitted := range emittedBlocks {
-		r.NoError(summaryBuilder.ObserveEmittedBlock(*emitted.Packed, emitted.Block, emitted.Forced))
+		r.NoError(summaryBuilder.ObserveEmittedBlockWithDAG(*emitted.Packed, emitted.Block, emitted.Forced, emitted.DependencyDAG))
 	}
 	if fillerSource != nil {
 		r.NoError(fillerSource.Err())

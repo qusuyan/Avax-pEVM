@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	"github.com/ava-labs/libevm/core/types"
 )
 
@@ -78,6 +79,38 @@ type Summary struct {
 	// present only when a source was attached; PackedFillerTxCount equals its
 	// Placed.
 	FillerSource *FillerSourceStats `json:"filler_source,omitempty"`
+	// DependencyDAG aggregates the per-block dependency DAGs
+	// (EmittedBlock.DependencyDAG), present only when the run asked for them
+	// (pack -emit-dag): its presence records that the flag was on, so a replay
+	// that finds no DAG keys can tell a run without the flag from a bug.
+	DependencyDAG *DependencyDAGSummary `json:"dependency_dag,omitempty"`
+}
+
+// DependencyDAGSummary aggregates the read-after-write dependency DAGs of the
+// emitted blocks (blockexecutor.DependencyDAG, built by BuildDependencyDAG).
+// TotalEdges measures the storage the informed executor's input costs, and
+// the longest path is the critical path it cannot shorten. The DAG follows the
+// same last-writer rule as the policies' LongestChain, so TotalLongestPath
+// equals Summary.TotalLongestChain for cross-worker blocks. sequential_fill
+// and very_bad ignore commutative delta writers in their chains, so for them
+// the DAG's path is never smaller and exceeds the chain only when a read's
+// deltas since the last absolute write sit deeper than that writer.
+type DependencyDAGSummary struct {
+	// Blocks counts the emitted blocks that carried a DAG (every block, once
+	// the flag is on).
+	Blocks int `json:"blocks"`
+	// TotalEdges sums the per-block edge counts; AverageEdgesPerTx is
+	// TotalEdges over the transactions of the blocks that carried a DAG.
+	TotalEdges        int     `json:"total_edges"`
+	AverageEdgesPerTx float64 `json:"average_edges_per_tx"`
+	// MaxInDegree is the most predecessors any one transaction has.
+	MaxInDegree int `json:"max_in_degree"`
+	// TotalLongestPath sums the per-block longest paths (the DAG counterpart
+	// of TotalLongestChain); MaxLongestPath is the worst single block.
+	TotalLongestPath int `json:"total_longest_path"`
+	MaxLongestPath   int `json:"max_longest_path"`
+	// txCount is the transaction count behind AverageEdgesPerTx.
+	txCount int
 }
 
 // IBPRecord is one emitted block's intra-block-parallelism datapoint. The slice
@@ -123,6 +156,12 @@ type IBPRecord struct {
 	FillerTxCount     int     `json:"filler_tx_count"`
 	FillerGas         uint64  `json:"filler_gas"`
 	StreamUtilization float64 `json:"stream_utilization"`
+	// DAGEdges, DAGMaxInDegree and DAGLongestPath describe the block's dependency
+	// DAG (see DependencyDAGSummary); all zero when the run did not emit DAGs,
+	// in which case ibp.csv does not carry the columns either.
+	DAGEdges       int `json:"dag_edges"`
+	DAGMaxInDegree int `json:"dag_max_in_degree"`
+	DAGLongestPath int `json:"dag_longest_path"`
 }
 
 // TxLogRecord is one emitted transaction's placement datapoint, written to
@@ -213,6 +252,14 @@ func (b *SummaryBuilder) ObserveSourceBlock(blockTxCount int, blockGasUsed uint6
 // not the emitted block header's gas limit (which is set by Coreth's ACP-176
 // rule and would otherwise dominate the denominator).
 func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Block, forced bool) error {
+	return b.ObserveEmittedBlockWithDAG(packed, block, forced, nil)
+}
+
+// ObserveEmittedBlockWithDAG is ObserveEmittedBlock for a block that carries
+// its dependency DAG (EmittedBlock.DependencyDAG): the DAG's edge count, max
+// in-degree and longest path go into Summary.DependencyDAG and the block's IBP
+// record. A nil dag records nothing extra.
+func (b *SummaryBuilder) ObserveEmittedBlockWithDAG(packed PackedBlock, block *types.Block, forced bool, dag *blockexecutor.DependencyDAG) error {
 	var packedGasUsed uint64
 	var packedTimeNanos int64
 	var (
@@ -302,6 +349,19 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 	if block != nil {
 		b.summary.PackedTotalGasUsed += block.GasUsed()
 	}
+	var dagEdges, dagMaxInDegree, dagLongestPath int
+	if dag != nil {
+		dagEdges = dag.EdgeCount()
+		dagMaxInDegree = dag.MaxInDegree()
+		dagLongestPath = dag.LongestPath()
+		d := b.dependencyDAG()
+		d.Blocks++
+		d.txCount += dag.TxCount()
+		d.TotalEdges += dagEdges
+		d.MaxInDegree = max(d.MaxInDegree, dagMaxInDegree)
+		d.TotalLongestPath += dagLongestPath
+		d.MaxLongestPath = max(d.MaxLongestPath, dagLongestPath)
+	}
 
 	// Stream this block's per-transaction placements out as it is emitted.
 	if b.txLog != nil {
@@ -350,9 +410,26 @@ func (b *SummaryBuilder) ObserveEmittedBlock(packed PackedBlock, block *types.Bl
 			FillerTxCount:     fillerTxCount,
 			FillerGas:         fillerSchedulerGas,
 			StreamUtilization: streamUtilization,
+			DAGEdges:          dagEdges,
+			DAGMaxInDegree:    dagMaxInDegree,
+			DAGLongestPath:    dagLongestPath,
 		})
 	}
 	return nil
+}
+
+// EnableDependencyDAG records that the run emits dependency DAGs, so
+// Summary.DependencyDAG is present even if no block carries one. Blocks
+// observed with a DAG enable it on their own.
+func (b *SummaryBuilder) EnableDependencyDAG() {
+	b.dependencyDAG()
+}
+
+func (b *SummaryBuilder) dependencyDAG() *DependencyDAGSummary {
+	if b.summary.DependencyDAG == nil {
+		b.summary.DependencyDAG = &DependencyDAGSummary{}
+	}
+	return b.summary.DependencyDAG
 }
 
 // Summary returns the finalized aggregate metrics collected so far.
@@ -371,6 +448,14 @@ func (b *SummaryBuilder) Summary() Summary {
 	if summary.TotalLongestGasChain > 0 {
 		summary.AggregateIBPGas = float64(summary.PackedTotalGas) / float64(summary.TotalLongestGasChain)
 	}
+	if d := summary.DependencyDAG; d != nil {
+		// Copy so the running totals in the builder stay untouched.
+		out := *d
+		if out.txCount > 0 {
+			out.AverageEdgesPerTx = float64(out.TotalEdges) / float64(out.txCount)
+		}
+		summary.DependencyDAG = &out
+	}
 	return summary
 }
 
@@ -380,31 +465,51 @@ func (b *SummaryBuilder) Summary() Summary {
 type IBPCSVWriter struct {
 	f *os.File
 	w *csv.Writer
+	// dag adds the dependency DAG columns (IBPCSVOptions.DependencyDAG).
+	dag bool
+}
+
+// IBPCSVOptions selects optional ibp.csv columns. Optional columns are
+// appended after the fixed ones and only when asked for, so a run without the
+// feature writes the same file as before.
+type IBPCSVOptions struct {
+	// DependencyDAG appends dag_edges, dag_max_in_degree and dag_longest_path
+	// (IBPRecord.DAGEdges and friends) for runs that emit dependency DAGs.
+	DependencyDAG bool
 }
 
 // NewIBPCSVWriter creates the file and writes the header. Close it when done.
 func NewIBPCSVWriter(path string) (*IBPCSVWriter, error) {
+	return NewIBPCSVWriterWithOptions(path, IBPCSVOptions{})
+}
+
+// NewIBPCSVWriterWithOptions is NewIBPCSVWriter with optional columns.
+func NewIBPCSVWriterWithOptions(path string, opts IBPCSVOptions) (*IBPCSVWriter, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("create ibp csv %q: %w", path, err)
 	}
 	w := csv.NewWriter(f)
-	if err := w.Write([]string{
+	header := []string{
 		"block_index", "height", "tx_count", "longest_chain", "ibp",
 		"total_gas", "longest_gas_chain", "ibp_gas",
 		"total_time_ns", "longest_time_chain", "ibp_time", "utilization", "forced",
 		// Appended last: every consumer reads columns by name.
 		"filler_tx_count", "filler_gas", "stream_utilization",
-	}); err != nil {
+	}
+	if opts.DependencyDAG {
+		header = append(header, "dag_edges", "dag_max_in_degree", "dag_longest_path")
+	}
+	if err := w.Write(header); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write ibp csv header: %w", err)
 	}
-	return &IBPCSVWriter{f: f, w: w}, nil
+	return &IBPCSVWriter{f: f, w: w, dag: opts.DependencyDAG}, nil
 }
 
 // Write appends one block's record. It buffers via csv.Writer; Close flushes.
 func (c *IBPCSVWriter) Write(r IBPRecord) error {
-	return c.w.Write([]string{
+	row := []string{
 		strconv.Itoa(r.Index),
 		strconv.FormatUint(r.Height, 10),
 		strconv.Itoa(r.TxCount),
@@ -421,7 +526,15 @@ func (c *IBPCSVWriter) Write(r IBPRecord) error {
 		strconv.Itoa(r.FillerTxCount),
 		strconv.FormatUint(r.FillerGas, 10),
 		strconv.FormatFloat(r.StreamUtilization, 'f', 4, 64),
-	})
+	}
+	if c.dag {
+		row = append(row,
+			strconv.Itoa(r.DAGEdges),
+			strconv.Itoa(r.DAGMaxInDegree),
+			strconv.Itoa(r.DAGLongestPath),
+		)
+	}
+	return c.w.Write(row)
 }
 
 // Close flushes and closes the file.

@@ -16,18 +16,19 @@ import (
 )
 
 type BlockWriter interface {
-	// WriteBlock writes a single emitted block. If schedule is non-nil the
-	// schedule is written alongside the block in the same batch so block and
-	// schedule for the same height are not split by a flush.
-	WriteBlock(block *types.Block, schedule *blockexecutor.Schedule) error
+	// WriteBlock writes a single emitted block. If schedule (dag) is non-nil
+	// the schedule (dependency DAG) is written alongside the block in the same
+	// batch so the entries for one height are not split by a flush.
+	WriteBlock(block *types.Block, schedule *blockexecutor.Schedule, dag *blockexecutor.DependencyDAG) error
 	Close() error
 }
 
-// LevelDBBlockWriter streams emitted repacked blocks (and optional schedules)
-// into a height-keyed LevelDB. The schedule lives at
-// reexecute.ScheduleKey(height) in the same DB as the block at
-// reexecute.BlockKey(height) — see tests/reexecute/schedule.go for the key
-// layout, encoding format, and the readers that consume it.
+// LevelDBBlockWriter streams emitted repacked blocks (and optional schedules
+// and dependency DAGs) into a height-keyed LevelDB. The schedule lives at
+// reexecute.ScheduleKey(height) and the DAG at reexecute.DAGKey(height) in
+// the same DB as the block at reexecute.BlockKey(height) — see
+// tests/reexecute/schedule.go and tests/reexecute/dag.go for the key layouts,
+// encoding formats, and the readers that consume them.
 type LevelDBBlockWriter struct {
 	db    database.Database
 	batch database.Batch
@@ -45,27 +46,45 @@ func NewLevelDBBlockWriter(destDir string) (*LevelDBBlockWriter, error) {
 	}, nil
 }
 
-// WriteBlock appends a single emitted block (and, if supplied, its schedule)
-// to the destination batch. Block and schedule are added before the size-based
-// flush check so a crash cannot split the pair across batches.
-func (w *LevelDBBlockWriter) WriteBlock(block *types.Block, schedule *blockexecutor.Schedule) error {
+// WriteBlock appends a single emitted block (and, if supplied, its schedule
+// and dependency DAG) to the destination batch. Everything is validated and
+// encoded before the first Put, so a rejected schedule or DAG leaves the
+// batch untouched, and all entries are added before the size-based flush
+// check so a crash cannot split them across batches.
+func (w *LevelDBBlockWriter) WriteBlock(block *types.Block, schedule *blockexecutor.Schedule, dag *blockexecutor.DependencyDAG) error {
 	if block == nil {
 		return fmt.Errorf("nil block")
 	}
+	height := block.NumberU64()
 	encoded, err := rlp.EncodeToBytes(block)
 	if err != nil {
-		return fmt.Errorf("encode block %d: %w", block.NumberU64(), err)
+		return fmt.Errorf("encode block %d: %w", height, err)
 	}
-	if err := w.batch.Put(reexecute.BlockKey(block.NumberU64()), encoded); err != nil {
-		return fmt.Errorf("batch put block %d: %w", block.NumberU64(), err)
-	}
+	var schedulePayload, dagPayload []byte
 	if schedule != nil {
-		schedulePayload, err := reexecute.EncodeSchedule(schedule)
-		if err != nil {
-			return fmt.Errorf("encode schedule %d: %w", block.NumberU64(), err)
+		if schedulePayload, err = reexecute.EncodeSchedule(schedule); err != nil {
+			return fmt.Errorf("encode schedule %d: %w", height, err)
 		}
-		if err := w.batch.Put(reexecute.ScheduleKey(block.NumberU64()), schedulePayload); err != nil {
-			return fmt.Errorf("batch put schedule %d: %w", block.NumberU64(), err)
+	}
+	if dag != nil {
+		if err := dag.ValidateForBlock(block.Transactions().Len()); err != nil {
+			return fmt.Errorf("dependency DAG for block %d: %w", height, err)
+		}
+		if dagPayload, err = reexecute.EncodeDependencyDAG(dag); err != nil {
+			return fmt.Errorf("encode dependency DAG %d: %w", height, err)
+		}
+	}
+	if err := w.batch.Put(reexecute.BlockKey(height), encoded); err != nil {
+		return fmt.Errorf("batch put block %d: %w", height, err)
+	}
+	if schedulePayload != nil {
+		if err := w.batch.Put(reexecute.ScheduleKey(height), schedulePayload); err != nil {
+			return fmt.Errorf("batch put schedule %d: %w", height, err)
+		}
+	}
+	if dagPayload != nil {
+		if err := w.batch.Put(reexecute.DAGKey(height), dagPayload); err != nil {
+			return fmt.Errorf("batch put dependency DAG %d: %w", height, err)
 		}
 	}
 	if w.batch.Size() > 10*units.MiB {

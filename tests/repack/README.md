@@ -144,6 +144,39 @@ utilization removes the fillers' gas from each block's numerator and equals the
 total when there are no fillers. Analyses that filter on `forced == 0` discard
 exactly the blocks fillers top off.
 
+## Dependency DAG
+
+`pack -emit-dag` (`repack.sh -g/--emit-dag`) makes the builder derive, for
+every emitted block, the read-after-write dependency graph of its transactions
+(`BuildDependencyDAG`, `dag.go`): node `b` is the transaction at index `b` of
+the final block, and for every key `b` reads there is an edge from the last
+absolute writer of that key before `b` and from every commutative
+balance-delta writer after it (deltas fold on the last absolute value, so a
+reader needs all of them). Earlier absolute writers, write-after-read and
+write-after-write pairs get no edge, since the MVCC block state resolves a
+transaction's reads to the highest lower index only. It is built in
+`TxnBatchBuilder.emitPackedBlock` from the same access sets the policies pack
+with, so every policy produces one.
+
+The DAG is reported on `EmittedBlock.DependencyDAG` and stored by
+`LevelDBBlockWriter` next to the block and schedule, under
+`dag/<bigEndian height>` (`tests/reexecute/dag.go`: `DAGKey`,
+`EncodeDependencyDAG`, `DecodeDependencyDAG`), in the same batch as the
+block; `CreateBlockChanFromLevelDB` returns it as `BlockResult.DAGBytes`.
+It is the input of the informed executor (`doc/informed_executor_todo.md`).
+
+With the flag on, `summary.json` carries a `dependency_dag` object
+(`blocks`, `total_edges`, `average_edges_per_tx`, `max_in_degree`,
+`total_longest_path`, `max_longest_path`) and `ibp.csv` three more columns,
+appended last: `dag_edges`, `dag_max_in_degree`, `dag_longest_path`. The
+DAG's longest path is the counterpart of `longest_chain` and follows the
+same last-writer rule, so the two are equal for cross-worker blocks.
+`sequential_fill` and `very_bad` ignore commutative delta writers in their
+chains, so for them the path is never smaller and exceeds the chain only
+when a read's deltas since the last absolute write sit deeper than that
+writer. The flag is off by default; without it no DAG is built or stored
+and every output is unchanged.
+
 ## Per-Transaction Log
 
 `pack -txlog-file <path>` (`repack.sh -t/--txlog`, which writes `txlog.csv`

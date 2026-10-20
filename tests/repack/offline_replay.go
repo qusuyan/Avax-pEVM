@@ -177,6 +177,10 @@ type ReplayOptions struct {
 	PendingOrder PendingOrder
 	// Emission selects the boundary strategy; the zero value is EmissionMaxAge.
 	Emission EmissionMode
+	// EmitDependencyDAG makes the builder derive each emitted block's
+	// dependency DAG (TxnBatchBuilder.SetEmitDependencyDAG). The offline
+	// assembler stores nothing, so the DAG only feeds the summary.
+	EmitDependencyDAG bool
 }
 
 // senderNonceViolations counts, within one emitted block (txs in committed /
@@ -210,17 +214,21 @@ func ReplayCaptureWithOptions(events []CaptureEvent, policy Policy, constraints 
 	assembler := newOfflineAssembler(candidates, startHeight)
 	builder := NewTxnBatchBuilder(policy, assembler, constraints.LookaheadBatches)
 	builder.SetPendingOrder(opts.PendingOrder)
+	builder.SetEmitDependencyDAG(opts.EmitDependencyDAG)
 	if err := builder.SetEmissionMode(opts.Emission); err != nil {
 		return Summary{}, nil, 0, err
 	}
 	summaryBuilder := NewSummaryBuilder(policy.Name(), constraints)
+	if opts.EmitDependencyDAG {
+		summaryBuilder.EnableDependencyDAG()
+	}
 
 	var perBlockUtil []float64
 	nonceViolations := 0
 	observe := func(emitted []*EmittedBlock) {
 		for _, eb := range emitted {
 			// No IBP writer is set here, so ObserveEmittedBlock never errors.
-			_ = summaryBuilder.ObserveEmittedBlock(*eb.Packed, eb.Block, eb.Forced)
+			_ = summaryBuilder.ObserveEmittedBlockWithDAG(*eb.Packed, eb.Block, eb.Forced, eb.DependencyDAG)
 			capacity := eb.Packed.GasLimit * constraints.Workers
 			if capacity > 0 {
 				perBlockUtil = append(perBlockUtil, float64(eb.Block.GasUsed())/float64(capacity))

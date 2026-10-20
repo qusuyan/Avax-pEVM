@@ -30,16 +30,20 @@ func main() {
 	defer iter.Release()
 
 	var (
-		blockCount, schedCount, otherCount uint64
-		minH                               uint64 = ^uint64(0)
-		maxH, prevH, gaps                  uint64
-		first                              = true
+		blockCount, schedCount, dagCount, otherCount uint64
+		minH                                         uint64 = ^uint64(0)
+		maxH, prevH, gaps                            uint64
+		first                                        = true
 	)
 	for iter.Next() {
 		key := iter.Key()
 		if len(key) != 8 {
 			if len(key) >= 4 && string(key[:4]) == "sch/" {
 				schedCount++
+				continue
+			}
+			if len(key) >= 4 && string(key[:4]) == "dag/" {
+				dagCount++
 				continue
 			}
 			otherCount++
@@ -68,6 +72,6 @@ func main() {
 	if blockCount == 0 {
 		minH = 0
 	}
-	fmt.Printf("blocks=%d minHeight=%d maxHeight=%d gaps=%d scheduleKeys=%d otherKeys=%d\n",
-		blockCount, minH, maxH, gaps, schedCount, otherCount)
+	fmt.Printf("blocks=%d minHeight=%d maxHeight=%d gaps=%d scheduleKeys=%d dagKeys=%d otherKeys=%d\n",
+		blockCount, minH, maxH, gaps, schedCount, dagCount, otherCount)
 }

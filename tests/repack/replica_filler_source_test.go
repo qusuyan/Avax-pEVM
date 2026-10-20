@@ -498,7 +498,7 @@ func TestReplicaSourceReadsLevelDBRange(t *testing.T) {
 		if err := rlp.DecodeBytes(raw, &block); err != nil {
 			t.Fatal(err)
 		}
-		if err := writer.WriteBlock(&block, nil); err != nil {
+		if err := writer.WriteBlock(&block, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

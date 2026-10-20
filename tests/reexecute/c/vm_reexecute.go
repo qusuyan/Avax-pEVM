@@ -169,7 +169,7 @@ var (
 		// state only: the builder records the DAG with it, and under the
 		// base txn state balance credits become read-modify-writes the DAG
 		// does not order (assumed, not checked). See
-		// doc/informed_executor_todo.md.
+		// doc/done/informed_executor_todo.md.
 		"parallel-informed-delta": `{
 			"parallel-execution-type": "informed",
 			"parallel-txn-state-type": "delta"

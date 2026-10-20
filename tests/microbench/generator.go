@@ -13,6 +13,7 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
 	"github.com/ava-labs/avalanchego/graft/coreth/core"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
 	cparams "github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/upgrade/ap3"
 	"github.com/ava-labs/avalanchego/tests/microbench/contracts"
@@ -82,6 +83,15 @@ type Setup struct {
 	TxnsFed     int
 	TxnsEmitted int
 	TxnsDropped int
+
+	// DependencyDAGs holds, per BenchmarkBlocks entry, the read-after-write
+	// dependency DAG the repack builder derived for it
+	// (repack.EmittedBlock.DependencyDAG), the input of the informed executor;
+	// LongestChains the packing policy's RAW chain for the same block
+	// (PackedBlock.LongestChain, the DAG's counterpart). Both nil for setups
+	// built without the repack builder (NewSetup).
+	DependencyDAGs []*blockexecutor.DependencyDAG
+	LongestChains  []int
 }
 
 // NewSetup builds the genesis spec and pre-generates 1+NumBlocks blocks.

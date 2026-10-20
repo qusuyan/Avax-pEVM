@@ -101,6 +101,7 @@ EXECUTOR_ORDER = [
     "deterministic",
     "deterministic-prebuilt",
     "deterministic-block-stm",
+    "informed",
 ]
 
 # Legend display name per executor (defaults to the executor key). sequential-validate
@@ -112,6 +113,7 @@ EXECUTOR_LABELS = {
     "deterministic": "Deterministic",
     "deterministic-prebuilt": "Deterministic (Prebuilt)",
     "deterministic-block-stm": "Deterministic (RapidLane)",
+    "informed": "Informed",
 }
 
 # (line color, marker) per executor, kept identical across every plot (and in sync
@@ -123,6 +125,7 @@ EXECUTOR_STYLE = {
     "deterministic": ("#ff7f0e", "D"),
     "deterministic-prebuilt": ("#d62728", "v"),
     "deterministic-block-stm": ("#9467bd", "X"),
+    "informed": ("#8c564b", "P"),
 }
 
 # Each set maps executor -> the packing policy it is drawn from. serial /
@@ -136,6 +139,7 @@ SETS = {
         "deterministic": "cwlazyopen",
         "deterministic-prebuilt": "cwlazyopen",
         "deterministic-block-stm": "cwlazyopen",
+        "informed": "seqfill",
     },
     "setB_det_cwfoldwaw": {
         "serial": "seqfill",
@@ -144,6 +148,7 @@ SETS = {
         "deterministic": "cwfoldwaw",
         "deterministic-prebuilt": "cwfoldwaw",
         "deterministic-block-stm": "cwfoldwaw",
+        "informed": "seqfill",
     },
 }
 SET_TITLE = {

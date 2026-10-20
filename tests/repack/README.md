@@ -163,7 +163,7 @@ The DAG is reported on `EmittedBlock.DependencyDAG` and stored by
 `dag/<bigEndian height>` (`tests/reexecute/dag.go`: `DAGKey`,
 `EncodeDependencyDAG`, `DecodeDependencyDAG`), in the same batch as the
 block; `CreateBlockChanFromLevelDB` returns it as `BlockResult.DAGBytes`.
-It is the input of the informed executor (`doc/informed_executor_todo.md`).
+It is the input of the informed executor (`doc/done/informed_executor_todo.md`).
 
 With the flag on, `summary.json` carries a `dependency_dag` object
 (`blocks`, `total_edges`, `average_edges_per_tx`, `max_in_degree`,

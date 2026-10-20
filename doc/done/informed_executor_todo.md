@@ -1,6 +1,9 @@
 # Informed Executor: TODO Draft
 
-Status: draft, nothing implemented.
+Status: implemented (Part 1 and Part 2, 2026-10-19/20), reviewed to closure.
+Kept as the record of decisions and of how to run the benchmarks. Not done:
+a LevelDB round-trip test (`pack -emit-dag` → `vm_reexecute.go`) and the
+benchmark numbers themselves.
 
 Goal: the repack builder emits, next to each block, a dependency DAG over the
 block's transactions (nodes = final tx index). A new parallel executor, the
@@ -157,14 +160,19 @@ dependency information up front; it does nothing useful without it.
   through every real policy is part of the oracle test below.
 - [x] Default-off test: same pack without the flag writes no `dag/` key and
   produces `ibp.csv` / `summary.json` identical to the pre-change output.
-- [ ] Oracle test: small pack with `-emit-dag` through each real policy
-  (`sequential_fill`, `conflict_aware`, cross-worker, `very_bad`), a DAG
-  written for every emitted block and longest path == `LongestChain` for
-  cross-worker (>= for the others); then
+- [x] Oracle test (`tests/microbench/repack_dependency_dag_test.go`,
+  `TestRepackEmittedDependencyDAGsMatchOracle`): a conflict-heavy pack
+  through `sequential_fill`, `cross_worker`, `cross_worker_foldwaw`,
+  `cw_lazyopen75` and `very_bad` (the microbench's policies; `conflict_aware`
+  is not wired there), a DAG for every emitted block, longest path ==
+  `LongestChain` for the cross-worker policies (>= for the others); then
   re-execute each emitted block sequentially with a read/write-set-recording
   txn state, recompute the DAG from that, compare with the emitted one
-  (catches commit-order vs. final-order drift and any metadata the builder's
-  capture misses).
+  (catches commit-order vs. final-order drift and anything the builder's
+  set-to-key conversion, `accessSetFromReadSet` / `accessSetsFromWriteSet`,
+  drops; it shares `DeltaTxnState`'s recording and `BuildDependencyDAG` with
+  the builder, so bugs there are covered by `dag_test.go` and the informed
+  replay's root check, not by this equality).
 
 ## Part 2: Informed executor (`graft/coreth/core/parallel/blockexecutor`)
 
@@ -243,14 +251,115 @@ dependency information up front; it does nothing useful without it.
   txn state (reuse the oracle helper from 1.5).
 - [x] Malformed DAG (forward edge, wrong length, missing DAG) rejected at
   parse with a clear error.
-- [ ] End-to-end: pack a small range with `-emit-dag`, reexecute with
-  `parallel-informed-delta`, compare state roots with sequential.
+- [x] End-to-end (in-process): the oracle test above replays the packed
+  blocks under the informed executor with the emitted DAGs and InsertChain
+  checks the roots against the serial headers. Not covered: the LevelDB
+  round trip through `pack -emit-dag` + `vm_reexecute.go`.
 
 ### 2.5 Benchmarks
 
-- [ ] Compare against block-stm, deterministic-block-stm and prebuilt on the
-  same repacked ranges (1-16 workers): throughput, idle/stall time, DAG
-  decode + parse overhead per block.
+- [x] Microbench: `informed` added to `repackParallelExecutors` on every
+  packing it can run on (sequential_fill, cross_worker_foldwaw,
+  cw_lazyopen75, very_bad); `newRepackE2ESetup` always emits DAGs
+  (`Setup.DependencyDAGs`, `Setup.LongestChains`) and `insertRepackBlocks`
+  installs them per block (deploy blocks get the chain DAG).
+- [x] Benchmark utilities cover `informed` end to end, microbench and
+  real-trace alike (see "Running the end-to-end benchmarks" below):
+  `tests/microbench/run_repack_e2e_microbench.sh` + `parse_repack_sweep.py`
+  + `scripts/analysis/repack_sweep_analysis.py` (registered as
+  `informed`/"Informed", drawn from the seqfill packing in both sets), and
+  `tests/repack/repack.sh -g` + `scripts/reexec_repacked.sh` +
+  `scripts/analysis/reexec_repack_analysis.py` /
+  `repack_overhead_analysis.py`. Numbers not yet collected.
+
+## Running the end-to-end benchmarks
+
+Two pipelines exist; both already include the informed executor.
+
+**Synthetic microbench** (one machine, minutes): packs a generated stream
+through `sequential_fill`, `cw_lazyopen75` and `cross_worker_foldwaw` and
+replays each packing under every executor registered for it in
+`repackParallelExecutors` (`tests/microbench/repack_e2e_test.go`), `informed`
+on all three (it is also registered for `very_bad`, which the sweep does not
+pack). Every setup emits DAGs, so no flag is needed.
+
+```sh
+cd tests/microbench
+REPACK_TARGET_BLOCKS=5 REPACK_WORKERS="1,4,8,16" REPACK_ZIPF="0,1,1.5" \
+  BENCH_PATH='^BenchmarkRepackEndToEndMicrobench$' BENCHTIME=1x COUNT=3 \
+  ./run_repack_e2e_microbench.sh | tee raw.txt
+python3 parse_repack_sweep.py raw.txt sweep.csv
+python3 ../../scripts/analysis/repack_sweep_analysis.py --csv sweep.csv --outdir plots
+```
+
+Other knobs (`os.Getenv` in `repack_e2e_test.go`): `REPACK_PACKINGS`
+(comma-separated, like `REPACK_WORKERS` and `REPACK_ZIPF`; can only narrow the
+three packings above), `REPACK_KEYS_PER_TX`, `REPACK_HASH_ROUNDS`,
+`REPACK_OPERATION`, `REPACK_OVERLOAD`, `REPACK_SEED`, `IBP_CSV_DIR`. Cell
+names are `zipf_<s>/<packing>/<executor>/w<N>` and `go test` matches
+`-bench` slash by slash, so only the informed cells is
+`BENCH_PATH='^BenchmarkRepackEndToEndMicrobench$/.*/.*/^informed$'` (setups
+are still built for every packing).
+
+**Real-trace macrobench** (C-Chain blocks, hours): three steps.
+
+1. Repack the source blocks once per policy and worker count, with DAG
+   emission on (`-g`). Each run writes a LevelDB holding blocks, schedules
+   and `dag/<height>` entries, plus `summary.json` and `ibp.csv` (with the
+   `dag_*` columns), under
+   `<output>/<policy-with-dashes>-<workers>[-<emission>]-batch-<batch>/`
+   (`block_subdir` in `repack.sh`; `-l ""` skips the default filler sweep,
+   which would nest everything under `filler-<control>-<p>/`).
+
+   ```sh
+   ./tests/repack/repack.sh -g -l "" -b <source-block-dir> -s <state-snapshot> \
+     -c "sequential_fill cw_lazyopen75" -w "1 2 4 8 16" -x 1000 -y <end-block> \
+     -o output/repack/
+   ```
+
+   `reexec_repacked.sh` expects the plain names `sequential-fill-<workers>`
+   and `cw-lazyopen75-<workers>`, so link or rename the `-batch-<batch>`
+   directories to those (e.g. `ln -s sequential-fill-4-batch-1000
+   sequential-fill-4`) and copy or link each `ibp.csv` to
+   `<ibp-dir>/<layout>-<workers>-ibp.csv` for step 3. A block directory
+   packed without `-g` has no DAGs and the informed replay fails at the
+   first block with "no dependency DAG installed".
+
+2. Replay under every executor. `firewood+parallel-informed-delta` is in
+   `TEST_CONFIGS`; `block_subdir_for_config` points it at
+   `sequential-fill-<workers>`, the same blocks `block-stm` replays. Each
+   (config, workers) run writes `<output>/<config>-<workers>.csv` (per-block
+   timing log) and the serial baseline `<output>/firewood+serial.csv`.
+
+   ```sh
+   ./scripts/reexec_repacked.sh -b output/repack/ -s <state-snapshot> \
+     -x <start-block> -y <end-block> -w "1 2 4 8 16" \
+     -c "firewood+parallel-block-stm-delta firewood+parallel-informed-delta" \
+     -o output/performance/
+   ```
+
+   The script pins CPUs, drops caches and disables SMT, so it wants sudo.
+
+3. Analyse. `reexec_repack_analysis.py` parses the per-config CSVs by file
+   name (`PARALLEL_FILE_RE`, which knows `informed`) and joins each run to
+   its packing's `ibp.csv` (`ibp_layout_for_stem`: informed →
+   `sequential-fill-<workers>-ibp.csv`). `repack_overhead_analysis.py`
+   matches `firewood+parallel-<executor>-delta-<workers>.csv` generically,
+   uses `--ibp-dir` only together with `--voluntary-only`, and then joins
+   every executor, informed included, to `cw-lazyopen75-<workers>-ibp.csv`,
+   so the link step in step 1 must cover both layouts' `ibp.csv` files.
+
+   ```sh
+   python3 scripts/analysis/reexec_repack_analysis.py output/performance/ \
+     --pattern '*.csv' --ibp-dir <ibp-dir> \
+     --output-dir output/performance/plots --print-table
+   python3 scripts/analysis/repack_overhead_analysis.py \
+     --datadir output/performance/ --ibp-dir <ibp-dir>
+   ```
+
+   `repack_overhead_analysis.py` also draws the worker-time breakdown;
+   `informed` is in `BREAKDOWN_EXECUTORS`, where its `TotalSpinWaitTime` is
+   the blocking wait on the ready channel.
 
 ## Open questions
 

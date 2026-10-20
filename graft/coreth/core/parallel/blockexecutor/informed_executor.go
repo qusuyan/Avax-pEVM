@@ -16,7 +16,7 @@ import (
 // ExecutorTypeInformed selects the informed executor: BlockSTM's block state
 // and publish-at-execution model, scheduled from a DependencyDAG supplied
 // with the block instead of discovered through validation
-// (doc/informed_executor_todo.md).
+// (doc/done/informed_executor_todo.md).
 const ExecutorTypeInformed = "informed"
 
 // currentDependencyDAG is the package-level handoff that feeds a block's

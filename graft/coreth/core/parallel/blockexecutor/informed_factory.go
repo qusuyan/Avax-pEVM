@@ -3,7 +3,7 @@ package blockexecutor
 import "fmt"
 
 // NewInformedExecutorFactory builds the informed executor
-// (doc/informed_executor_todo.md). It runs on the BlockSTM runtime, since
+// (doc/done/informed_executor_todo.md). It runs on the BlockSTM runtime, since
 // the informed executor reuses BlockSTM's txIndex-keyed MVCC block state
 // unchanged, and consumes the dependency DAG previously installed via
 // SetCurrentDependencyDAG. A nil or missing DAG, or one that does not

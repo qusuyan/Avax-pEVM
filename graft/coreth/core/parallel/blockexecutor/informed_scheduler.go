@@ -8,7 +8,7 @@ import (
 )
 
 // informedScheduler hands out execution tasks in dependency order. It is
-// built from a DependencyDAG (doc/informed_executor_todo.md §2.2): every
+// built from a DependencyDAG (doc/done/informed_executor_todo.md §2.2): every
 // transaction starts with an in-degree equal to the number of its
 // predecessors, becomes ready when the last of them finishes, and is handed
 // out once. There are no validation tasks and no re-execution: the DAG is

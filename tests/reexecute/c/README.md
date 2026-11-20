@@ -319,6 +319,36 @@ Note: to ensure Prometheus gets a final scrape at the end of a run, the test wil
 
 For a realistic view, run the default C-Chain benchmark in the [Quick Start](#quick-start) or view the preview URL printed by the [c-chain-benchmark](../../../.github/workflows/c-chain-reexecution-benchmark-gh-native.yml) job, which executes the block range [101, 250k].
 
+### Per-Instruction Latency
+
+Passing `--op-latency-output-file=<path>` to the benchmark times every EVM instruction and, when the run ends, writes the mean and standard deviation of the latency of each (opcode, gas) pair to `<path>` as CSV:
+
+```
+op,gas,count,mean_ns,stddev_ns,cv,mean_ns_per_gas,log2_deviation
+```
+
+- `gas` is the constant plus dynamic gas charged for the instruction, excluding gas forwarded to a callee.
+- Latency covers the whole instruction, including its gas calculation, and excludes the time spent running the instructions of nested call frames.
+- `stddev_ns` is the sample standard deviation: the square root of the unbiased sample variance.
+- `cv` is the coefficient of variation, `stddev_ns` divided by `mean_ns`: how much executions of the same opcode at the same gas differ in time. At `1`, an execution one standard deviation slower than the mean takes twice as long as the mean. It is empty where `mean_ns` is zero.
+- `mean_ns_per_gas` is `mean_ns` divided by `gas`. It is empty for instructions that charge no gas, such as `STOP` and `RETURN`.
+- `log2_deviation` is the base-2 logarithm of `mean_ns_per_gas` divided by that of the baseline row, so over- and under-pricing by the same factor are equally far from 0. `0` means the same latency per gas as the baseline, `+1` means taking twice as long per unit of gas, and `-1` means being charged twice as much per unit of time. It is empty where `mean_ns_per_gas` is empty or zero.
+- The baseline is the typical instruction: ordering every executed instruction that charged gas by its latency per gas, it is the (opcode, gas) pair of the one in the middle. It is logged at the end of the run as `baseline-op`, `baseline-gas` and `baseline-ns-per-gas`, and is the row whose `log2_deviation` is `0`.
+- Every recorded latency includes about one clock read of measurement overhead. The cost of a clock read is measured at the end of the run, averaged over a few measurements, and subtracted from `mean_ns` before the file is written, so `mean_ns` and `mean_ns_per_gas` are net of it. The amount subtracted is logged as `clock-read-ns`.
+
+The end of the run also logs three summaries of how well gas tracks latency:
+
+- `time-gas-share-distance`: the fraction of all gas that would have to be moved between instructions for gas to be proportional to time. `0` means gas tracks time exactly.
+- `log-log-slope` and `log-log-r2`: the fit of log(latency) against log(gas), weighted by execution count. A slope of `1` means latency is proportional to gas; below `1` means expensive instructions are charged more per unit of time than cheap ones.
+- `spearman`: the rank correlation between gas and mean latency across rows. `1` means charging more gas always means taking longer, regardless of by how much.
+
+The summaries above compare the mean latency of each row with its gas. Two more also account for the spread within a row, where the gas charged was identical but the time taken was not:
+
+- `per-instruction-pearson`: the correlation between gas and latency over every executed instruction, rather than over the rows.
+- `within-row-variance-share`: the fraction of the variance of instruction latency that is found among executions of the same opcode at the same gas. No pricing of the existing rows can account for this part.
+
+Timing every instruction slows execution down several-fold, so throughput results from a run with this flag set are not comparable to those from a run without it.
+
 ## CI
 
 Benchmarks are run via [c-chain-benchmark-gh-native](../../../.github/workflows/c-chain-reexecution-benchmark-gh-native.yml) and [c-chain-reexecution-benchmark-container](../../../.github/workflows/c-chain-reexecution-benchmark-container.yml).

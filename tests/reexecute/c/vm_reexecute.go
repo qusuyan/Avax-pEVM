@@ -181,6 +181,7 @@ var (
 	configBytesArg []byte
 
 	benchmarkOutputFileArg string
+	opLatencyOutputFileArg string
 	repackedBlock          bool
 )
 
@@ -232,6 +233,7 @@ func init() {
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")
 	flag.BoolVar(&repackedBlock, "repacked", false, "Whether the blocks being re-executed is a repacked block.")
+	flag.StringVar(&opLatencyOutputFileArg, "op-latency-output-file", opLatencyOutputFileArg, "Filepath where the mean and standard deviation of EVM instruction latency, per opcode and gas cost, will be written to as CSV. Setting this enables per-instruction timing, which slows down execution. Empty to disable.")
 
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return
@@ -439,6 +441,16 @@ func benchmarkReexecuteRange(
 	}
 	executor, err := newVMExecutor(vm, config)
 	r.NoError(err)
+
+	if opLatencyOutputFileArg != "" {
+		stopOpLatencyProfiling, err := startOpLatencyProfiling(log, opLatencyOutputFileArg)
+		r.NoError(err)
+		// Deferred so that a run that fails part-way still reports what it
+		// recorded.
+		defer func() {
+			r.NoError(stopOpLatencyProfiling())
+		}()
+	}
 
 	start := time.Now()
 	r.NoError(executor.executeSequence(ctx, blockChan))

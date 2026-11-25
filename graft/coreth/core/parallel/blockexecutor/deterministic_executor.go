@@ -77,6 +77,7 @@ func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime, newAdmission func
 	if err != nil {
 		return nil, err
 	}
+	core.deferSStoreGas()
 	return &DeterministicExecutor{
 		cfg:        cfg,
 		core:       core,

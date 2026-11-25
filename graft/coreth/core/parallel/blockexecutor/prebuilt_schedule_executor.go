@@ -129,6 +129,11 @@ type PrebuiltScheduleExecutor struct {
 	txMeta       []slotMeta
 	txExecData   []slotData
 	workerQueues [][]scheduledTask
+
+	// unabsorbedDeferredGas[w] is the SSTORE gas that worker w's executions
+	// deferred and that no idle span of its schedule has absorbed yet; see
+	// absorbDeferredGas. Each entry is only touched by its own worker.
+	unabsorbedDeferredGas []uint64
 }
 
 func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Schedule) (*PrebuiltScheduleExecutor, error) {
@@ -146,16 +151,18 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 	if err != nil {
 		return nil, err
 	}
+	core.deferSStoreGas()
 	queues, err := parseSchedule(schedule, runtimeCfg.Txs, workers)
 	if err != nil {
 		return nil, err
 	}
 	return &PrebuiltScheduleExecutor{
-		cfg:          cfg,
-		core:         core,
-		txMeta:       make([]slotMeta, core.txCount()),
-		txExecData:   make([]slotData, core.txCount()),
-		workerQueues: queues,
+		cfg:                   cfg,
+		core:                  core,
+		txMeta:                make([]slotMeta, core.txCount()),
+		txExecData:            make([]slotData, core.txCount()),
+		workerQueues:          queues,
+		unabsorbedDeferredGas: make([]uint64, workers),
 	}, nil
 }
 
@@ -423,7 +430,8 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 //   - task.Gas > current: fast-forward the worker's top-level gas by the
 //     difference. The advance is a scheduler-clock adjustment (not a
 //     consensus charge), in the same spirit as the algorithmic executor's
-//     existing AddTopLevelGas boundary bumps.
+//     existing AddTopLevelGas boundary bumps. The idle span it skips absorbs
+//     the worker's deferred SSTORE gas; see absorbDeferredGas.
 //   - task.Gas < current: the worker's previous task already consumed more
 //     gas than the schedule predicted (for instance, a validation triggered
 //     re-execution). The worker has already published commit/exec boundaries
@@ -438,7 +446,17 @@ func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task sc
 	case task.Gas == current:
 		return current, nil
 	case task.Gas > current:
-		if err := e.core.AddTopLevelGas(workerID, task.Gas-current); err != nil {
+		idleGas := task.Gas - current
+		// Absorb before advancing the clock. Remaining gas is read clock first,
+		// so in this order the least that anything reading this worker's
+		// remaining gas from another goroutine can see is the settled value.
+		// The other way round it could see the idle span charged in full on
+		// top of the deferred gas the span stands in for. What it can see in
+		// between is too much remaining, by at most the absorbed gas.
+		if err := e.absorbDeferredGas(workerID, idleGas); err != nil {
+			return 0, err
+		}
+		if err := e.core.AddTopLevelGas(workerID, idleGas); err != nil {
 			return 0, err
 		}
 		return task.Gas, nil
@@ -449,6 +467,46 @@ func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task sc
 			Task:   &scheduleTaskRef{Kind: task.Kind, TxIndex: task.TxIndex, Gas: task.Gas, WorkerID: workerID},
 		}
 	}
+}
+
+// absorbDeferredGas lets an idle span of the worker's schedule, idleGas long,
+// that the worker is about to skip stand in for SSTORE gas that the worker's
+// executions deferred.
+//
+// An execution's deferred gas lowers the worker's gas limit (see
+// perWorkerGasAdmission), and skipping an idle span advances the worker's
+// clock, which counts against that limit as well. Charging both would count
+// the same gas twice whenever the idle span exists only because the schedule
+// reserved room for the gas that was then deferred. That is the case for
+// every schedule laid out with gas that counts SSTORE in full: it places the
+// next task on a worker after all of the gas the previous one consumes, so
+// the worker reaches that task's start short by at least what it deferred. The
+// span is therefore refunded up to the worker's unabsorbed deferred gas. For
+// such a schedule a worker's remaining gas at the start of each of its tasks
+// is then what it was before SSTORE gas was deferred.
+//
+// That equivalence is about gas admission only, and it has limits:
+//
+//   - A validation task that re-executes its transaction ends at a lower clock
+//     than it used to, by what the re-execution deferred. The transaction's
+//     commit version is taken from the clock, so its writes become visible to
+//     tasks that the schedule placed inside that difference. Schedules laid
+//     out on the assumption that nothing re-executes are unaffected.
+//   - It assumes vm.AlignSchedulerGasWithExecutionTime is off. With it on, an
+//     SSTORE used to advance the clock by its scheduler-accounting gas and
+//     count nothing else against the budget; deferral charges its full price.
+//
+// Deferred gas that no idle span follows stays charged against the limit, as
+// in the other executors. A schedule laid out with the deferring clock has no
+// such reserved spans, so for it this only ever makes admission more lenient,
+// by the idle gas the schedule contains for other reasons.
+func (e *PrebuiltScheduleExecutor) absorbDeferredGas(workerID int, idleGas uint64) error {
+	absorbed := min(idleGas, e.unabsorbedDeferredGas[workerID])
+	if absorbed == 0 {
+		return nil
+	}
+	e.unabsorbedDeferredGas[workerID] -= absorbed
+	return e.core.gasAdmission.RefundGas(workerID, absorbed)
 }
 
 // waitUntilLeastGasWorker implements Rule 2. selfGas is the worker's live
@@ -608,6 +666,7 @@ func (e *PrebuiltScheduleExecutor) runExecutionTask(
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
 	executionDuration := time.Since(start)
+	e.unabsorbedDeferredGas[workerID] += data.deferredGas
 	durations[txIndex].firstExecution = executionDuration
 	durations[txIndex].lastExecutionDuration = executionDuration
 	durations[txIndex].firstExecutionFinish = time.Since(blockStart)
@@ -667,6 +726,7 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 			return &TxIndexedError{Index: txIndex, Err: err}
 		}
 		reexecutionDuration := time.Since(start)
+		e.unabsorbedDeferredGas[workerID] += reexecData.deferredGas
 		old := e.txExecData[txIndex].data.Swap(reexecData)
 		e.core.releaseExecutionData(old)
 		data = reexecData

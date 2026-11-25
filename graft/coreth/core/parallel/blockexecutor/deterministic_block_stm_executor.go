@@ -133,6 +133,7 @@ func newDeterministicBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*Determi
 	if err != nil {
 		return nil, err
 	}
+	core.deferSStoreGas()
 	txCount := core.txCount()
 	valGasPerRead, spinMode := detExperimentKnobs()
 	return &DeterministicBlockSTMExecutor{
@@ -383,9 +384,9 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 			remaining, err := e.core.remainingGas(workerID)
 			if err != nil {
 				// perWorkerGasAdmission errors exactly when the worker's net
-				// consumption exceeds its budget: treat as unaffordable so
-				// exhaustion surfaces as the indexed admission failure, not
-				// an anonymous hard error.
+				// consumption plus its deferred gas exceeds its budget: treat
+				// as unaffordable so exhaustion surfaces as the indexed
+				// admission failure, not an anonymous hard error.
 				return false
 			}
 			// Headroom for the execution pre-charge: executeTx advances the

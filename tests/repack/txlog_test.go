@@ -89,21 +89,31 @@ func TestSummaryBuilderStreamsTxLog(t *testing.T) {
 
 	tx0 := newTestTx(0)
 	tx1 := newTestTx(1)
+	tx2 := newTestTx(2)
 	packed := PackedBlock{
 		GasLimit: 1_000_000,
 		Txs: []PackedTx{
 			{
 				Candidate: Candidate{
 					Tx: tx0, BatchID: 500, Sequence: 0, SourceIndex: 3, ArrivalHeight: 41,
-					Metadata: TxMetadata{GasUsed: 23_300},
+					Metadata: TxMetadata{GasUsed: 23_300, DeferredGas: 300},
 					receipt:  &types.Receipt{GasUsed: 21_000},
 				},
-				Execute: Placement{WorkerID: 1, StartGas: 0, EndGas: 23_300},
+				Execute: Placement{WorkerID: 1, StartGas: 0, EndGas: 23_000},
 			},
 			{
 				// No metadata: sched_gas falls back to the tx gas limit.
 				Candidate: Candidate{Tx: tx1, BatchID: 501, Sequence: 1, SourceIndex: 0, ArrivalHeight: 42},
 				Execute:   Placement{WorkerID: 0, StartGas: 7_000, EndGas: 28_000},
+			},
+			{
+				// Metadata that claims more deferred gas than gas used: what is
+				// logged is what the policy placed it with, one gas on the clock.
+				Candidate: Candidate{
+					Tx: tx2, BatchID: 501, Sequence: 2, SourceIndex: 1, ArrivalHeight: 42,
+					Metadata: TxMetadata{GasUsed: 21_000, DeferredGas: 30_000},
+				},
+				Execute: Placement{WorkerID: 0, StartGas: 28_002, EndGas: 28_003},
 			},
 		},
 	}
@@ -126,9 +136,10 @@ func TestSummaryBuilderStreamsTxLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := [][]string{
-		{"src_height", "src_index", "arrival_height", "sched_gas", "block_height", "worker", "start_gas"},
-		{"500", "3", "41", "23300", "42", "1", "0"},
-		{"501", "0", "42", "21000", "42", "0", "7000"},
+		{"src_height", "src_index", "arrival_height", "sched_gas", "block_height", "worker", "start_gas", "deferred_gas"},
+		{"500", "3", "41", "23300", "42", "1", "0", "300"},
+		{"501", "0", "42", "21000", "42", "0", "7000", "0"},
+		{"501", "1", "42", "21000", "42", "0", "28002", "20999"},
 	}
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("txlog rows mismatch\n got %q\nwant %q", rows, want)

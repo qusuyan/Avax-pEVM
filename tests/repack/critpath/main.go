@@ -8,6 +8,11 @@ package main
 // upper bound no packer/scheduler can beat, so it tells us how much of the
 // achieved-speedup gap is recoverable vs. intrinsic to the workload.
 //
+// The path is weighted by all of a transaction's gas. The deterministic
+// executors' worker clocks no longer count the SSTORE gas they defer, so a
+// schedule's speedup measured on those clocks is in a different unit and is
+// not bounded by this figure (doc/deferred_sstore_gas_todo.md, item 2).
+//
 // Two edge sets are reported:
 //   - RAW only: true data dependencies (read-after-write). A perfect executor
 //     with renaming/MVCC could in principle reach this.

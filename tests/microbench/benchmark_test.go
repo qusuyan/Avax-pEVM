@@ -91,7 +91,9 @@ func TestMain(m *testing.M) {
 		os.Stderr, log.LevelCrit, true,
 	)))
 
-	os.Exit(m.Run())
+	code := m.Run()
+	removeWorkerClockTraceFile()
+	os.Exit(code)
 }
 
 // BenchmarkParallelEVM measures serial, OCC, deterministic, and

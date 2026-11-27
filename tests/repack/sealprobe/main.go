@@ -197,13 +197,16 @@ func report(pname string, w uint64, res repack.SealProbeResult) {
 // dumpBlockDetail reconstructs the per-worker occupancy of one emitted block
 // from its packed placements and prints the free regions the seal decision saw:
 // merged task intervals, interior gaps >= minGap, and (for natural blocks) each
-// worker's fit verdict for the sealing candidate's worst-case reservation.
+// worker's fit verdict for the sealing candidate's execution task.
 func dumpBlockDetail(rec repack.SealBlockRecord, minGap uint64) {
 	if rec.Packed == nil {
 		fmt.Printf("\n-- block %d: no packed block retained\n", rec.Index)
 		return
 	}
 	workers := int(rec.Workers)
+	// The sealing candidate's execution task takes its clock gas on a worker's
+	// clock; what it defers counts against the worker's gas limit instead.
+	sealClockGas := rec.SealSchedGas - min(rec.SealDeferredGas, rec.SealSchedGas)
 	occ := make([][]span, workers)
 	for _, pt := range rec.Packed.Txs {
 		e, v := pt.Execute, pt.Validate
@@ -213,10 +216,11 @@ func dumpBlockDetail(rec repack.SealBlockRecord, minGap uint64) {
 	fmt.Printf("\n-- block %d detail: forced=%v txs=%d util=%.4f perWorkerLimit=%d capacity=%d\n",
 		rec.Index, rec.Forced, rec.TxCount, rec.Util, rec.BlockGasLimit, rec.BlockGasLimit*rec.Workers)
 	if rec.HasSeal {
-		fmt.Printf("   sealer: seq=%d gasLimit=%d schedGas=%d execFloor=%d queuesFullBefore=%d\n",
-			rec.SealSeq, rec.SealGasLimit, rec.SealSchedGas, rec.SealExecFloor, rec.SealFullBefore)
-		fmt.Printf("   sealer needs: contiguous free >= %d (schedGas) at a position p with p+%d <= %d\n",
-			rec.SealSchedGas, rec.SealGasLimit, rec.BlockGasLimit)
+		fmt.Printf("   sealer: seq=%d gasLimit=%d schedGas=%d deferredGas=%d execFloor=%d queuesFullBefore=%d\n",
+			rec.SealSeq, rec.SealGasLimit, rec.SealSchedGas, rec.SealDeferredGas, rec.SealExecFloor, rec.SealFullBefore)
+		fmt.Printf("   sealer needs: contiguous free >= %d (schedGas less deferredGas) at a position p with p + deferred before p + %d <= %d,\n"+
+			"                 and %d more of the worker's gas limit for the gas it defers\n",
+			sealClockGas, rec.SealGasLimit, rec.SealQueueGasLimit, rec.SealDeferredGas)
 	}
 	var totInterior, totTop uint64
 	for wid := 0; wid < workers; wid++ {
@@ -251,18 +255,31 @@ func dumpBlockDetail(rec repack.SealBlockRecord, minGap uint64) {
 			prev = s.end
 			maxEnd = s.end
 		}
-		top := rec.BlockGasLimit - maxEnd
+		// What is free above the worker's frontier is its gas limit less the clock
+		// span and less the gas deferred on the worker.
+		var deferred uint64
+		if wid < len(rec.Packed.QueueDeferredGas) {
+			deferred = rec.Packed.QueueDeferredGas[wid]
+		}
+		var top uint64
+		if maxEnd+deferred < rec.BlockGasLimit {
+			top = rec.BlockGasLimit - maxEnd - deferred
+		}
 		totInterior += interior
 		totTop += top
-		// Highest feasible start for the sealer on this worker (worst-case
-		// budget check only): rec.BlockGasLimit - SealGasLimit.
-		fmt.Printf("   w%-2d frontier=%-9d used=%-9d interiorGaps=%-9d largestGap=%-9d topFree=%-8d",
-			wid, maxEnd, used, interior, largest, top)
+		fmt.Printf("   w%-2d frontier=%-9d used=%-9d deferred=%-9d interiorGaps=%-9d largestGap=%-9d topFree=%-8d",
+			wid, maxEnd, used, deferred, interior, largest, top)
 		if rec.HasSeal {
-			budgetCeil := int64(rec.BlockGasLimit) - int64(rec.SealGasLimit)
-			fmt.Printf("  sealerFits=%v (largest usable region below p=%d is %d)",
-				largest >= rec.SealSchedGas && budgetCeil > 0 && largestGapBelow(merged, uint64(max64(budgetCeil, 0)), rec.BlockGasLimit) >= rec.SealSchedGas,
-				max64(budgetCeil, 0), largestGapBelow(merged, uint64(max64(budgetCeil, 0)), rec.BlockGasLimit))
+			// The verdict is the policy's own gap search for the sealer on this
+			// worker, with the sealer's conflict floor ignored. The region
+			// printed with it is a hint at why: the widest free stretch of
+			// clock that starts where the sealer's gas limit still fits below
+			// its queue gas limit, counting all of the gas deferred on the worker, and what the
+			// sealer defers itself, as charged before it starts.
+			budgetCeil := int64(rec.SealQueueGasLimit) - int64(deferred) - int64(rec.SealDeferredGas) - int64(rec.SealGasLimit)
+			usable := largestGapBelow(merged, uint64(max64(budgetCeil, 0)), uint64(max64(int64(rec.SealQueueGasLimit)-int64(deferred)-int64(rec.SealDeferredGas), 0)))
+			fits := wid < len(rec.SealExecFits) && rec.SealExecFits[wid]
+			fmt.Printf("  sealerFits=%v (largest usable region below p=%d is %d)", fits, max64(budgetCeil, 0), usable)
 		}
 		fmt.Println()
 		for _, g := range gaps {
@@ -325,7 +342,7 @@ func writeBlocksCSV(path string, blocks []repack.SealBlockRecord) error {
 		"has_seal", "seal_seq", "seal_gas_limit", "seal_sched_gas", "seal_exec_floor", "seal_val_floor",
 		"seal_full_before", "seal_reason",
 		"defer_events", "defer_distinct", "defer_nofit_exec", "defer_nofit_val", "defer_order", "defer_gap",
-		"defer_oversized", "max_defer_gas_limit", "pending_after",
+		"defer_oversized", "max_defer_gas_limit", "pending_after", "seal_deferred_gas",
 	}); err != nil {
 		return err
 	}
@@ -348,6 +365,7 @@ func writeBlocksCSV(path string, blocks []repack.SealBlockRecord) error {
 			strconv.Itoa(b.DeferEvents), strconv.Itoa(b.DeferDistinct), strconv.Itoa(b.DeferNoFitExec),
 			strconv.Itoa(b.DeferNoFitVal), strconv.Itoa(b.DeferOrder), strconv.Itoa(b.DeferGap),
 			strconv.Itoa(b.DeferOversized), strconv.FormatUint(b.MaxDeferGasLimit, 10), strconv.Itoa(b.PendingAfter),
+			strconv.FormatUint(b.SealDeferredGas, 10),
 		}); err != nil {
 			return err
 		}

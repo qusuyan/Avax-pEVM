@@ -48,7 +48,10 @@ type CrossWorkerDebugEvent struct {
 	Seq        uint64
 	Sender     common.Address
 	TxGasLimit uint64 // tx.Gas(): the worst-case reservation findGap enforces
-	SchedGas   uint64 // Metadata.EffectiveGas: the span actually occupied
+	SchedGas   uint64 // Metadata.EffectiveGas: the transaction's clock gas and deferred gas together
+	// DeferredGas is the part of SchedGas that takes no room on the worker's
+	// clock: the task's footprint there is SchedGas - DeferredGas.
+	DeferredGas uint64
 
 	// Conflict floors computed for this candidate (0 = unconstrained).
 	ExecFloor     uint64
@@ -112,6 +115,7 @@ func (p *CrossWorkerTunablePolicy) debugDefer(candidate Candidate, reason string
 		Sender:        candidate.Sender,
 		TxGasLimit:    candidate.Tx.Gas(),
 		SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
+		DeferredGas:   candidate.Metadata.EffectiveDeferredGas(),
 		ExecFloor:     execFloor,
 		ValidateFloor: validateFloor,
 		QueueGasLimit: queueGasLimit,

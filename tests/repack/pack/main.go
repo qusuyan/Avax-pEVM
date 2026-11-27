@@ -57,7 +57,7 @@ func init() {
 	// flag.StringVar(&configJSONArg, "config", `{}`, "JSON VM config passed to the C-Chain VM.")
 	flag.StringVar(&summaryFileArg, "summary-file", "", "Optional path to write the packing summary JSON.")
 	flag.StringVar(&ibpFileArg, "ibp-file", "", "Optional path to write the per-block intra-block-parallelism (IBP) distribution as CSV.")
-	flag.StringVar(&txLogFileArg, "txlog-file", "", "Optional path to write the per-transaction placement log as CSV: source block and index, the block under construction on arrival, scheduler gas, and the emitted block, worker and start-gas position (one row per transaction; large).")
+	flag.StringVar(&txLogFileArg, "txlog-file", "", "Optional path to write the per-transaction placement log as CSV: source block and index, the block under construction on arrival, scheduler gas, the emitted block, worker and start-gas position, and the deferred part of the scheduler gas (one row per transaction; large).")
 	flag.StringVar(&candidateDumpArg, "candidate-dump", "", "Optional path to write the captured candidate stream for offline policy replay.")
 	flag.StringVar(&fillerControlArg, "filler-control", "ratio", "What -filler-p limits: ratio (the filler supply as a multiple of the stream: whole passes over the range while a whole unit of p remains and a last pass thinned to the fraction; declined fillers consume supply) or count (a cap on placed fillers: the range is cycled as often as needed; declines do not consume the cap).")
 	flag.Float64Var(&fillerPArg, "filler-p", 0, "Filler parameter p, read per -filler-control; replicas of the run's own input transactions are offered to force-emitted blocks (0 = no fillers; count control needs an integer). Cannot be combined with -candidate-dump.")

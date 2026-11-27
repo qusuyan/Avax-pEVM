@@ -2,13 +2,17 @@
 
 ## Status
 
-Implemented for the `deterministic` and `deterministic-block-stm` executors.
-Implemented on the executor side for `deterministic-prebuilt`; the schedule
-producer in `tests/repack` has not been updated yet (see
-[Prebuilt-schedule executor](#prebuilt-schedule-executor)).
+Implemented for the `deterministic`, `deterministic-block-stm` and
+`deterministic-prebuilt` executors, and for the schedule-emitting packing
+policies in `tests/repack` (see [Block building](#block-building)).
+Repacked chains built before this change carry schedules laid out for the old
+clock; they still replay (see
+[Prebuilt-schedule executor](#prebuilt-schedule-executor)) but have to be
+rebuilt to benefit.
 
-One problem is known and left open: see
-[TODO: the least-gas worker is no longer the worker with the most budget](#todo-the-least-gas-worker-is-no-longer-the-worker-with-the-most-budget).
+Two items are left open: the least-gas worker is no longer the worker with
+the most budget, and the gas-weighted parallelism metrics are not on the
+deferring clock. See [TODO](#todo).
 
 This design replaces, for `SSTORE` in the deterministic executors, the
 fixed scheduler-accounting charge of
@@ -61,7 +65,6 @@ worker's budget without counting on its clock.
 - Changing how any opcode other than `SSTORE` is accounted.
 - Changing consensus gas in any way.
 - Accounting for trie hashing or commit work on the worker clock.
-- Updating the packing policies in `tests/repack`. That is the next step.
 
 ## Design
 
@@ -200,7 +203,7 @@ the middle of an execution, so its outcome could depend on timing.
 
 None of this showed while two or more workers shared a block evenly: each
 carried about `1/W` of the gas, which left more than a gas limit of slack.
-Deferral removes the even split (see the TODO below), which is how the
+Deferral removes the even split (see [TODO](#todo)), which is how the
 problem surfaced.
 
 The commit check is now part of the admission (`gasAdmission.ConsumeGas`
@@ -220,10 +223,11 @@ The prebuilt executor replays a schedule that pins every task to a worker
 and a start gas, and fast-forwards a worker's clock to each task's scheduled
 start. That fast-forward counts against the worker's budget.
 
-Existing schedules are laid out by `tests/repack` with gas that counts
-`SSTORE` in full. Such a schedule places the next task on a worker after all
-of the gas the previous one consumes, so after an execution the worker
-reaches the next start short by at least what the execution deferred.
+Schedules built before `tests/repack` was aligned with this design (next
+section) are laid out with gas that counts `SSTORE` in full. Such a schedule
+places the next task on a worker after all of the gas the previous one
+consumes, so after an execution the worker reaches the next start short by
+at least what the execution deferred.
 Fast-forwarding over that gap and also lowering the limit by the deferred
 gas would count the same gas twice.
 
@@ -234,12 +238,9 @@ with full `SSTORE` gas, a worker's remaining gas at the start of each of its
 tasks is then what it was before this change. Deferred gas that no idle span
 follows stays charged against the limit.
 
-This keeps existing schedules replayable. It does not make them better:
-the schedule's positions still assume the old clock. The intended end state
-is that `tests/repack` lays schedules out with the deferring clock and
-reserves the deferred gas against each worker's limit itself, at which point
-the prebuilt executor's accounting for such schedules is the plain rule
-above. Until then two properties of the current state should be kept in mind:
+This keeps schedules laid out for the old clock replayable. It does not
+make them better, because their positions still assume the old clock. Two
+properties of replaying one should be kept in mind:
 
 - The equivalence with the old behaviour covers gas admission only, and
   assumes that validations do not re-execute. A re-execution ends at a lower
@@ -248,6 +249,104 @@ above. Until then two properties of the current state should be kept in mind:
 - A worker's clock now advances slowly through a write-heavy execution task
   and then jumps. A peer waiting to become the least-gas worker may
   therefore wait until that task ends where it used to wait for part of it.
+
+`tests/repack` now lays schedules out for the deferring clock and reserves
+the deferred gas against each worker's limit itself (next section). Such a
+schedule has no spans reserved for deferred gas, so absorption only applies
+to whatever idle spans it has for other reasons, where it makes the
+executor's admission more lenient than the policy's own accounting. Once no
+old-clock schedules need replaying, absorption can be removed and the
+executor's accounting for this executor becomes the plain rule above.
+
+### Block building
+
+The packing policies that emit a schedule (`CrossWorkerTunablePolicy` and
+`ConflictAwarePolicy`) lay a block out on the clock that the executor will
+run it on, and charge deferred gas against each worker's gas limit the way
+the executor does. The gas limit itself is the policy's own: the per-worker
+gas limit it is configured with, where the executor gives each worker the
+whole header gas limit (see [Known Limitations](#known-limitations)).
+
+**Metadata.** The builder's EVM defers `SSTORE` gas as a worker EVM does, so
+observing a candidate also measures how much of its gas is deferred:
+
+- `TxMetadata.GasUsed` is unchanged: receipt gas plus worst-case call stipend
+  inflation. It is what the transaction counts for against a gas limit: its
+  clock gas and deferred gas together.
+- `TxMetadata.DeferredGas` is the part of `GasUsed` that is deferred.
+- `TxMetadata.ClockGas` is the rest: how far the execution task advances its
+  worker's clock. It is never zero: an execution always advances the clock,
+  by the intrinsic gas at least, and the policies place execution tasks as
+  non-empty intervals. Metadata that claims all of a transaction's gas is
+  deferred is read as leaving one gas on the clock.
+
+The capture stream records `DeferredGas`, so offline replays lay blocks out
+the same way. Captures made before this change decode with zero deferred gas
+and replay as before.
+
+**Placement.** A transaction's gas is split in two for placement: its
+*clock gas*, which an execution task takes up on its worker's clock, and its
+*deferred gas*. Deferred gas lowers the worker's gas limit when the task that
+defers it ends, which is when the executor charges it. So the gas limit that
+a task sees is the per-worker gas limit less the deferred gas of the tasks
+before it on the worker. A candidate can be placed at a position if:
+
+1. Its transaction gas limit fits below the gas limit it sees:
+   `start + tx gas limit <= limit - deferred gas before it`. This mirrors the
+   executor's check when an execution starts.
+2. Its clock gas fits before the next task on the clock:
+   `start + clock gas <= start of the next task`.
+3. Every execution task after it still passes rule 1 once the candidate's
+   deferred gas has lowered the gas limit for it too.
+4. The worker's clock still ends below the gas limit less all of the
+   worker's deferred gas, the candidate's included. Rules 1 and 3 do not
+   imply this when the last task on the worker is a validation task, or a
+   transaction that call stipends make use more than its gas limit.
+
+The clock gas and deferred gas of the transactions executed on one worker
+therefore never add up to more than the per-worker gas limit, and a block's
+gas never exceeds `workers x limit`. With nothing deferred these are the
+rules from before deferral: rules 1 and 2 as they were, rule 4 only as the
+task's own end fitting below the gas limit, and rule 3 always holding.
+Placements are unchanged.
+
+Each worker's queue keeps its total deferred gas, and each task on it the
+deferred gas before it and the highest point that it or a later task needs
+the gas limit to stay above. Inserting a task updates them, so the search
+for a gap reads the four rules off the queue without adding up its tasks.
+Rule 3 only matters to the cross-worker policy, which places tasks into
+gaps; `ConflictAwarePolicy` appends to a queue and never has a task after
+the candidate.
+
+A transaction whose gas limit exceeds the per-worker limit widens the limit
+of the block it is placed in. The tasks already placed in such a block are
+held to the widened limit; each new candidate is still placed against its
+own.
+
+Validation tasks defer nothing and reserve nothing; they only have to stay
+below the worker's limit less the gas deferred on it.
+
+**What this buys.** A write-heavy transaction used to occupy its full gas on
+a worker's clock. Now it occupies a fraction of that, so more of the block's
+work overlaps in time. The gas limit is not relaxed: where the gas limit is
+what limits a block, it holds the same transactions as before in far less
+clock.
+The baseline cross-worker policy, whose scattered validation tasks fragment
+the workers' clocks, also fits more transactions, because shorter execution
+tasks fragment less.
+
+**Reporting.** `PackedBlock.QueueGasUsed` remains how far the schedule takes
+each worker's clock. (For `ConflictAwarePolicy` that is its watermark, one
+gas past the worker's last validation task, as before.)
+`PackedBlock.QueueDeferredGas` is the gas deferred on each worker, and
+padding and free-space figures subtract both. The schedule speedup metric,
+per block and in aggregate, compares clock work with the clock makespan;
+`BlockMetric.GasLimitSpan` is the most any worker uses of its gas limit, clock
+gas and deferred gas together. The tx log has a `deferred_gas` column, added as
+its last. The gas-weighted dependency chain metrics still use `GasUsed`, so
+they are unchanged and comparable across policies; they no longer correspond
+to time on the deferring clock, and the speedup metric can exceed the
+gas-weighted parallelism bound (`IBPGas`) that is derived from them.
 
 ### Interaction with `AlignSchedulerGasWithExecutionTime`
 
@@ -279,6 +378,26 @@ gas unchanged; reverts, out-of-gas, the reentrancy sentry, static calls and
 nested calls; accumulation across runs and `Reset`; other write opcodes
 unaffected with the alignment knob on and off.
 
+Block building (`tests/repack/deferred_gas_test.go`): the gap search's
+four rules; a randomized check, over all policy configurations and
+with transactions that use their whole gas limit, that every emitted block
+respects each worker's gas limit as the executor accounts for it and keeps
+dependent transactions in order; exact-fit cases, one gas either side, for
+each placement rule; blocks widened by an oversized transaction; the clock
+shrinking while the gas used against the gas limit does not; the metrics and the seal probe; the
+capture round trip.
+`tests/microbench` checks on real contract transactions that deferred gas is
+measured for storage writes and not for reads, that the clock gas a
+transaction is placed with is exactly how far a deterministic executor's
+worker clock advances when it runs it, and that the schedules replay on the
+prebuilt executor without re-execution.
+
+What these do not cover is the executor refusing a block that the policy
+considers within its gas limit: every replay runs with a header gas limit
+well above the policy's per-worker gas limit, so the executor's own check
+never binds there. The policy's accounting is checked against the rules
+stated above, not against an executor run at the limit.
+
 Executors (`blockexecutor/deferred_sstore_gas_test.go`,
 `blockexecutor/gas_admission_test.go`): admission arithmetic; charging at
 the end of an execution, including a failing one; identical receipts across
@@ -295,65 +414,23 @@ exact, longer, shorter and carried over, and after a re-execution.
   before it samples the worker's remaining gas, and the transaction's gas
   limit, which includes that intrinsic gas, must then still fit. In the
   example above `deterministic` with one worker now needs 207,220 where
-  `sequential` needs 186,218. This predates this design.
+  `sequential` needs 186,218: the 21,000, and 2 gas by which the worker's
+  clock is bumped after earlier tasks. This predates this design.
 - **Cold is the access-list notion**, as described above. It over-counts a
   slot that is cold for gas but already in the block-wide reader cache, and
   under-counts a slot that a transaction's access list pre-warmed.
 - **Only `SSTORE` is split.** `CREATE`, `CREATE2` and `SELFDESTRUCT` also
   price later trie work and still advance the clock in full.
+- **The packing policies do not reserve the execution pre-charge.** Rule 1
+  of their placement is the executor's check without the 21,000 gas of the
+  limitation above. The executor's per-worker budget is the whole header gas
+  limit, which comes from the chain's rules and is far above a worker's share
+  of a block, so this does not bind in practice. It also predates this
+  design.
 
-## TODO: the least-gas worker is no longer the worker with the most budget
+## TODO
 
-The deterministic schedulers give the next transaction to the worker with
-the least gas on its clock. While the clock counted all gas, that was also
-the worker that had used the least of its budget, and `W` workers each ended
-up with about `1/W` of a block's gas.
-
-With deferral the two are different quantities. A write-heavy transaction
-barely advances its worker's clock, so that worker is still the least-gas
-worker afterwards and takes the next transaction too, while its deferred gas
-piles up against its limit. The scheduler keeps choosing the worker with the
-least room.
-
-Example: a block of about 2.38M gas, with one transaction that burns about
-199k gas of plain computation followed by nine that each do ten cold
-`SSTORE`s (about 242k gas each, of which about 42k advances the clock and
-200k is deferred). Measured with the `deterministic` executor and two
-workers:
-
-| | Worker 0 | Worker 1 |
-| --- | --- | --- |
-| Clock counts all gas | about 1.17M used | about 1.21M used |
-| With deferral | 284k on the clock + 400k deferred = 0.68M used | 297k on the clock + 1.40M deferred = 1.70M used |
-
-The clocks stay level, as the scheduler intends, but worker 1 carries about
-71% of the block. The split is more lopsided the less of an `SSTORE`'s price
-stays on the clock: with every `SSTORE` advancing the clock by only 100 gas,
-cold or not, worker 1 carried about 91% of this block.
-
-Removing the commit-time check dealt with the case this first showed up in,
-where nothing was re-executed. What remains:
-
-- Every worker's budget is the whole block gas limit, and a worker's use is
-  at most the gas of the transactions before the one it is starting, so
-  lopsided load alone does not make a block that fits its limit fail (up to
-  the 21,000 gas noted above).
-- But the gas of rejected executions stays charged, and it now lands on a
-  worker that may have almost no room left. Before, each worker had about
-  `(1 - 1/W)` of the limit as slack for that. A nearly full block with
-  skewed `SSTORE` load and a re-execution on the loaded worker can therefore
-  still fail with "gas limit reached", in `deterministic` when the execution
-  starts and in `deterministic-block-stm` when the worker claims it.
-
-Fixing this means the scheduler has to take the budget into account and not
-only the clock. One direction, not designed yet: a worker that cannot afford
-the next transaction steps aside instead of failing the block, so that
-selection is by least clock among the workers that can still afford it, and
-the block fails only if none can. A worker's remaining budget depends only
-on its own history, so this can stay deterministic. Open points include how
-a worker that steps aside in `deterministic` hands off validation of what it
-executed without holding the least-gas position, and how the claim and
-fast-forward logic of `deterministic-block-stm` treat a worker that can no
-longer claim executions.
-
-Left as a TODO.
+Open items are tracked in
+[deferred_sstore_gas_todo.md](deferred_sstore_gas_todo.md): the least-gas
+worker no longer being the worker with the most budget, and the gas-weighted
+parallelism metrics still weighing a dependency chain by all of its gas.

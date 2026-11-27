@@ -19,8 +19,9 @@ import (
 // restore between every experiment.
 //
 // What is captured per candidate is everything a policy reads from a
-// Candidate: the gas limit (tx.Gas()), the scheduler gas (Metadata.GasUsed),
-// the read/write access sets, plus the consensus receipt gas that feeds the
+// Candidate: the gas limit (tx.Gas()), the scheduler gas (Metadata.GasUsed)
+// and how much of it is deferred (Metadata.DeferredGas), the read/write access
+// sets, plus the consensus receipt gas that feeds the
 // utilization numerator (block.GasUsed()). Access keys are interned to 64-bit
 // FNV-1a hashes; policies only test set membership/equality, never interpret
 // the key bytes, so the hash is a lossless substitute and keeps the dump small.
@@ -55,7 +56,8 @@ type CandidateRecord struct {
 	BatchID       uint64
 	Index         int    // position within the source block (Candidate.SourceIndex)
 	GasLimit      uint64 // tx.Gas()
-	SchedulerGas  uint64 // Metadata.GasUsed (placement gas)
+	SchedulerGas  uint64 // Metadata.GasUsed (what the tx counts for against a worker's gas limit)
+	DeferredGas   uint64 // Metadata.DeferredGas (the part of SchedulerGas off the worker clock)
 	ReceiptGas    uint64 // receipt.GasUsed (utilization numerator)
 	SenderHash    uint64 // FNV-64 of the sender address (identity only)
 	ReadKeys      []uint64
@@ -118,6 +120,7 @@ func (c *CaptureWriter) ObserveCandidate(candidate Candidate) error {
 		Index:         candidate.SourceIndex,
 		GasLimit:      candidate.Tx.Gas(),
 		SchedulerGas:  candidate.Metadata.GasUsed,
+		DeferredGas:   candidate.Metadata.DeferredGas,
 		SenderHash:    hashAccessKey(string(candidate.Sender.Bytes())),
 		ReadKeys:      hashAccessSet(candidate.Metadata.ReadSet),
 		WriteKeys:     hashAccessSet(candidate.Metadata.WriteSet),

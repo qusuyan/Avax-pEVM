@@ -24,6 +24,7 @@ import (
 type offlineCandidate struct {
 	tx           *types.Transaction
 	schedulerGas uint64
+	deferredGas  uint64
 	receiptGas   uint64
 	sender       common.Address
 	read         AccessSet
@@ -50,6 +51,7 @@ func newOfflineCandidate(rec *CandidateRecord) *offlineCandidate {
 	return &offlineCandidate{
 		tx:           types.NewTransaction(rec.Sequence, offlineDummyTo, nil, rec.GasLimit, nil, nil),
 		schedulerGas: rec.SchedulerGas,
+		deferredGas:  rec.DeferredGas,
 		receiptGas:   rec.ReceiptGas,
 		sender:       sender,
 		read:         accessSetFromHashes(rec.ReadKeys),
@@ -106,7 +108,7 @@ func (a *offlineAssembler) ObserveCandidate(tx *types.Transaction, batchID uint6
 	}
 	return Candidate{
 		Tx:       tx,
-		Metadata: TxMetadata{GasUsed: oc.schedulerGas, ReadSet: oc.read, WriteSet: oc.write, CommWriteSet: oc.comm},
+		Metadata: TxMetadata{GasUsed: oc.schedulerGas, DeferredGas: oc.deferredGas, ReadSet: oc.read, WriteSet: oc.write, CommWriteSet: oc.comm},
 		BatchID:  batchID,
 		Sequence: sequence,
 		Sender:   oc.sender,

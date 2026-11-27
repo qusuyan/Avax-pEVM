@@ -30,6 +30,9 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 // tunableConfigs registers the named cross-worker knob configurations explored
 // in the utilization investigation. Each isolates one or more knobs from the
 // brief so they can be measured against the baseline.
+//
+// Every one of them has the stranded-gap guard on, with the default tolerance
+// (CrossWorkerTunableConfig.StrandedGasTolerance): none sets AllowStranding.
 var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// cw_baseline is the cross-worker baseline placement (ExecMinGap + ValMinGap) —
 	// the former standalone CrossWorkerConflictPolicy, now a tunable config. The

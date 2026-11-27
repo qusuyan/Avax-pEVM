@@ -33,6 +33,10 @@ const (
 	// CWReasonNoFitExec means chooseExecWorker found no worker that can host the
 	// execution reservation at or above execFloor.
 	CWReasonNoFitExec = "nofit-exec"
+	// CWReasonStrand means the rules allow an execution placement at or above
+	// execFloor, but the stranded-gap guard declined every one of them
+	// (CrossWorkerTunableConfig.StrandedGasTolerance).
+	CWReasonStrand = "strand"
 	// CWReasonNoFitVal means the execution slot was found but chooseValWorker
 	// found no worker for the validation task at or above validateFloor.
 	CWReasonNoFitVal = "nofit-val"

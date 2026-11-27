@@ -95,3 +95,44 @@ What to decide:
 - If so, whether to switch `LongestGasChain` and `IBPGas` to clock gas, or
   to report a second, clock-weighted chain next to them so that old and new
   runs can still be compared.
+
+## 3. Idle clock does not take up deferred gas
+
+Status: open. Affects block building; a fix changes the deterministic
+executors' admission rule.
+
+A worker's gas limit is charged for where its clock is, idle spans included,
+and for its deferred gas on top. So a gap on a worker's clock is lost twice
+over to a transaction that defers gas: the gap itself is idle clock that has
+already counted against the limit, and the transaction's deferred gas still
+has to fit above every task that follows the gap (rule 3 of the placement in
+the design doc). Before deferral a transaction's whole gas went into the gap
+and cost nothing more.
+
+The stranded-gap guard (design doc, "Stranded gaps") keeps the packing policy
+from opening gaps it cannot fill again. It is a heuristic and it has a cost:
+it defers transactions that the rules would place.
+
+A direction that removes the cause, not designed yet: count a worker as
+having used `max(clock, gas of the tasks it ran)` of its limit, so that idle
+clock takes up deferred gas. The check at the start of an execution becomes
+`max(clock, clock gas + deferred gas so far) + tx gas limit <= limit`. Per
+worker, the gas of its transactions still never exceeds the limit and neither
+does its clock, so a block's gas still never exceeds `workers x limit`. A gap
+is then self-contained again up to its own size: placing into it cannot
+break a later task while the gas placed before that task stays below where
+it starts.
+
+In an offline what-if (the packing policy with these rules, no guard, on the
+same inputs as the table in the design doc) blocks came out fuller than with
+the guard or before deferral: 96-99% full on the three microbench captures,
+and 261, 130 and 98 blocks for the mainnet range at 4, 8 and 16 workers
+(268, 141 and 118 with the guard). With fillers at ratio 1.2, from an offline
+stand-in for the replica filler source, the 16-worker run reached 92%
+utilization against 83% with the guard.
+
+Open points: the executors' `gasAdmission` would have to track the gas a
+worker's tasks used next to its clock, for `deterministic` and
+`deterministic-block-stm` as well as the prebuilt executor; whether gas
+charged for a rejected execution counts as used; and how the validation
+tasks' gas enters.

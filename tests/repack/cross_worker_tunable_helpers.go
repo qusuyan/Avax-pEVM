@@ -2,6 +2,7 @@ package repack
 
 import (
 	"fmt"
+	"math/bits"
 	"sort"
 )
 
@@ -58,7 +59,8 @@ type execRequest struct {
 
 // crossQueueState is the per-worker schedule. tasks is sorted ascending by
 // startGas with no overlapping entries; tasks are added with insertTask only,
-// which also keeps deferredGas and the tasks' deferredBefore and reservedFrom.
+// which also keeps the queue's gas totals and the tasks' deferredBefore and
+// reservedFrom.
 // isFull marks a queue that cannot host the
 // current candidate's worst-case reservation at or above its applicable floor;
 // when every queue is marked full the policy emits the current block.
@@ -69,6 +71,8 @@ type crossQueueState struct {
 	// deferredGas is the deferred gas of all of the execution tasks on the
 	// queue. It does not depend on the order the tasks are in.
 	deferredGas uint64
+	// busyGas is the clock gas that the queue's tasks take up.
+	busyGas uint64
 }
 
 // maxEnd is the highest endGas across the queue's tasks (zero for an empty
@@ -78,6 +82,22 @@ func (q *crossQueueState) maxEnd() uint64 {
 		return 0
 	}
 	return q.tasks[len(q.tasks)-1].endGas
+}
+
+// idleGas is the clock gas below the end of the queue's last task that no
+// task takes up: the gaps between its tasks.
+func (q *crossQueueState) idleGas() uint64 {
+	return q.maxEnd() - q.busyGas
+}
+
+// reservedTo is the highest point that any execution task on the queue needs
+// the gas limit to stay above (see queueEntry.reservedFrom); zero if the queue
+// has none.
+func (q *crossQueueState) reservedTo() uint64 {
+	if len(q.tasks) == 0 {
+		return 0
+	}
+	return q.tasks[0].reservedFrom
 }
 
 // insertTask inserts a task into a queue's sorted task list and brings the
@@ -100,6 +120,7 @@ func (q *crossQueueState) insertTask(entry queueEntry) {
 	copy(q.tasks[at+1:], q.tasks[at:len(q.tasks)-1])
 	q.tasks[at] = entry
 	q.deferredGas += entry.deferredGas
+	q.busyGas += endGas - startGas
 
 	// deferredBefore is a running sum from the front of the queue, reservedFrom
 	// a running maximum from its end.
@@ -234,6 +255,121 @@ func (b *crossBlockState) findGap(worker int, lo uint64, req execRequest, queueG
 		proposed = prevEnd
 		i++
 	}
+}
+
+// Stranded gaps.
+//
+// A gap on a worker's clock can be backfilled only while the execution tasks
+// above it have room for the deferred gas of what goes into it: (3) of
+// findGap. The room a queue has for that is its slack, the gas limit less the
+// highest point that any of its tasks needs the gas limit to stay above. A
+// task placed high on a queue with little slack strands the gaps below it:
+// nothing that defers gas can go into them any more.
+//
+// The rules allow such placements. The usual one is a candidate that a
+// dependency keeps from starting before a point high on the clock. The worker
+// its dependency ran on has no room for it any more, because of the gas
+// deferred there; a worker that has deferred less still has, so the candidate
+// goes there, far above that worker's last task and with little slack left
+// above it. Before gas was deferred every worker had the same limit and such
+// a candidate fitted on none.
+//
+// strandedGas and newlyStrandedGas put a number on what a placement strands,
+// so that the policy can decline it
+// (CrossWorkerTunableConfig.StrandedGasTolerance). They are estimates, and
+// they do not affect which placements are valid.
+//
+// The slack is the room that (3) leaves, which is not the room at the top of
+// the worker: (3) holds each task's whole gas limit, and where gas limits are
+// well above the gas used the top of a worker looks free long after the
+// reservations have closed it.
+
+// deferredRatio is how much gas a transaction defers for the gas it puts on
+// the clock, as a pair of amounts: deferredGas for every clockGas.
+type deferredRatio struct {
+	deferredGas uint64
+	clockGas    uint64
+}
+
+// strandedGas estimates how much of a queue's idle clock gas can no longer be
+// backfilled, for a queue with idleGas of gaps and slack of room for deferred
+// gas.
+//
+// Backfilling takes a transaction's clock gas out of a gap and its deferred
+// gas out of the slack. If what backfills defers at backfill's ratio, the
+// slack pays for slack * clockGas / deferredGas of the gaps, and the rest is
+// stranded. A ratio that defers nothing strands nothing.
+//
+// Every gap is counted against the queue's one slack, as if it lay below the
+// queue's highest reservation. A gap above that task has more room than that,
+// so this errs towards calling gas stranded.
+func strandedGas(idleGas, slack uint64, backfill deferredRatio) uint64 {
+	if backfill.deferredGas == 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(slack, backfill.clockGas)
+	if hi >= backfill.deferredGas {
+		// The slack pays for more gap than a clock can hold.
+		return 0
+	}
+	fillable, _ := bits.Div64(hi, lo, backfill.deferredGas)
+	if fillable >= idleGas {
+		return 0
+	}
+	return idleGas - fillable
+}
+
+// newlyStrandedGas estimates how much more of a worker's idle clock gas is
+// stranded once the candidate's execution task is placed at startGas, a
+// position that findGap returned for it, than is stranded now. backfill is the
+// ratio that strandedGas goes by.
+//
+// Placed above every task, the candidate opens a gap from the worker's last
+// task up to startGas, and the gas limit has to stay above its own
+// reservation. Placed into a gap, it takes its clock gas out of the gap, and
+// its deferred gas raises the reservation of every task after it.
+func (b *crossBlockState) newlyStrandedGas(worker int, startGas uint64, req execRequest, queueGasLimit uint64, backfill deferredRatio) uint64 {
+	q := &b.queues[worker]
+	limit := max(b.blockGasLimit, queueGasLimit)
+	slack := func(reserved uint64) uint64 {
+		if reserved >= limit {
+			return 0
+		}
+		return limit - reserved
+	}
+	idleGas, reserved := q.idleGas(), q.reservedTo()
+	before := strandedGas(idleGas, slack(reserved), backfill)
+
+	at := sort.Search(len(q.tasks), func(i int) bool {
+		return q.tasks[i].startGas >= startGas
+	})
+	if at == len(q.tasks) {
+		idleGas += startGas - q.maxEnd()
+		reserved = max(reserved, startGas+req.txGasLimit+q.deferredGas)
+	} else {
+		next := &q.tasks[at]
+		idleGas -= req.clockGas
+		reserved = max(reserved, startGas+req.txGasLimit+next.deferredBefore, next.reservedFrom+req.deferredGas)
+	}
+	after := strandedGas(idleGas, slack(reserved), backfill)
+	if after <= before {
+		return 0
+	}
+	return after - before
+}
+
+// endOfTaskFrom returns the end of the first task on the queue that starts at
+// or above startGas: where a gap search resumes to look past the gap that
+// startGas is in. It reports false if there is no such task, that is, if
+// startGas is above every task.
+func (q *crossQueueState) endOfTaskFrom(startGas uint64) (uint64, bool) {
+	at := sort.Search(len(q.tasks), func(i int) bool {
+		return q.tasks[i].startGas >= startGas
+	})
+	if at == len(q.tasks) {
+		return 0, false
+	}
+	return q.tasks[at].endGas, true
 }
 
 // findValGap is the validation-side analogue of findGap: it walks a worker's

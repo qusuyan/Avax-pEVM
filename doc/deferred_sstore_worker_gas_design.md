@@ -326,6 +326,76 @@ own.
 Validation tasks defer nothing and reserve nothing; they only have to stay
 below the worker's limit less the gas deferred on it.
 
+**Stranded gaps.** Rule 3 ties a gap on a worker's clock to what is above
+it: a gap can be backfilled only while every execution task above it has room
+left for the deferred gas of what goes in. That room is the worker's *slack*:
+the gas limit less the highest point that any of its tasks needs the limit to
+stay above. A task placed high on a worker with little slack strands the gaps
+below it for every transaction that defers gas. Before deferral a gap was
+self-contained: what fitted in it could go in.
+
+The rules allow such placements, and deferral invites them. Workers that have
+deferred different amounts have different limits left. A transaction that a
+dependency holds back to a point high on the clock may no longer fit on the
+worker its dependency ran on and still fit on one that has deferred less, far
+above that worker's last task and with little slack left above itself. Before
+deferral it fitted on no worker and waited for the next block. A chain of
+dependent transactions does this link after link, each time on another
+worker, and the block seals with much of its workers' clocks idle.
+
+The cross-worker policy therefore declines an execution placement that would
+strand too much: the *stranded-gap guard*. For a worker it estimates the
+stranded gas as
+
+    idle gas - slack * clock gas / deferred gas    (not below zero)
+
+where the idle gas is the clock gas below the worker's last task that no task
+takes up, and `clock gas / deferred gas` is the inverse of
+`BackfillDeferredRatio`: how much gas the transactions that would backfill a
+gap are taken to defer for each gas they put on the clock. The slack pays for
+that much gap. The ratio is configured, 0.26 unless set, which is what the
+transactions of mainnet blocks 67,000,001-67,010,000 average; it is a
+property of the workload and not read off the block. A placement is declined
+if it raises the estimate by more than `StrandedGasTolerance`, 500,000 gas
+unless configured. The search then tries the next position up on the same
+worker. A candidate left without a placement is deferred to a later block, as
+one that fits nowhere is, and the block stays open. With the guard on,
+`ExecLazyOpen` also breaks ties among lanes that offer the same start by the
+smallest gap the placement opens. `AllowStranding` turns both off.
+
+The slack is the room that rule 3 leaves, not the room at the top of the
+worker. Rule 3 holds each task's whole gas limit, and where gas limits are
+well above the gas used, as on mainnet, the top of a worker looks free long
+after the reservations have closed it. A guard that went by the room at the
+top recovered a small part of what this one does on the mainnet range.
+
+The guard does not change which placements are valid; it passes over some of
+them. It never declines a block's first transaction: on an empty worker a
+placement at the start of the clock opens no gap. It goes by the configured
+ratio whether or not the block has deferred anything, so it also declines in
+a block that defers nothing, where no gap can in fact be stranded. It is on
+for every cross-worker configuration. `ConflictAwarePolicy` appends to its
+queues and opens no gaps.
+
+What it buys and what it costs, from offline replays with `cw_lazyopen75` and
+20M gas per worker:
+
+| | Guard off | Guard on |
+| --- | --- | --- |
+| Microbench capture, Zipf 1.0, 8 workers: block fill | 81% | 95% |
+| Microbench capture, Zipf 1.5, 8 workers: block fill | 58% | 97% |
+| Microbench capture, Zipf 1.5, 16 workers: block fill | 51% | 97% |
+| Mainnet blocks 67,000,001-67,010,000, 4 workers: blocks needed | 285 | 268 |
+| The same, 8 workers | 151 | 141 |
+| The same, 16 workers | 109 | 118 |
+| The same, 16 workers: transactions in the first block | 2,368 | 3,157 |
+
+Declining has a cost: a declined transaction waits, and a chain gets fewer of
+its links into a block. Where a stream is limited by its chains and not by
+gas, as the mainnet range is at 16 workers, blocks are fuller but more of
+them are force-emitted at the lookahead boundary to drain what waited. The
+tolerance is there because small strandings are not worth that.
+
 **What this buys.** A write-heavy transaction used to occupy its full gas on
 a worker's clock. Now it occupies a fraction of that, so more of the block's
 work overlaps in time. The gas limit is not relaxed: where the gas limit is
@@ -386,6 +456,13 @@ dependent transactions in order; exact-fit cases, one gas either side, for
 each placement rule; blocks widened by an oversized transaction; the clock
 shrinking while the gas used against the gas limit does not; the metrics and the seal probe; the
 capture round trip.
+The stranded-gap guard (`tests/repack/stranded_gap_test.go`): the estimate,
+and that what it predicts for a placement is what the queue shows once the
+task is on it; a chain's link declined on the worker it would strand a gap
+on, with the tolerance one gas either side and under several ratios; the
+guard declining in a block that defers nothing; and, with the guard as strict
+as it goes, every configuration still emitting valid blocks and packing every
+transaction.
 `tests/microbench` checks on real contract transactions that deferred gas is
 measured for storage writes and not for reads, that the clock gas a
 transaction is placed with is exactly how far a deterministic executor's
@@ -428,9 +505,17 @@ exact, longer, shorter and carried over, and after a re-execution.
   of a block, so this does not bind in practice. It also predates this
   design.
 
+- **The stranded-gap guard is an estimate.** It assumes that what backfills
+  a gap defers at one configured ratio, whatever the block holds, and it
+  counts every gap on a worker against that worker's one slack. A workload
+  that defers much more or much less than the ratio assumes needs the ratio
+  set for it. The guard works around rule 3's coupling of a gap to the tasks
+  above it; it does not remove it.
+
 ## TODO
 
 Open items are tracked in
 [deferred_sstore_gas_todo.md](deferred_sstore_gas_todo.md): the least-gas
-worker no longer being the worker with the most budget, and the gas-weighted
-parallelism metrics still weighing a dependency chain by all of its gas.
+worker no longer being the worker with the most budget, the gas-weighted
+parallelism metrics still weighing a dependency chain by all of its gas, and
+idle clock not taking up deferred gas.

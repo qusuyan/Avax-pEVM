@@ -55,7 +55,10 @@ const (
 	// stay available as dedicated homes for large-reservation singletons instead
 	// of being nibbled by small round-robin fills — the premature-seal
 	// investigation's lazy-lane-opening proposal. Ranked by
-	// (emptyFlag, startGas, workerID).
+	// (emptyFlag, startGas, gap, workerID): among lanes that offer the same
+	// start, the one where the placement opens the smallest gap. With
+	// AllowStranding the gap is left out of the ranking, as it was before the
+	// stranded-gap guard.
 	ExecLazyOpen
 )
 
@@ -156,7 +159,51 @@ type CrossWorkerTunableConfig struct {
 	// held in reserve for candidates that fit no opened lane. 0 keeps the fully
 	// lazy behavior (the first tx opens lane 0, reserve = W-1).
 	LazyOpenWarmFrac float64
+
+	// StrandedGasTolerance and AllowStranding set the stranded-gap guard,
+	// which is on unless AllowStranding is set.
+	//
+	// With deferred gas, a placement can leave gaps on a worker's clock that
+	// can never be backfilled (see "Stranded gaps" in
+	// cross_worker_tunable_helpers.go). The guard declines an execution
+	// placement that would strand more than StrandedGasTolerance of a
+	// worker's idle clock gas, by the estimate of newlyStrandedGas. A
+	// candidate with no other placement is deferred to a later block, as one
+	// that fits nowhere is; the block stays open. Zero selects
+	// DefaultStrandedGasTolerance; 1 is the strictest setting.
+	//
+	// The guard never declines the first transaction of a block: on an empty
+	// worker a placement at the start of the clock opens no gap.
+	StrandedGasTolerance uint64
+	// BackfillDeferredRatio is what the guard's estimate assumes of the
+	// transactions that would backfill a gap: how much gas they defer for
+	// each gas they put on the clock. A gap can be backfilled as far as the
+	// worker has room for that deferred gas. Zero selects
+	// DefaultBackfillDeferredRatio. It is a property of the workload, not of
+	// the block: the guard goes by it from the first transaction on, whether
+	// or not the block has deferred anything yet.
+	BackfillDeferredRatio float64
+	// AllowStranding turns the stranded-gap guard off: every placement that
+	// the rules allow is taken, as before the guard.
+	AllowStranding bool
 }
+
+// DefaultStrandedGasTolerance is the stranded-gap guard's tolerance when
+// CrossWorkerTunableConfig.StrandedGasTolerance is zero. Declining costs
+// something too: a declined transaction waits for a later block, and a chain
+// of dependent transactions gets through fewer of its links per block. Small
+// strandings are not worth that. 500,000 gas is 2.5% of a 20M-gas worker.
+const DefaultStrandedGasTolerance uint64 = 500_000
+
+// DefaultBackfillDeferredRatio is the stranded-gap guard's
+// CrossWorkerTunableConfig.BackfillDeferredRatio when that is zero: 0.26 gas
+// deferred for each gas on the clock, which is what the transactions of
+// mainnet blocks 67,000,001-67,010,000 average.
+const DefaultBackfillDeferredRatio = 0.26
+
+// backfillRatioClockGas is the clock gas that the configured ratio is turned
+// into an amount of deferred gas for (see deferredRatio).
+const backfillRatioClockGas = 1_000_000
 
 type CrossWorkerTunablePolicy struct {
 	constraints Constraints
@@ -206,6 +253,14 @@ type CrossWorkerTunablePolicy struct {
 	// ExecLazyOpen (ceil(LazyOpenWarmFrac * Workers)); lanes with workerID below
 	// it count as opened even while empty. 0 = fully lazy.
 	lazyOpenWarm int
+	// strandGuard is whether the stranded-gap guard is on,
+	// strandedGasTolerance what it tolerates, and backfill the ratio its
+	// estimate goes by (see CrossWorkerTunableConfig.StrandedGasTolerance and
+	// BackfillDeferredRatio). backfill is the zero ratio with the guard off,
+	// under which nothing counts as stranded.
+	strandGuard          bool
+	strandedGasTolerance uint64
+	backfill             deferredRatio
 }
 
 func (p *CrossWorkerTunablePolicy) Name() string { return p.config.PolicyName }
@@ -228,6 +283,22 @@ func NewCrossWorkerTunablePolicy(constraints Constraints, config CrossWorkerTuna
 			warm = int(constraints.Workers)
 		}
 		p.lazyOpenWarm = warm
+	}
+	p.strandGuard = !config.AllowStranding
+	p.strandedGasTolerance = config.StrandedGasTolerance
+	if p.strandedGasTolerance == 0 {
+		p.strandedGasTolerance = DefaultStrandedGasTolerance
+	}
+	ratio := config.BackfillDeferredRatio
+	if ratio == 0 {
+		ratio = DefaultBackfillDeferredRatio
+	}
+	// The ratio has to come out as a whole, non-zero amount of deferred gas.
+	if !(ratio >= 1.0/backfillRatioClockGas && ratio <= 1e6) {
+		return nil, fmt.Errorf("backfill deferred ratio %v is not between %v and 1e6", ratio, 1.0/backfillRatioClockGas)
+	}
+	if p.strandGuard {
+		p.backfill = deferredRatio{deferredGas: uint64(math.Round(ratio * backfillRatioClockGas)), clockGas: backfillRatioClockGas}
 	}
 	p.resetCurrent()
 	return p, nil
@@ -338,9 +409,15 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		queueGasLimit = minSingletonGas
 	}
 
-	eWorker, eStart, ePrevEnd := p.chooseExecWorker(execFloor, exec, queueGasLimit)
+	eWorker, eStart, ePrevEnd, declined := p.chooseExecWorker(execFloor, exec, queueGasLimit)
 	if eWorker < 0 {
-		return p.handleNoFit(candidate, CWReasonNoFitExec, execFloor, validateFloor, exec, queueGasLimit)
+		// A candidate that the stranded-gap guard left without a placement is
+		// handled as one that fits nowhere, under its own reason.
+		reason := CWReasonNoFitExec
+		if declined {
+			reason = CWReasonStrand
+		}
+		return p.handleNoFit(candidate, reason, execFloor, validateFloor, exec, queueGasLimit)
 	}
 	eEnd := eStart + exec.clockGas
 
@@ -383,15 +460,28 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	return PushResult{CandidateIncluded: true}, nil
 }
 
-// chooseExecWorker returns (worker, startGas, prevEnd). prevEnd is the end of
-// the task immediately preceding the chosen slot (or 0), used by Knob C1.
-func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor uint64, exec execRequest, queueGasLimit uint64) (int, uint64, uint64) {
+// chooseExecWorker returns (worker, startGas, prevEnd, declined). prevEnd is
+// the end of the task immediately preceding the chosen slot (or 0), used by
+// Knob C1. declined reports that the stranded-gap guard turned down a
+// placement that the rules allow; with worker -1 it is why the candidate has
+// no placement.
+func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor uint64, exec execRequest, queueGasLimit uint64) (int, uint64, uint64, bool) {
 	best := -1
 	var bestStart, bestPrevEnd uint64
 	var bestKey execRankKey
+	declined := false
 	for i := range p.queues {
 		q := &p.queues[i]
 		startGas, gap, ok := p.findGap(i, execFloor, exec, queueGasLimit)
+		// Pass over the positions that would strand too much of the worker's
+		// idle clock gas, for the next one up on the same worker.
+		for ok && p.newlyStrandedGas(i, startGas, exec, queueGasLimit, p.backfill) > p.strandedGasTolerance {
+			declined = true
+			var resume uint64
+			if resume, ok = q.endOfTaskFrom(startGas); ok {
+				startGas, gap, ok = p.findGap(i, resume, exec, queueGasLimit)
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -404,15 +494,15 @@ func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor uint64, exec execR
 		}
 	}
 	if best == -1 {
-		return -1, 0, 0
+		return -1, 0, 0, declined
 	}
-	return best, bestStart, bestPrevEnd
+	return best, bestStart, bestPrevEnd, declined
 }
 
-// execRankKey is a 3-level lexicographic ranking key for exec-worker selection,
+// execRankKey is a 4-level lexicographic ranking key for exec-worker selection,
 // all levels compared ascending (descending components are stored negated). The
 // strategy decides what each level holds; see execKey.
-type execRankKey struct{ a, b, c int64 }
+type execRankKey struct{ a, b, c, d int64 }
 
 func (k execRankKey) less(o execRankKey) bool {
 	if k.a != o.a {
@@ -421,7 +511,10 @@ func (k execRankKey) less(o execRankKey) bool {
 	if k.b != o.b {
 		return k.b < o.b
 	}
-	return k.c < o.c
+	if k.c != o.c {
+		return k.c < o.c
+	}
+	return k.d < o.d
 }
 
 func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore uint64, workerID int) execRankKey {
@@ -429,16 +522,16 @@ func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore u
 	case ExecBestFit:
 		// Tightest fit: prefer the highest startGas (consolidate onto fuller
 		// workers, keep emptier workers free for large future candidates).
-		return execRankKey{int64(gap), -int64(startGas), int64(workerID)}
+		return execRankKey{a: int64(gap), b: -int64(startGas), c: int64(workerID)}
 	case ExecWorstFit:
 		// Spread: prefer the worker that ends emptiest after placement.
-		return execRankKey{int64(gap), int64(endAfter), int64(workerID)}
+		return execRankKey{a: int64(gap), b: int64(endAfter), c: int64(workerID)}
 	case ExecLeastLoaded:
 		// Balance primary: emptiest worker first, then smallest gap.
-		return execRankKey{int64(loadBefore), int64(gap), int64(workerID)}
+		return execRankKey{a: int64(loadBefore), b: int64(gap), c: int64(workerID)}
 	case ExecMinGapLoadTie:
 		// Backfill primary (min gap), but spread on ties by least-loaded worker.
-		return execRankKey{int64(gap), int64(loadBefore), int64(workerID)}
+		return execRankKey{a: int64(gap), b: int64(loadBefore), c: int64(workerID)}
 	case ExecLazyOpen:
 		// Opened lanes first at the earliest feasible start; a reserve lane is a
 		// last resort, so the reserve shrinks only when nothing opened fits. A
@@ -449,9 +542,16 @@ func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore u
 		if loadBefore == 0 && workerID >= p.lazyOpenWarm {
 			reserved = 1
 		}
-		return execRankKey{reserved, int64(startGas), int64(workerID)}
+		if !p.strandGuard {
+			return execRankKey{a: reserved, b: int64(startGas), c: int64(workerID)}
+		}
+		// A candidate that a dependency keeps from starting earlier has the
+		// same start on every lane that is free there. Of those, take the lane
+		// where the task below it ends closest: the placement opens the
+		// smallest gap there, and a small gap is less to backfill.
+		return execRankKey{a: reserved, b: int64(startGas), c: int64(gap), d: int64(workerID)}
 	default: // ExecMinGap
-		return execRankKey{int64(gap), int64(startGas), int64(workerID)}
+		return execRankKey{a: int64(gap), b: int64(startGas), c: int64(workerID)}
 	}
 }
 

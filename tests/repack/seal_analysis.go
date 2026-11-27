@@ -46,7 +46,7 @@ type SealBlockRecord struct {
 	// floor is ignored. It is the policy's own gap search from gas 0, so it
 	// applies the worker's gas limit, deferred gas included, as the policy does.
 	SealExecFits []bool
-	SealReason   string // CWReasonNoFitExec / CWReasonNoFitVal
+	SealReason   string // CWReasonNoFitExec / CWReasonNoFitVal / CWReasonStrand
 	HasSeal      bool
 
 	// Deferral traffic attributed to this block: the deferrals the policy
@@ -58,6 +58,7 @@ type SealBlockRecord struct {
 	DeferOrder       int
 	DeferGap         int
 	DeferOversized   int
+	DeferStrand      int
 	MaxDeferGasLimit uint64
 
 	// PendingAfter is the builder's pending-queue length right after this block
@@ -187,6 +188,8 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 					rec.DeferGap++
 				case CWReasonOversized:
 					rec.DeferOversized++
+				case CWReasonStrand:
+					rec.DeferStrand++
 				}
 				if ev.TxGasLimit > rec.MaxDeferGasLimit {
 					rec.MaxDeferGasLimit = ev.TxGasLimit

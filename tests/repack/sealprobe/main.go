@@ -169,15 +169,16 @@ func report(pname string, w uint64, res repack.SealProbeResult) {
 	}
 
 	// Deferral traffic.
-	var deferEvents, deferDistinct, nfExec, nfVal int
+	var deferEvents, deferDistinct, nfExec, nfVal, strand int
 	for _, b := range res.Blocks {
 		deferEvents += b.DeferEvents
 		deferDistinct += b.DeferDistinct
 		nfExec += b.DeferNoFitExec
 		nfVal += b.DeferNoFitVal
+		strand += b.DeferStrand
 	}
-	fmt.Printf("  defer events=%d (distinct-per-block sum=%d) nofit-exec=%d nofit-val=%d\n",
-		deferEvents, deferDistinct, nfExec, nfVal)
+	fmt.Printf("  defer events=%d (distinct-per-block sum=%d) nofit-exec=%d nofit-val=%d strand=%d\n",
+		deferEvents, deferDistinct, nfExec, nfVal, strand)
 
 	// Pending backlog trajectory.
 	if len(res.Batches) > 0 {
@@ -342,7 +343,7 @@ func writeBlocksCSV(path string, blocks []repack.SealBlockRecord) error {
 		"has_seal", "seal_seq", "seal_gas_limit", "seal_sched_gas", "seal_exec_floor", "seal_val_floor",
 		"seal_full_before", "seal_reason",
 		"defer_events", "defer_distinct", "defer_nofit_exec", "defer_nofit_val", "defer_order", "defer_gap",
-		"defer_oversized", "max_defer_gas_limit", "pending_after", "seal_deferred_gas",
+		"defer_oversized", "max_defer_gas_limit", "pending_after", "seal_deferred_gas", "defer_strand",
 	}); err != nil {
 		return err
 	}
@@ -365,7 +366,7 @@ func writeBlocksCSV(path string, blocks []repack.SealBlockRecord) error {
 			strconv.Itoa(b.DeferEvents), strconv.Itoa(b.DeferDistinct), strconv.Itoa(b.DeferNoFitExec),
 			strconv.Itoa(b.DeferNoFitVal), strconv.Itoa(b.DeferOrder), strconv.Itoa(b.DeferGap),
 			strconv.Itoa(b.DeferOversized), strconv.FormatUint(b.MaxDeferGasLimit, 10), strconv.Itoa(b.PendingAfter),
-			strconv.FormatUint(b.SealDeferredGas, 10),
+			strconv.FormatUint(b.SealDeferredGas, 10), strconv.Itoa(b.DeferStrand),
 		}); err != nil {
 			return err
 		}

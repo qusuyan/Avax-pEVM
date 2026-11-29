@@ -642,6 +642,18 @@ func TestParallelExecutorsMatchSequentialEndToEnd(t *testing.T) {
 			ParallelTxnStateType:     parallel.TxnStateFactory(parallel.NewParallelBaseTxnState),
 			ParallelExecutionWorkers: 4,
 		}},
+		// The executors built on the generic deterministic scheduler wrapper.
+		{"wrapped-deterministic-block-stm/delta/workers=1", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewWrappedDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 1}},
+		{"wrapped-deterministic-block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewWrappedDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"wrapped-deterministic-block-stm/base/workers=4", vm.Config{
+			ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewWrappedDeterministicBlockSTMExecutorFactory),
+			ParallelTxnStateType:     parallel.TxnStateFactory(parallel.NewParallelBaseTxnState),
+			ParallelExecutionWorkers: 4,
+		}},
+		{"deterministic/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"wrapped-deterministic/delta/workers=1", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewWrappedDeterministicExecutorFactory), ParallelExecutionWorkers: 1}},
+		{"wrapped-deterministic/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewWrappedDeterministicExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"wrapped-deterministic-eager/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewWrappedDeterministicEagerExecutorFactory), ParallelExecutionWorkers: 4}},
 		// Cross-checks: the pre-existing parallel executors over the same blocks.
 		{"block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
 		{"sequential-validate/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 4}},

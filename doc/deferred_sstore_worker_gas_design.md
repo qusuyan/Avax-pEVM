@@ -62,7 +62,8 @@ worker's budget without counting on its clock.
 
 ## Non-Goals
 
-- Changing how any opcode other than `SSTORE` is accounted.
+- Changing how any opcode other than `SSTORE` is accounted. (`LOG0`-`LOG4`
+  were later split the same way; see [libevm mechanism](#libevm-mechanism).)
 - Changing consensus gas in any way.
 - Accounting for trie hashing or commit work on the worker clock.
 
@@ -103,15 +104,22 @@ what touching a slot costs in time.
 The split is made in the interpreter and is opt-in per EVM, so that it
 cannot affect an executor that does not ask for it.
 
-- `EVM.DeferSStoreGas()` enables it for the EVM's lifetime. It takes no
-  amounts: both clock advances are the `SLOAD` prices above.
+- `EVM.SplitGasCost()` enables it for the EVM's lifetime. It takes no
+  amounts: for `SSTORE` both clock advances are the `SLOAD` prices above.
 - `EVM.DeferredTopLevelGas()` returns the cumulative deferred gas. Like
   `TopLevelGasConsumed` it never decreases and survives `Reset`. Unlike it,
   it is only read by the goroutine that owns the EVM, between runs.
-- The `SSTORE` gas function already decides whether the slot is cold when it
-  prices the opcode. It now also reports that charge on the EVM, the way the
-  call gas functions report the gas they forward. The interpreter keeps that
-  part on the clock.
+- A dynamic gas function whose price is partly deferred work reports its
+  clock gas on the EVM (`reportClockGas`), the way the call gas functions
+  report the gas they forward. The interpreter clears the report before every
+  dynamic gas function, keeps a reported amount on the clock, and defers the
+  rest. The `SSTORE` gas function reports the `SLOAD` price, as it already
+  decides whether the slot is cold when it prices the opcode.
+- `LOG0`-`LOG4` report clock gas too: their memory expansion plus
+  `57 + 3·topics + 1 per 32-byte word of data`, calibrated from per-opcode
+  latencies measured on a mainnet replay (see `core/vm/clock_gas.libevm.go`
+  in libevm). The rest of a `LOG`'s price, which pays for receipt data, is
+  deferred like the rest of an `SSTORE`'s.
 
 Gas is deferred whenever an `SSTORE` is charged for, whether or not its write
 takes effect: it stays deferred if the frame later reverts, and an `SSTORE`
@@ -153,7 +161,7 @@ clock gas of a rejected execution, and keeps budgets monotone.
 
 ### Which executors opt in
 
-`executorCore.deferSStoreGas()` enables deferral on every worker EVM. It is
+`executorCore.splitGasCost()` enables deferral on every worker EVM. It is
 called by the constructors of:
 
 - `deterministic`, and with it `deterministic-shared-gas`, which is the same
@@ -267,7 +275,7 @@ the executor does. The gas limit itself is the policy's own: the per-worker
 gas limit it is configured with, where the executor gives each worker the
 whole header gas limit (see [Known Limitations](#known-limitations)).
 
-**Metadata.** The builder's EVM defers `SSTORE` gas as a worker EVM does, so
+**Metadata.** The builder's EVM defers `SSTORE` and `LOG` gas as a worker EVM does, so
 observing a candidate also measures how much of its gas is deferred:
 
 - `TxMetadata.GasUsed` is unchanged: receipt gas plus worst-case call stipend
@@ -282,7 +290,11 @@ observing a candidate also measures how much of its gas is deferred:
 
 The capture stream records `DeferredGas`, so offline replays lay blocks out
 the same way. Captures made before this change decode with zero deferred gas
-and replay as before.
+and replay as before. Captures made after `SSTORE` gas was deferred but before
+`LOG` gas was carry `SSTORE`-only `DeferredGas`; the stream does not record
+which opcodes deferred, so they replay with that, and the stranded-gap guard's
+default ratio (0.32) assumes more deferral than they contain. Pass
+`BackfillDeferredRatio` 0.26 when replaying them, or recapture.
 
 **Placement.** A transaction's gas is split in two for placement: its
 *clock gas*, which an execution task takes up on its worker's clock, and its
@@ -353,9 +365,11 @@ where the idle gas is the clock gas below the worker's last task that no task
 takes up, and `clock gas / deferred gas` is the inverse of
 `BackfillDeferredRatio`: how much gas the transactions that would backfill a
 gap are taken to defer for each gas they put on the clock. The slack pays for
-that much gap. The ratio is configured, 0.26 unless set, which is what the
-transactions of mainnet blocks 67,000,001-67,010,000 average; it is a
-property of the workload and not read off the block. A placement is declined
+that much gap. The ratio is configured, 0.32 unless set: the transactions
+of mainnet blocks 67,000,001-67,010,000 average 0.26 with only `SSTORE` gas
+deferred, and deferring `LOG` gas as well is estimated to raise that to 0.32
+(to be recomputed from the next capture). It is a property of the workload
+and not read off the block. A placement is declined
 if it raises the estimate by more than `StrandedGasTolerance`, 500,000 gas
 unless configured. The search then tries the next position up on the same
 worker. A candidate left without a placement is deferred to a later block, as
@@ -446,7 +460,11 @@ libevm (`core/vm/deferred_sstore_gas.libevm_test.go`): the split for cold,
 warm and no-op `SSTORE`s; a warm `SSTORE` right after a cold one; consensus
 gas unchanged; reverts, out-of-gas, the reentrancy sentry, static calls and
 nested calls; accumulation across runs and `Reset`; other write opcodes
-unaffected with the alignment knob on and off.
+unaffected with the alignment knob on and off; pre-Berlin forks (Istanbul and
+Petersburg) splitting at the warm read price. `LOG0`-`LOG4`
+(`core/vm/deferred_log_gas.libevm_test.go`): the split across topic counts
+and payload sizes, memory already expanded, static calls, out-of-gas, and
+`SSTORE`s and `LOG`s in one frame.
 
 Block building (`tests/repack/deferred_gas_test.go`): the gap search's
 four rules; a randomized check, over all policy configurations and
@@ -477,7 +495,8 @@ stated above, not against an executor run at the limit.
 
 Executors (`blockexecutor/deferred_sstore_gas_test.go`,
 `blockexecutor/gas_admission_test.go`): admission arithmetic; charging at
-the end of an execution, including a failing one; identical receipts across
+the end of an execution, including a failing one, and for a transaction that
+defers only `LOG` gas; identical receipts across
 all executor types, with deferral only in the deterministic ones; the charge
 surviving re-execution; the budget being enforced at the start of an
 execution and not rechecked at commit; the shared pool still checking at
@@ -496,8 +515,9 @@ exact, longer, shorter and carried over, and after a re-execution.
 - **Cold is the access-list notion**, as described above. It over-counts a
   slot that is cold for gas but already in the block-wide reader cache, and
   under-counts a slot that a transaction's access list pre-warmed.
-- **Only `SSTORE` is split.** `CREATE`, `CREATE2` and `SELFDESTRUCT` also
-  price later trie work and still advance the clock in full.
+- **Only `SSTORE` and `LOG0`-`LOG4` are split.** `CREATE`, `CREATE2` and
+  `SELFDESTRUCT` also price later trie work and still advance the clock in
+  full.
 - **The packing policies do not reserve the execution pre-charge.** Rule 1
   of their placement is the executor's check without the 21,000 gas of the
   limitation above. The executor's per-worker budget is the whole header gas

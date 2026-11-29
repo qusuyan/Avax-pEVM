@@ -48,6 +48,13 @@ var (
 	//	PUSH1 1, PUSH1 0, CALLDATALOAD, NOT, SSTORE, STOP
 	sstoreTestDoubleSetContract = common.HexToAddress("0x000000000000000000000000000000000000d0b1")
 	sstoreTestDoubleSetCode     = []byte{0x60, 0x01, 0x60, 0x00, 0x35, 0x55, 0x60, 0x01, 0x60, 0x00, 0x35, 0x19, 0x55, 0x00}
+
+	// logTestContract emits a LOG1 of 32 bytes of memory and writes no storage,
+	// so that all of what a transaction to it defers is LOG gas:
+	//
+	//	PUSH1 0xaa (topic), PUSH1 32 (size), PUSH1 0 (offset), LOG1, STOP
+	logTestContract = common.HexToAddress("0x000000000000000000000000000000000000106a")
+	logTestCode     = []byte{0x60, 0xaa, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x00}
 )
 
 const (
@@ -89,6 +96,18 @@ const (
 	sstoreTestCounterLaterGasUsed     = ethparams.TxGas + sstoreTestCounterOpcodeGas + sstoreTestCounterLaterSStore
 	sstoreTestCounterFirstDeferredGas = sstoreTestCounterFirstSStore - ethparams.WarmStorageReadCostEIP2929
 	sstoreTestCounterLaterDeferredGas = sstoreTestCounterLaterSStore - ethparams.WarmStorageReadCostEIP2929
+
+	// Costs of a transaction to logTestContract: three PUSH1s and a LOG1 of one
+	// word, which expands memory by that word (3 gas).
+	logTestMemoryGas = uint64(3)
+	logTestLogGas    = logTestMemoryGas + ethparams.LogGas + ethparams.LogTopicGas + 32*ethparams.LogDataGas
+	logTestGasUsed   = ethparams.TxGas + 3*3 + logTestLogGas
+	// How the LOG1 splits when gas cost is split: the memory expansion plus
+	// libevm's calibrated clock gas for building a log (57 per LOG, 3 per topic,
+	// 1 per 32-byte word of data) stay on the clock, and the rest is deferred.
+	logTestLogClockGas = logTestMemoryGas + 57 + 3 + 1
+	logTestClockGas    = ethparams.TxGas + 3*3 + logTestLogClockGas
+	logTestDeferredGas = logTestLogGas - logTestLogClockGas
 )
 
 var errSStoreTestGasLimitReached = errors.New("gas limit reached")
@@ -111,6 +130,7 @@ func newSStoreTestBlock(t *testing.T, txCount int, contract common.Address) *sst
 	seedState.SetCode(sstoreTestSetContract, sstoreTestSetCode)
 	seedState.SetCode(sstoreTestCounterContract, sstoreTestCounterCode)
 	seedState.SetCode(sstoreTestDoubleSetContract, sstoreTestDoubleSetCode)
+	seedState.SetCode(logTestContract, logTestCode)
 	root, err := seedState.Commit(0, true)
 	require.NoError(t, err)
 	require.NoError(t, tdb.Commit(root, false))
@@ -273,7 +293,7 @@ func TestExecuteTxChargesDeferredSStoreGasToAdmission(t *testing.T) {
 		core, err := newPerWorkerTestExecutorCore(block.mvccRuntime(t, 1, limit), 1)
 		require.NoError(t, err)
 		if deferral {
-			core.deferSStoreGas()
+			core.splitGasCost()
 		}
 		data, err = core.executeTx(WithWorkerID(context.Background(), 0), 0, 0, startVersionForWorkerGas(0))
 		require.NoError(t, err)
@@ -302,6 +322,46 @@ func TestExecuteTxChargesDeferredSStoreGasToAdmission(t *testing.T) {
 	})
 }
 
+// A transaction that writes no storage defers gas through its LOGs alone, and
+// executeTx charges it to the admission just as it does SSTORE gas.
+func TestExecuteTxChargesDeferredLogGasToAdmission(t *testing.T) {
+	const limit = uint64(1_000_000)
+
+	run := func(t *testing.T, split bool) (data *txExecutionData, clock, remaining uint64) {
+		t.Helper()
+		block := newSStoreTestBlock(t, 1, logTestContract)
+		core, err := newPerWorkerTestExecutorCore(block.mvccRuntime(t, 1, limit), 1)
+		require.NoError(t, err)
+		if split {
+			core.splitGasCost()
+		}
+		data, err = core.executeTx(WithWorkerID(context.Background(), 0), 0, 0, startVersionForWorkerGas(0))
+		require.NoError(t, err)
+		require.NoError(t, data.exec.Err)
+		clock, err = core.workerGasConsumed(0)
+		require.NoError(t, err)
+		remaining, err = core.remainingGas(0)
+		require.NoError(t, err)
+		return data, clock, remaining
+	}
+
+	t.Run("without split", func(t *testing.T) {
+		data, clock, remaining := run(t, false)
+		require.Equal(t, logTestGasUsed, data.exec.GasUsed)
+		require.Zero(t, data.deferredGas)
+		require.Equal(t, logTestGasUsed, clock, "the clock counts the LOG in full")
+		require.Equal(t, limit-logTestGasUsed, remaining)
+	})
+
+	t.Run("with split", func(t *testing.T) {
+		data, clock, remaining := run(t, true)
+		require.Equal(t, logTestGasUsed, data.exec.GasUsed, "splitting must not change what the transaction costs")
+		require.Equal(t, logTestDeferredGas, data.deferredGas)
+		require.Equal(t, logTestClockGas, clock, "the LOG advances the clock by its clock gas only")
+		require.Equal(t, limit-logTestGasUsed, remaining, "the deferred gas must still count against the worker's limit")
+	})
+}
+
 // The gas an execution deferred is charged even when the execution ends in an
 // error that aborts the run.
 func TestExecuteTxChargesDeferredSStoreGasWhenExecutionFails(t *testing.T) {
@@ -318,7 +378,7 @@ func TestExecuteTxChargesDeferredSStoreGasWhenExecutionFails(t *testing.T) {
 	}
 	core, err := newPerWorkerTestExecutorCore(runtimeCfg, 1)
 	require.NoError(t, err)
-	core.deferSStoreGas()
+	core.splitGasCost()
 
 	_, err = core.executeTx(WithWorkerID(context.Background(), 0), 0, 0, startVersionForWorkerGas(0))
 	require.ErrorIs(t, err, errFailed)

@@ -1130,10 +1130,10 @@ func (b *packedBlockBuilder) beginBlock() error {
 	b.blockState = parallel.NewSequentialBlockState(statedb)
 	b.header = header
 	b.evm = vm.NewEVM(context, vm.TxContext{}, statedb, b.config, vm.Config{})
-	// Split SSTORE gas as the deterministic executors' worker EVMs do, so that
+	// Split SSTORE and LOG gas as the deterministic executors' worker EVMs do, so that
 	// the executor can report how much of a transaction's gas they defer.
 	// Consensus gas, and so everything else observed here, is unaffected.
-	b.evm.DeferSStoreGas()
+	b.evm.SplitGasCost()
 	b.usedGas = 0
 	b.txs = nil
 	b.receipts = nil

@@ -133,7 +133,7 @@ func newDeterministicBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*Determi
 	if err != nil {
 		return nil, err
 	}
-	core.deferSStoreGas()
+	core.splitGasCost()
 	txCount := core.txCount()
 	valGasPerRead, spinMode := detExperimentKnobs()
 	return &DeterministicBlockSTMExecutor{

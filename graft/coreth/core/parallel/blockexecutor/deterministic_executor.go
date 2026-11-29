@@ -77,7 +77,7 @@ func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime, newAdmission func
 	if err != nil {
 		return nil, err
 	}
-	core.deferSStoreGas()
+	core.splitGasCost()
 	return &DeterministicExecutor{
 		cfg:        cfg,
 		core:       core,

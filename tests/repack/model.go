@@ -53,8 +53,8 @@ type TxMetadata struct {
 	// the gas clock of an executor that counts every opcode in full.
 	GasUsed uint64
 	// DeferredGas is the part of GasUsed that does not advance a worker's gas
-	// clock in the deterministic executors: the SSTORE gas they defer and
-	// charge against the worker's gas limit instead (see
+	// clock in the deterministic executors: the SSTORE and LOG gas they defer
+	// and charge against the worker's gas limit instead (see
 	// doc/deferred_sstore_worker_gas_design.md). A schedule-emitting policy
 	// gives the transaction's execution task ClockGas of room on the worker's
 	// clock and reserves DeferredGas against the worker's limit. It is never

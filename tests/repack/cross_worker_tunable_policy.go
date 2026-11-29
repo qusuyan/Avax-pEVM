@@ -196,10 +196,15 @@ type CrossWorkerTunableConfig struct {
 const DefaultStrandedGasTolerance uint64 = 500_000
 
 // DefaultBackfillDeferredRatio is the stranded-gap guard's
-// CrossWorkerTunableConfig.BackfillDeferredRatio when that is zero: 0.26 gas
-// deferred for each gas on the clock, which is what the transactions of
-// mainnet blocks 67,000,001-67,010,000 average.
-const DefaultBackfillDeferredRatio = 0.26
+// CrossWorkerTunableConfig.BackfillDeferredRatio when that is zero: 0.32 gas
+// deferred for each gas on the clock.
+//
+// It is an estimate. The transactions of mainnet blocks 67,000,001-67,010,000
+// average 0.26 with only SSTORE gas deferred (a capture's txlog.csv:
+// sum(deferred_gas) / sum(sched_gas - deferred_gas)). Deferring LOG gas as
+// well adds about 17% to the deferred gas, going by per-opcode counts from a
+// mainnet replay, which makes it 0.32. Recompute it from the next capture.
+const DefaultBackfillDeferredRatio = 0.32
 
 // backfillRatioClockGas is the clock gas that the configured ratio is turned
 // into an amount of deferred gas for (see deferredRatio).

@@ -84,7 +84,7 @@ func newWrappedDeterministicBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*
 	if err != nil {
 		return nil, err
 	}
-	core.deferSStoreGas()
+	core.splitGasCost()
 	return &WrappedDeterministicBlockSTMExecutor{cfg: cfg, core: core, mvmem: mvmem, workers: workers}, nil
 }
 

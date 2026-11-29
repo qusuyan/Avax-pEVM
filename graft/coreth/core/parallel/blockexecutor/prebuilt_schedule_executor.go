@@ -130,7 +130,7 @@ type PrebuiltScheduleExecutor struct {
 	txExecData   []slotData
 	workerQueues [][]scheduledTask
 
-	// unabsorbedDeferredGas[w] is the SSTORE gas that worker w's executions
+	// unabsorbedDeferredGas[w] is the SSTORE and LOG gas that worker w's executions
 	// deferred and that no idle span of its schedule has absorbed yet; see
 	// absorbDeferredGas. Each entry is only touched by its own worker.
 	unabsorbedDeferredGas []uint64
@@ -151,7 +151,7 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 	if err != nil {
 		return nil, err
 	}
-	core.deferSStoreGas()
+	core.splitGasCost()
 	queues, err := parseSchedule(schedule, runtimeCfg.Txs, workers)
 	if err != nil {
 		return nil, err
@@ -431,7 +431,7 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 //     difference. The advance is a scheduler-clock adjustment (not a
 //     consensus charge), in the same spirit as the algorithmic executor's
 //     existing AddTopLevelGas boundary bumps. The idle span it skips absorbs
-//     the worker's deferred SSTORE gas; see absorbDeferredGas.
+//     the worker's deferred SSTORE and LOG gas; see absorbDeferredGas.
 //   - task.Gas < current: the worker's previous task already consumed more
 //     gas than the schedule predicted (for instance, a validation triggered
 //     re-execution). The worker has already published commit/exec boundaries
@@ -470,20 +470,21 @@ func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task sc
 }
 
 // absorbDeferredGas lets an idle span of the worker's schedule, idleGas long,
-// that the worker is about to skip stand in for SSTORE gas that the worker's
-// executions deferred.
+// that the worker is about to skip stand in for SSTORE and LOG gas that the
+// worker's executions deferred.
 //
 // An execution's deferred gas lowers the worker's gas limit (see
 // perWorkerGasAdmission), and skipping an idle span advances the worker's
 // clock, which counts against that limit as well. Charging both would count
 // the same gas twice whenever the idle span exists only because the schedule
 // reserved room for the gas that was then deferred. That is the case for
-// every schedule laid out with gas that counts SSTORE in full: it places the
+// every schedule laid out with gas that counts SSTORE or LOG in full (as
+// schedules laid out before LOG gas was deferred count LOG): it places the
 // next task on a worker after all of the gas the previous one consumes, so
 // the worker reaches that task's start short by at least what it deferred. The
 // span is therefore refunded up to the worker's unabsorbed deferred gas. For
 // such a schedule a worker's remaining gas at the start of each of its tasks
-// is then what it was before SSTORE gas was deferred.
+// is then what it was before that gas was deferred.
 //
 // That equivalence is about gas admission only, and it has limits:
 //

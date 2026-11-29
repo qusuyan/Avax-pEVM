@@ -90,7 +90,7 @@ func newWrappedDeterministicExecutor(cfg Config, runtimeCfg *Runtime) (*WrappedD
 	if err != nil {
 		return nil, err
 	}
-	core.deferSStoreGas()
+	core.splitGasCost()
 	return &WrappedDeterministicExecutor{cfg: cfg, core: core, workers: workers}, nil
 }
 

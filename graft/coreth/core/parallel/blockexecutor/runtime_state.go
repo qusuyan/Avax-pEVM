@@ -35,12 +35,12 @@ type txExecutionData struct {
 	// commitTx can refund the inflation into perWorkerGasAdmission once
 	// the receipt has been built.
 	stipendCount uint64
-	// deferredGas is the SSTORE gas this execution consumed without advancing
+	// deferredGas is the SSTORE and LOG gas this execution consumed without advancing
 	// the worker EVM's TopLevelGasConsumed. executeTx has already charged it to
 	// the gas admission; it is recorded here for executors that need to know
 	// how much of a worker's budget an execution used beyond its clock (the
 	// prebuilt-schedule executor does). Always zero unless the executor defers
-	// SSTORE gas (see executorCore.deferSStoreGas).
+	// SSTORE and LOG gas (see executorCore.splitGasCost).
 	deferredGas uint64
 }
 
@@ -381,7 +381,7 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 	// Account for the gas the execution deferred as soon as it ends, whatever
 	// its outcome: the worker did consume it, and it is not given back if the
 	// attempt is dropped or re-executed. Always zero unless the executor opted
-	// its worker EVMs in through deferSStoreGas.
+	// its worker EVMs in through splitGasCost.
 	deferredGas := evm.DeferredTopLevelGas() - preDeferredGas
 	if deferErr := c.gasAdmission.DeferGas(workerID, deferredGas); deferErr != nil && err == nil {
 		err = deferErr
@@ -480,27 +480,31 @@ func (c *executorCore) initWorkerEVMs() error {
 	return nil
 }
 
-// deferSStoreGas opts every worker EVM into deferred SSTORE gas accounting (see
-// vm.EVM.DeferSStoreGas). Consensus gas is unaffected.
+// splitGasCost opts every worker EVM into splitting the gas cost of SSTORE and
+// LOG0-LOG4 between clock gas and deferred gas (see vm.EVM.SplitGasCost).
+// Consensus gas is unaffected.
 //
 // The executors that call this schedule by the worker gas clock, so the clock
-// should track the time a worker spends executing. An SSTORE's consensus price
-// does not: executing one is an in-memory write that takes about as long as a
-// storage read, while most of its gas pays for trie work done after the block
-// has executed. With deferral an SSTORE advances the worker's clock as an
-// SLOAD of the same slot would: by the price of a warm read for a slot the
-// transaction has already touched, and by the price of a cold one for a slot
-// it has not, which the SSTORE has to read from state. executeTx charges the
-// rest of the SSTORE's price against the worker's budget when the execution
+// should track the time a worker spends executing. The consensus prices of
+// SSTORE and LOG do not. Executing an SSTORE is an in-memory write that takes
+// about as long as a storage read, while most of its gas pays for trie work
+// done after the block has executed; with the split an SSTORE advances the
+// worker's clock as an SLOAD of the same slot would: by the price of a warm
+// read for a slot the transaction has already touched, and by the price of a
+// cold one for a slot it has not, which the SSTORE has to read from state.
+// Executing a LOG builds an in-memory log record, while most of its gas pays
+// for topics and data kept in receipts; it advances the clock by its memory
+// expansion plus a calibrated estimate of that build. executeTx charges the
+// rest of either opcode's price against the worker's budget when the execution
 // ends, through gasAdmission.DeferGas.
 //
 // Only executors that schedule by the worker gas clock call this, right after
 // constructing the core and before any worker runs. For every other executor
-// the worker EVMs keep counting SSTORE gas in full and never defer any.
-func (c *executorCore) deferSStoreGas() {
+// the worker EVMs keep counting SSTORE and LOG gas in full and never defer any.
+func (c *executorCore) splitGasCost() {
 	for _, evm := range c.evmByWorker {
 		if evm != nil {
-			evm.DeferSStoreGas()
+			evm.SplitGasCost()
 		}
 	}
 }

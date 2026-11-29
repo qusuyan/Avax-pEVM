@@ -246,8 +246,8 @@ func TestNewlyStrandedGasMatchesInsertion(t *testing.T) {
 // The link reads what the chain wrote, so it cannot start before about 12M. On
 // worker 0 its 5.6M gas limit no longer fits there: 12M + 5.6M + 6M. On
 // worker 1 it does, 12M + 5.6M + 2M, about 8M above that worker's last task
-// and with about 0.4M of slack left. At the default ratio, 0.26 gas deferred
-// for each gas on the clock, that slack pays for about 1.5M of the gap.
+// and with about 0.4M of slack left. At the default ratio, 0.32 gas deferred
+// for each gas on the clock, that slack pays for about 1.25M of the gap.
 func strandScenario(t *testing.T, config CrossWorkerTunableConfig) (*CrossWorkerTunablePolicy, Candidate) {
 	t.Helper()
 	config.Exec, config.Val = ExecMinGap, ValSameWorker
@@ -282,8 +282,8 @@ func placedExec(t *testing.T, policy *CrossWorkerTunablePolicy, seq uint64) Plac
 // strands at the default ratio. The link starts at 12,000,006. The gap below
 // it is 8,000,004, on top of the 1 gas between the worker's first execution
 // and its validation. Its reservation, 12,000,006 + 5,600,000 + 2,000,000,
-// leaves 399,994 of slack, which pays for 399,994 / 0.26 = 1,538,438.
-const strandScenarioStranded = 8_000_005 - 1_538_438
+// leaves 399,994 of slack, which pays for 399,994 / 0.32 = 1,249,981.
+const strandScenarioStranded = 8_000_005 - 1_249_981
 
 func TestStrandGuardDeclinesPlacementThatStrandsAGap(t *testing.T) {
 	policy, link := strandScenario(t, CrossWorkerTunableConfig{})
@@ -375,11 +375,11 @@ func TestStrandGuardCountsOnlyWhatAPlacementAdds(t *testing.T) {
 	}
 }
 
-// The ratio the guard goes by is configured, 0.26 unless set, and has to be a
+// The ratio the guard goes by is configured, 0.32 unless set, and has to be a
 // usable one.
 func TestBackfillDeferredRatio(t *testing.T) {
-	if DefaultBackfillDeferredRatio != 0.26 {
-		t.Fatalf("default ratio %v, want 0.26", DefaultBackfillDeferredRatio)
+	if DefaultBackfillDeferredRatio != 0.32 {
+		t.Fatalf("default ratio %v, want 0.32", DefaultBackfillDeferredRatio)
 	}
 	for _, tc := range []struct {
 		name         string
@@ -387,8 +387,8 @@ func TestBackfillDeferredRatio(t *testing.T) {
 		wantBackfill deferredRatio
 		wantTaken    bool
 	}{
-		// 399,994 of slack pays for 1,538,438 of an 8M gap.
-		{name: "default", ratio: 0, wantBackfill: deferredRatio{deferredGas: 260_000, clockGas: 1_000_000}, wantTaken: false},
+		// 399,994 of slack pays for 1,249,981 of an 8M gap.
+		{name: "default", ratio: 0, wantBackfill: deferredRatio{deferredGas: 320_000, clockGas: 1_000_000}, wantTaken: false},
 		// For 799,988 of it.
 		{name: "backfill that defers more", ratio: 0.5, wantBackfill: deferredRatio{deferredGas: 500_000, clockGas: 1_000_000}, wantTaken: false},
 		// For 9,999,850: all of it.

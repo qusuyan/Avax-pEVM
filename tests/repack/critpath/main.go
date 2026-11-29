@@ -9,7 +9,7 @@ package main
 // achieved-speedup gap is recoverable vs. intrinsic to the workload.
 //
 // The path is weighted by all of a transaction's gas. The deterministic
-// executors' worker clocks no longer count the SSTORE gas they defer, so a
+// executors' worker clocks no longer count the SSTORE and LOG gas they defer, so a
 // schedule's speedup measured on those clocks is in a different unit and is
 // not bounded by this figure (doc/deferred_sstore_gas_todo.md, item 2).
 //

@@ -15,7 +15,7 @@ span several orders of magnitude; the linear model is still a straight line).
 Rows with gas == 0 have no defined deviation and cannot be placed on a log
 x-axis, so they are skipped.
 
-The figure is ACM single-column width, near square (FIG_SIZE inches).
+The figure is ACM single-column width (FIG_SIZE inches).
 
 Usage (from the repo root):
   python3 scripts/analysis/op_latency_plot.py \
@@ -40,7 +40,7 @@ from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullForma
 # Figure style aligned with scripts/analysis/repack_ibp_analysis.py (and
 # repack_overhead_analysis.py): compact, frameless legend, thin ticks. Saved at SAVE_DPI.
 SAVE_DPI = 300
-FIG_SIZE = (3.33, 3.15)  # ACM single-column width; slightly short of square
+FIG_SIZE = (3.5, 2.2)  # matches the paper's single-column figures (3.5 in wide, resized to \linewidth)
 plt.rcParams["font.size"] = "8"
 plt.rcParams["lines.markersize"] = 4
 plt.rcParams["lines.linewidth"] = 1.2
@@ -344,7 +344,8 @@ def label_outliers(ax, df: pd.DataFrame, args: argparse.Namespace) -> None:
         g_anchors = anchors[group]
         blockers = obstacles + [rings[j] for j in range(len(rings)) if j not in group]
         best = None  # (score, ha, positions)
-        fixed_column = LABEL_GROUP_FIXED_PT.get(frozenset(worst.at[i, "op"] for i in group))
+        ops = frozenset(worst.at[i, "op"] for i in group)
+        fixed_column = LABEL_GROUP_FIXED_PT.get(ops)
         if fixed_column is not None:
             dx, dy, order = fixed_column
             group = sorted(group, key=lambda i: order.index(worst.at[i, "op"]))
@@ -417,7 +418,7 @@ def main() -> None:
     k = model_ratio(df)
     edges = count_bins(df["count"], args.size_bins)
 
-    fig, ax = plt.subplots(figsize=FIG_SIZE)
+    fig, ax = plt.subplots(figsize=FIG_SIZE, dpi=SAVE_DPI)
     ax.set_xscale("log")
     ax.set_yscale("log")
 
@@ -444,21 +445,20 @@ def main() -> None:
 
     ax.set_xlabel("Gas", labelpad=1)
     ax.set_ylabel("Mean Latency", labelpad=1)
-    # Label only 1 us / 1 ms (keeps the y tick labels narrow); the other
-    # decades get unlabelled minor ticks and the grid stays on every decade.
-    ax.yaxis.set_major_locator(FixedLocator([1e3, 1e6]))
+    # Label every decade from 10 ns to 10 ms; the grid stays on every decade.
+    ax.yaxis.set_major_locator(FixedLocator([1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7]))
     ax.yaxis.set_major_formatter(FuncFormatter(format_ns))
     ax.yaxis.set_minor_locator(LogLocator(base=10, subs=(1.0,), numticks=20))
     ax.yaxis.set_minor_formatter(NullFormatter())
-    # Rotate the y tick labels to read the same way as the y-axis label.
-    plt.setp(ax.get_yticklabels(), rotation=90, va="center")
+    # Horizontal y tick labels.
+    plt.setp(ax.get_yticklabels(), rotation=0, va="center")
     ax.grid(True, which="major", color="#e0e0e0", linewidth=0.4)
     ax.yaxis.grid(True, which="minor", color="#e0e0e0", linewidth=0.4)
     ax.set_axisbelow(True)
 
     handles = ax.get_legend_handles_labels()[0] + size_legend_handles(edges, args)
     ax.legend(handles=handles, loc="upper left", fontsize=LEGEND_FONTSIZE,
-              borderaxespad=0.2, labelspacing=0.5)
+              borderaxespad=0.2, labelspacing=0.3)
 
     fig.tight_layout(pad=0.2)
     # Labels are placed in display space, so only after the layout is final.

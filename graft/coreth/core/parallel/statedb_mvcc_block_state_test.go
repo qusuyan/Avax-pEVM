@@ -682,3 +682,53 @@ func TestStateDBMVCCBlockStateValidateAcceptsCreateOnlyFieldReads(t *testing.T) 
 		t.Fatal("expected validation to accept create-only field reads")
 	}
 }
+
+// TestStateDBMVCCBlockStateValidateAcceptsBalanceWrittenBeforeRecreate guards
+// the Read/Validate symmetry for balance across an in-block re-create. Balance
+// survives CreateAccount, so Read resolves it with no create cutoff and returns
+// the pre-create write. Validation used to cut the balance history off at the
+// create version, saw no entry, expected COMMITTED_VERSION, and forced a
+// spurious re-execution. Mainnet block 67002259 hit this: tx 2117 created an
+// account and set its balance, tx 3167 re-created it without touching balance,
+// and every later balance read of it failed validation.
+func TestStateDBMVCCBlockStateValidateAcceptsBalanceWrittenBeforeRecreate(t *testing.T) {
+	txHashes := []common.Hash{
+		common.HexToHash("0x01"),
+		common.HexToHash("0x02"),
+		common.HexToHash("0x03"),
+	}
+	blockState := newMVCCBlockStateForTest(t, txHashes, 1)
+	addr := common.HexToAddress("0x10000000000000000000000000000000000000a2")
+
+	const balanceVersion ObjectVersion = 10
+	ws0 := NewTxWriteSet()
+	ws0.CreateAccount(addr)
+	ws0.Set(addr, BalanceKey(), testStateObjectValuePtr(NewBalanceSetValue(uint256.NewInt(7))))
+	if err := blockState.ApplyWriteSet(0, balanceVersion, 0, ws0); err != nil {
+		t.Fatalf("failed to apply create+balance write-set: %v", err)
+	}
+
+	ws1 := NewTxWriteSet()
+	ws1.CreateAccount(addr)
+	if err := blockState.ApplyWriteSet(1, 20, 0, ws1); err != nil {
+		t.Fatalf("failed to apply re-create write-set: %v", err)
+	}
+
+	const snapshot ObjectVersion = 30
+	value, err := blockState.Read(addr, BalanceKey(), 0, snapshot)
+	if err != nil {
+		t.Fatalf("balance read failed: %v", err)
+	}
+	if balance, ok := value.Value.Balance(); !ok || balance.Cmp(uint256.NewInt(7)) != 0 {
+		t.Fatalf("expected balance 7 to survive re-create, got %v", balance)
+	}
+	if value.Version != balanceVersion {
+		t.Fatalf("expected balance read at version %d, got %d", balanceVersion, value.Version)
+	}
+
+	readSet := NewTxReadSet()
+	*readSet.GetObjectVersionCache(addr, BalanceKey()) = value
+	if !blockState.ValidateReadSet(readSet, snapshot, 0) {
+		t.Fatal("expected validation to accept a balance read written before a re-create")
+	}
+}

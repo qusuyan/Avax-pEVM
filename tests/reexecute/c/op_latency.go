@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/ava-labs/libevm/common"
 	"github.com/ava-labs/libevm/core/vm"
 	"go.uber.org/zap"
 
@@ -22,10 +23,13 @@ import (
 
 // startOpLatencyProfiling turns on the EVM interpreter's per-instruction
 // latency profiling. The returned function stops profiling and writes the
-// recorded statistics to path as CSV, with one row per (opcode, gas) pair. It
-// also measures the cost of the clock read that is included in every recorded
-// latency and subtracts it from the reported means, and logs how well gas
-// tracks latency overall.
+// recorded statistics to path as CSV, with one row per (opcode, gas) pair,
+// followed by rows for calls and creations that could not pay for themselves,
+// creations that found their address taken, precompile runs, calls to
+// precompiles that ran out of gas, code deposits and the time transactions
+// spent outside the interpreter loop. It also measures the cost of the clock
+// read that is included in every recorded latency and subtracts it from the
+// reported means, and logs how well gas tracks latency overall.
 //
 // The output file is created up front so that an unwritable path fails before
 // the benchmark runs rather than after it.
@@ -44,7 +48,15 @@ func startOpLatencyProfiling(log logging.Logger, path string) (func() error, err
 
 	return func() error {
 		vm.SetOpLatencyProfiling(false)
-		stats := vm.OpLatencyStats()
+		stats := opLatencyStats{
+			instructions:     vm.OpLatencyStats(),
+			callsOutOfGas:    vm.OpLatencyCallOutOfGasStats(),
+			createCollisions: vm.OpLatencyCreateCollisionStats(),
+			precompiles:      vm.OpLatencyPrecompileStats(),
+			codeDeposits:     vm.OpLatencyCodeDepositStats(),
+			txs:              vm.OpLatencyTxStats(),
+		}
+		untimedTxs, untimedGas := vm.OpLatencyUntimedTxGas()
 		clockReadNanos := measureClockReadNanos()
 		report := analyzeOpLatency(stats, clockReadNanos)
 
@@ -57,35 +69,96 @@ func startOpLatencyProfiling(log logging.Logger, path string) (func() error, err
 		}
 
 		var instructions uint64
-		for _, s := range stats {
+		for _, s := range stats.instructions {
 			instructions += s.Count
 		}
 		log.Info("per-instruction latency report written",
 			zap.String("output-file", path),
-			zap.Int("op-gas-pairs", len(stats)),
+			zap.Int("op-gas-pairs", len(stats.instructions)),
 			zap.Uint64("instructions", instructions),
+			zap.Int("call-out-of-gas-rows", len(report.callOutOfGasRows)),
+			zap.Int("create-collision-rows", len(report.collisionRows)),
+			zap.Int("precompile-rows", len(report.precompileRows)),
+			zap.Int("precompile-out-of-gas-rows", len(report.precompileOutOfGasRows)),
+			zap.Int("code-deposit-rows", len(stats.codeDeposits)),
+			zap.Int("tx-rows", len(stats.txs)),
 			// Already subtracted from the means in the file.
 			zap.Float64("clock-read-ns", clockReadNanos),
 		)
 
 		if report.baseline == nil {
 			log.Warn("no executed instruction charged gas: gas cannot be compared with latency")
+		} else {
+			log.Info("gas versus latency",
+				// The (opcode, gas) pair that log2_deviation is measured against.
+				zap.Stringer("baseline-op", report.baseline.Op),
+				zap.Uint64("baseline-gas", report.baseline.Gas),
+				zap.Float64("baseline-ns-per-gas", report.baseline.perGas),
+				zap.Float64("time-gas-share-distance", report.shareDistance),
+				zap.Float64("log-log-slope", report.logLogSlope),
+				zap.Float64("log-log-r2", report.logLogR2),
+				zap.Float64("spearman", report.spearman),
+				zap.Float64("per-instruction-pearson", report.pearson),
+				zap.Float64("within-row-variance-share", report.withinShare),
+			)
+		}
+
+		if len(report.callOutOfGasRows) > 0 {
+			logOpLatencySummary(log, "calls out of gas versus the gas they burned", report.callsOutOfGas, "mean-gas")
+		}
+		if len(report.collisionRows) > 0 {
+			logOpLatencySummary(log, "creations finding their address taken versus the gas they cost", report.collisions, "mean-gas")
+		}
+		if len(report.precompileRows) > 0 {
+			logOpLatencySummary(log, "precompile runs versus their gas", report.precompiles, "mean-gas")
+		}
+		if len(report.precompileOutOfGasRows) > 0 {
+			logOpLatencySummary(log, "precompile calls out of gas versus the gas they burned", report.precompilesOutOfGas, "mean-gas")
+		}
+		if len(stats.codeDeposits) > 0 {
+			logOpLatencySummary(log, "code deposits versus their gas", report.codeDeposits, "mean-gas")
+		}
+		if len(stats.txs) == 0 {
+			log.Warn("no transaction was recorded: time outside the interpreter loop is not reported")
 			return nil
 		}
-		log.Info("gas versus latency",
-			// The (opcode, gas) pair that log2_deviation is measured against.
-			zap.Stringer("baseline-op", report.baseline.Op),
-			zap.Uint64("baseline-gas", report.baseline.Gas),
-			zap.Float64("baseline-ns-per-gas", report.baseline.perGas),
-			zap.Float64("time-gas-share-distance", report.shareDistance),
-			zap.Float64("log-log-slope", report.logLogSlope),
-			zap.Float64("log-log-r2", report.logLogR2),
-			zap.Float64("spearman", report.spearman),
-			zap.Float64("per-instruction-pearson", report.pearson),
-			zap.Float64("within-row-variance-share", report.withinShare),
+		for _, g := range report.txGroups {
+			logOpLatencySummary(log, "time outside the interpreter loop versus intrinsic gas", g, "mean-intrinsic-gas",
+				zap.String("txs", g.name),
+			)
+		}
+		// Such as the gas for verifying predicates, which happens with the
+		// block.
+		log.Info("intrinsic gas for work outside the transactions, left out of their rows",
+			zap.Uint64("txs", untimedTxs),
+			zap.Uint64("gas", untimedGas),
 		)
 		return nil
 	}, nil
+}
+
+func logOpLatencySummary(log logging.Logger, msg string, s opLatencySummary, gasField string, fields ...zap.Field) {
+	log.Info(msg, append(fields,
+		zap.Uint64("count", s.count),
+		zap.Float64("mean-ns", s.meanNanos),
+		zap.Float64(gasField, s.meanGas),
+		zap.Float64("ns-per-gas", s.perGas),
+		zap.Float64("log2-deviation", s.log2Deviation),
+		zap.Float64("cv", s.cv),
+		zap.Float64("within-row-variance-share", s.withinShare),
+		zap.Float64("time-share", s.timeShare),
+		zap.Float64("gas-share", s.gasShare),
+	)...)
+}
+
+// opLatencyStats is everything that the profiler recorded.
+type opLatencyStats struct {
+	instructions     []vm.OpLatencyStat
+	callsOutOfGas    []vm.OpLatencyStat
+	createCollisions []vm.OpLatencyStat
+	precompiles      []vm.OpLatencyPrecompileStat
+	codeDeposits     []vm.OpLatencyCodeDepositStat
+	txs              []vm.OpLatencyTxStat
 }
 
 // measureClockReadNanos returns the cost of one read of the profiling clock,
@@ -100,14 +173,86 @@ func measureClockReadNanos() float64 {
 	return total / measurements
 }
 
-// opLatencyRow is the report's view of one (opcode, gas) pair.
+// What an opLatencyRow summarises.
+type opLatencyRowKind int
+
+const (
+	opLatencyInstruction opLatencyRowKind = iota
+	// Call- and create-family instructions that could not pay for themselves,
+	// which burn all the gas their frame had left without calling or creating
+	// anything.
+	opLatencyCallOutOfGas
+	// CREATE and CREATE2 instructions that found their address taken, which
+	// burn the gas they were to give the new contract.
+	opLatencyCreateCollision
+	opLatencyPrecompile
+	// Calls to a precompile that ran out of gas, which burn all the gas
+	// supplied to it, whether or not the precompile started.
+	opLatencyPrecompileOutOfGas
+	opLatencyCodeDeposit
+	// The time transactions spent outside the interpreter loop: those that ran
+	// no code, such as plain value transfers, and those that did.
+	opLatencyTxNoCode
+	opLatencyTxCode
+)
+
+// opLatencyRow is the report's view of one (opcode, gas) pair, or of the
+// calls out of gas, creations finding their address taken, precompile calls,
+// code deposits or transactions that cost the same gas.
 type opLatencyRow struct {
+	// Op is meaningful only for instruction, call out-of-gas and collision
+	// rows. Gas is the gas charged: by the instruction, the precompile, the
+	// code deposit or, for transactions, the intrinsic gas less any for
+	// verifying predicates; or the gas burned by a call that ran out of gas;
+	// or the gas charged and burned by a creation that found its address
+	// taken.
 	vm.OpLatencyStat
-	// netMean is the mean latency in nanoseconds with the clock read removed.
+	kind opLatencyRowKind
+	// addr is the address of a precompile row's precompile.
+	addr common.Address
+	// netMean is the mean latency in nanoseconds with the clock reads removed.
 	netMean float64
 	// perGas is netMean divided by Gas. It is meaningful only when Gas is
 	// non-zero.
 	perGas float64
+}
+
+// name returns the row's name in the report.
+func (row *opLatencyRow) name() string {
+	switch row.kind {
+	case opLatencyCallOutOfGas:
+		return row.Op.String() + "_OOG"
+	case opLatencyCreateCollision:
+		return row.Op.String() + "_COLLISION"
+	case opLatencyPrecompile:
+		return "PRECOMPILE_" + row.addr.Hex()
+	case opLatencyPrecompileOutOfGas:
+		return "PRECOMPILE_OOG_" + row.addr.Hex()
+	case opLatencyCodeDeposit:
+		return "CODE_DEPOSIT"
+	case opLatencyTxNoCode:
+		return "TX_NO_CODE"
+	case opLatencyTxCode:
+		return "TX_CODE"
+	default:
+		return row.Op.String()
+	}
+}
+
+// priceKey identifies the rows whose work is charged by the same rule at the
+// same gas. Transactions are charged intrinsic gas whether or not they run
+// code, so both kinds of transaction row share a key.
+func (row *opLatencyRow) priceKey() opLatencyPriceKey {
+	name := "TX"
+	if row.kind != opLatencyTxNoCode && row.kind != opLatencyTxCode {
+		name = row.name()
+	}
+	return opLatencyPriceKey{name, row.Gas}
+}
+
+type opLatencyPriceKey struct {
+	name string
+	gas  uint64
 }
 
 // opLatencyReport describes how the gas charged for instructions relates to
@@ -150,12 +295,66 @@ type opLatencyReport struct {
 	// part of the variation in time that gas cannot account for however it is
 	// priced, because the gas charged was identical.
 	withinShare float64
+
+	// callOutOfGasRows describe call- and create-family instructions that
+	// could not pay for themselves, and precompileOutOfGasRows calls to a
+	// precompile that ran out of gas, against the gas they burned.
+	// collisionRows describe creations that found their address taken,
+	// against the gas they were charged and burned. precompileRows and
+	// codeDepositRows describe precompile runs and code deposits, which are
+	// paid for by gas of their own wherever they happen. txRows describe the
+	// time transactions spent outside the interpreter loop, against the
+	// intrinsic gas they were charged: the base cost plus the calldata, access
+	// list and contract creation costs, less any for verifying predicates.
+	// These rows are compared with the same baseline, but are not part of the
+	// baseline or of any of the metrics above, which describe instructions
+	// only.
+	callOutOfGasRows, collisionRows, precompileRows, precompileOutOfGasRows, codeDepositRows, txRows []opLatencyRow
+
+	// callsOutOfGas, collisions, precompiles, precompilesOutOfGas and
+	// codeDeposits summarise the rows of the same names. txGroups summarise
+	// txRows: all of them, then those of the transactions that ran no code,
+	// then those of the transactions that did.
+	callsOutOfGas, collisions, precompiles, precompilesOutOfGas, codeDeposits opLatencySummary
+	txGroups                                                                  []opLatencySummary
 }
 
-// analyzeOpLatency removes clockReadNanos, the measurement overhead included
-// in every recorded latency, from the mean of each entry of stats and compares
-// the result with the gas charged.
-func analyzeOpLatency(stats []vm.OpLatencyStat, clockReadNanos float64) opLatencyReport {
+// opLatencySummary describes how the gas charged for a group of rows relates
+// to the time their work took. A field is NaN when the data cannot define it.
+type opLatencySummary struct {
+	name  string
+	count uint64
+
+	// meanNanos and meanGas are the average time taken, net of clock reads,
+	// and the average gas charged.
+	meanNanos, meanGas float64
+
+	// perGas is the total time divided by the total gas, and log2Deviation is
+	// how far it is from the baseline's latency per gas, as a base-2
+	// logarithm like the rows' log2_deviation.
+	perGas, log2Deviation float64
+
+	// cv is the standard deviation of the time over everything summarised,
+	// relative to meanNanos.
+	cv float64
+
+	// withinShare is the fraction of the variance of the time that is found
+	// among work charged by the same rule at the same gas (see
+	// [opLatencyRow.priceKey]): the part of the variation that the gas cannot
+	// account for however it is priced.
+	withinShare float64
+
+	// timeShare and gasShare are the group's shares of all the time and gas
+	// recorded: that of every instruction, precompile run and code deposit,
+	// and of every transaction outside the interpreter loop.
+	timeShare, gasShare float64
+}
+
+// analyzeOpLatency removes the measurement overhead included in every recorded
+// latency, clockReadNanos per clock read, from the mean of each entry of all,
+// and compares the result with the gas charged.
+func analyzeOpLatency(all opLatencyStats, clockReadNanos float64) opLatencyReport {
+	stats := all.instructions
 	r := opLatencyReport{rows: make([]opLatencyRow, len(stats))}
 
 	var (
@@ -166,7 +365,7 @@ func analyzeOpLatency(stats []vm.OpLatencyStat, clockReadNanos float64) opLatenc
 		row := &r.rows[i]
 		row.OpLatencyStat = s
 		// Noise in either measurement must not produce a negative latency.
-		row.netMean = max(s.Mean-clockReadNanos, 0)
+		row.netMean = max(s.Mean-s.Reads*clockReadNanos, 0)
 		totalNanos += float64(s.Count) * row.netMean
 		totalGas += float64(s.Count) * float64(s.Gas)
 		if s.Gas != 0 {
@@ -223,7 +422,145 @@ func analyzeOpLatency(stats []vm.OpLatencyStat, clockReadNanos float64) opLatenc
 	slope, r2 := weightedLinearFit(ranks(gas), ranks(nanos), ones)
 	r.spearman = math.Copysign(math.Sqrt(r2), slope)
 
+	r.analyzeOthers(all, clockReadNanos, totalNanos, totalGas)
 	return r
+}
+
+// newOpLatencyRow returns the row of work of the given kind that consumed gas.
+// mean is the recorded mean latency, which includes reads clock reads on
+// average.
+func newOpLatencyRow(kind opLatencyRowKind, gas, count uint64, mean, stdDev, reads, clockReadNanos float64) opLatencyRow {
+	row := opLatencyRow{
+		OpLatencyStat: vm.OpLatencyStat{Gas: gas, Count: count, Mean: mean, StdDev: stdDev, Reads: reads},
+		kind:          kind,
+		netMean:       max(mean-reads*clockReadNanos, 0),
+	}
+	if gas != 0 {
+		row.perGas = row.netMean / float64(gas)
+	}
+	return row
+}
+
+// analyzeOthers fills in the report's rows other than instruction rows, and
+// their summaries. instructionNanos and instructionGas are the total time and
+// gas of every instruction, net of clock reads.
+func (r *opLatencyReport) analyzeOthers(all opLatencyStats, clockReadNanos, instructionNanos, instructionGas float64) {
+	for _, s := range all.callsOutOfGas {
+		row := newOpLatencyRow(opLatencyCallOutOfGas, s.Gas, s.Count, s.Mean, s.StdDev, s.Reads, clockReadNanos)
+		row.Op = s.Op
+		r.callOutOfGasRows = append(r.callOutOfGasRows, row)
+	}
+	for _, s := range all.createCollisions {
+		row := newOpLatencyRow(opLatencyCreateCollision, s.Gas, s.Count, s.Mean, s.StdDev, s.Reads, clockReadNanos)
+		row.Op = s.Op
+		r.collisionRows = append(r.collisionRows, row)
+	}
+	for _, s := range all.precompiles {
+		kind, rows := opLatencyPrecompile, &r.precompileRows
+		if s.OutOfGas {
+			kind, rows = opLatencyPrecompileOutOfGas, &r.precompileOutOfGasRows
+		}
+		row := newOpLatencyRow(kind, s.Gas, s.Count, s.Mean, s.StdDev, s.Reads, clockReadNanos)
+		row.addr = s.Address
+		*rows = append(*rows, row)
+	}
+	for _, s := range all.codeDeposits {
+		r.codeDepositRows = append(r.codeDepositRows, newOpLatencyRow(opLatencyCodeDeposit, s.Gas, s.Count, s.Mean, s.StdDev, s.Reads, clockReadNanos))
+	}
+	var noCode, code []opLatencyRow
+	for _, s := range all.txs {
+		kind := opLatencyTxNoCode
+		if s.RanCode {
+			kind = opLatencyTxCode
+		}
+		row := newOpLatencyRow(kind, s.IntrinsicGas, s.Count, s.Mean, s.StdDev, s.Reads, clockReadNanos)
+		r.txRows = append(r.txRows, row)
+		if s.RanCode {
+			code = append(code, row)
+		} else {
+			noCode = append(noCode, row)
+		}
+	}
+
+	allNanos, allGas := instructionNanos, instructionGas
+	for _, rows := range [][]opLatencyRow{r.callOutOfGasRows, r.collisionRows, r.precompileRows, r.precompileOutOfGasRows, r.codeDepositRows, r.txRows} {
+		for i := range rows {
+			allNanos += float64(rows[i].Count) * rows[i].netMean
+			allGas += float64(rows[i].Count) * float64(rows[i].Gas)
+		}
+	}
+	r.callsOutOfGas = r.summarize("calls out of gas", r.callOutOfGasRows, allNanos, allGas)
+	r.collisions = r.summarize("creations finding their address taken", r.collisionRows, allNanos, allGas)
+	r.precompiles = r.summarize("precompiles", r.precompileRows, allNanos, allGas)
+	r.precompilesOutOfGas = r.summarize("precompiles out of gas", r.precompileOutOfGasRows, allNanos, allGas)
+	r.codeDeposits = r.summarize("code deposits", r.codeDepositRows, allNanos, allGas)
+	r.txGroups = []opLatencySummary{
+		r.summarize("all", r.txRows, allNanos, allGas),
+		r.summarize("without code", noCode, allNanos, allGas),
+		r.summarize("with code", code, allNanos, allGas),
+	}
+}
+
+// summarize summarises rows as the group called name. allNanos and allGas are
+// the total time and gas recorded.
+func (r *opLatencyReport) summarize(name string, rows []opLatencyRow, allNanos, allGas float64) opLatencySummary {
+	s := opLatencySummary{name: name}
+
+	// Rows are grouped by how they are charged, to tell the variance within a
+	// price from that between prices.
+	type priceGroup struct{ count, nanos, mean float64 }
+	var (
+		count, nanos, gas float64
+		byPrice           = make(map[opLatencyPriceKey]*priceGroup)
+	)
+	for i := range rows {
+		row := &rows[i]
+		n := float64(row.Count)
+		s.count += row.Count
+		count += n
+		nanos += n * row.netMean
+		gas += n * float64(row.Gas)
+		k := row.priceKey()
+		g := byPrice[k]
+		if g == nil {
+			g = new(priceGroup)
+			byPrice[k] = g
+		}
+		g.count += n
+		g.nanos += n * row.netMean
+	}
+	s.meanNanos = nanos / count
+	s.meanGas = gas / count
+	s.perGas = nanos / gas
+	s.log2Deviation = math.NaN()
+	if r.baseline != nil && r.baseline.perGas > 0 && s.perGas > 0 {
+		s.log2Deviation = math.Log2(s.perGas / r.baseline.perGas)
+	}
+	s.timeShare = nanos / allNanos
+	s.gasShare = gas / allGas
+
+	// The sum of squared deviations from the group's mean is the sum of those
+	// within each price and those of the prices' means.
+	var within, between float64
+	for _, g := range byPrice {
+		g.mean = g.nanos / g.count
+		between += g.count * (g.mean - s.meanNanos) * (g.mean - s.meanNanos)
+	}
+	for i := range rows {
+		row := &rows[i]
+		n := float64(row.Count)
+		d := row.netMean - byPrice[row.priceKey()].mean
+		// StdDev is the sample standard deviation, so this is the row's sum
+		// of squared deviations from its own mean.
+		within += (n-1)*row.StdDev*row.StdDev + n*d*d
+	}
+	total := within + between
+	s.withinShare = within / total
+	s.cv = math.NaN()
+	if count > 1 && s.meanNanos > 0 {
+		s.cv = math.Sqrt(total/(count-1)) / s.meanNanos
+	}
+	return s
 }
 
 // perInstructionCorrelation treats every executed instruction as one
@@ -326,39 +663,43 @@ func ranks(values []float64) []float64 {
 	return out
 }
 
-// writeOpLatencyCSV writes one row per (opcode, gas) pair of report. The mean
-// is net of the clock read. The standard deviation is unaffected by a constant
-// offset and is written as recorded.
+// writeOpLatencyCSV writes one row per (opcode, gas) pair of report, then its
+// rows for calls out of gas, creations finding their address taken, precompile
+// runs, precompile calls out of gas, code deposits and transactions. The mean is net of the clock reads. The standard
+// deviation is written as recorded: the number of clock reads varies little
+// within a row, so that removing them would hardly change it.
 func writeOpLatencyCSV(out io.Writer, report opLatencyReport) error {
 	w := csv.NewWriter(out)
 	if err := w.Write([]string{"op", "gas", "count", "mean_ns", "stddev_ns", "cv", "mean_ns_per_gas", "log2_deviation"}); err != nil {
 		return err
 	}
-	for i := range report.rows {
-		row := &report.rows[i]
-		// Latency per gas is undefined for instructions that are free, such as
-		// STOP and RETURN, so the fields derived from it are left empty.
-		var cv, perGas, deviation string
-		if v, ok := row.coefficientOfVariation(); ok {
-			cv = formatFloat(v)
-		}
-		if row.Gas != 0 {
-			perGas = formatFloat(row.perGas)
-		}
-		if d, ok := report.log2Deviation(row); ok {
-			deviation = formatFloat(d)
-		}
-		if err := w.Write([]string{
-			row.Op.String(),
-			strconv.FormatUint(row.Gas, 10),
-			strconv.FormatUint(row.Count, 10),
-			formatFloat(row.netMean),
-			formatFloat(row.StdDev),
-			cv,
-			perGas,
-			deviation,
-		}); err != nil {
-			return err
+	for _, rows := range [][]opLatencyRow{report.rows, report.callOutOfGasRows, report.collisionRows, report.precompileRows, report.precompileOutOfGasRows, report.codeDepositRows, report.txRows} {
+		for i := range rows {
+			row := &rows[i]
+			// Latency per gas is undefined for instructions that are free, such
+			// as STOP, so the fields derived from it are left empty.
+			var cv, perGas, deviation string
+			if v, ok := row.coefficientOfVariation(); ok {
+				cv = formatFloat(v)
+			}
+			if row.Gas != 0 {
+				perGas = formatFloat(row.perGas)
+			}
+			if d, ok := report.log2Deviation(row); ok {
+				deviation = formatFloat(d)
+			}
+			if err := w.Write([]string{
+				row.name(),
+				strconv.FormatUint(row.Gas, 10),
+				strconv.FormatUint(row.Count, 10),
+				formatFloat(row.netMean),
+				formatFloat(row.StdDev),
+				cv,
+				perGas,
+				deviation,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	w.Flush()

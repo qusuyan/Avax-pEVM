@@ -321,20 +321,23 @@ For a realistic view, run the default C-Chain benchmark in the [Quick Start](#qu
 
 ### Per-Instruction Latency
 
-Passing `--op-latency-output-file=<path>` to the benchmark times every EVM instruction and, when the run ends, writes the mean and standard deviation of the latency of each (opcode, gas) pair to `<path>` as CSV:
+Passing `--op-latency-output-file=<path>` to the benchmark times every EVM instruction and, when the run ends, writes the mean and standard deviation of the latency of each (opcode, gas) pair to `<path>` as CSV, followed by the same for calls and creations that could not pay for themselves, creations that found their address taken, precompile calls, code deposits and the time transactions spent outside the interpreter loop (see [below](#calls-out-of-gas)):
 
 ```
 op,gas,count,mean_ns,stddev_ns,cv,mean_ns_per_gas,log2_deviation
 ```
 
-- `gas` is the constant plus dynamic gas charged for the instruction, excluding gas forwarded to a callee.
-- Latency covers the whole instruction, including its gas calculation, and excludes the time spent running the instructions of nested call frames.
+- `gas` is the constant plus dynamic gas charged for the instruction, excluding gas forwarded to a callee and the 2300 gas stipend that a call transferring value adds to it, which the callee uses or gives back.
+- Gas is counted as charged, before any refund, on every kind of row. Before Apricot Phase 1, a transaction is refunded part of the gas it used, as counted by its `SSTORE` and `SELFDESTRUCT` instructions and up to half of it, which no row accounts for.
+- Latency covers the whole instruction, including its gas calculation. It excludes the time spent in nested call frames, whose instructions are reported in turn, and in precompile calls and code deposits, which are reported on rows of their own.
+- The first `JUMP` or `JUMPI` that runs a contract's code in a transaction also analyses the code for jump destinations, and that is timed in it. From Durango on, init code pays for the analysis with its word gas (EIP-3860).
+- Instructions that fail before executing, because the stack is too short or too deep or because they run out of gas, are not reported, except for calls and creations that run out of gas ([below](#calls-out-of-gas)).
 - `stddev_ns` is the sample standard deviation: the square root of the unbiased sample variance.
 - `cv` is the coefficient of variation, `stddev_ns` divided by `mean_ns`: how much executions of the same opcode at the same gas differ in time. At `1`, an execution one standard deviation slower than the mean takes twice as long as the mean. It is empty where `mean_ns` is zero.
-- `mean_ns_per_gas` is `mean_ns` divided by `gas`. It is empty for instructions that charge no gas, such as `STOP` and `RETURN`.
+- `mean_ns_per_gas` is `mean_ns` divided by `gas`. It is empty for instructions that charge no gas, such as `STOP`.
 - `log2_deviation` is the base-2 logarithm of `mean_ns_per_gas` divided by that of the baseline row, so over- and under-pricing by the same factor are equally far from 0. `0` means the same latency per gas as the baseline, `+1` means taking twice as long per unit of gas, and `-1` means being charged twice as much per unit of time. It is empty where `mean_ns_per_gas` is empty or zero.
 - The baseline is the typical instruction: ordering every executed instruction that charged gas by its latency per gas, it is the (opcode, gas) pair of the one in the middle. It is logged at the end of the run as `baseline-op`, `baseline-gas` and `baseline-ns-per-gas`, and is the row whose `log2_deviation` is `0`.
-- Every recorded latency includes about one clock read of measurement overhead. The cost of a clock read is measured at the end of the run, averaged over a few measurements, and subtracted from `mean_ns` before the file is written, so `mean_ns` and `mean_ns_per_gas` are net of it. The amount subtracted is logged as `clock-read-ns`.
+- Every recorded latency includes the cost of about one clock read of measurement overhead, plus one more for each interval cut out of it: a nested call frame, a precompile run or a code deposit. libevm counts the reads that each row's samples include. The cost of a clock read is measured at the end of the run, averaged over a few measurements, and subtracted from `mean_ns` once per read before the file is written, so `mean_ns` and `mean_ns_per_gas` are net of them. The cost of one read is logged as `clock-read-ns`.
 
 The end of the run also logs three summaries of how well gas tracks latency:
 
@@ -346,6 +349,59 @@ The summaries above compare the mean latency of each row with its gas. Two more 
 
 - `per-instruction-pearson`: the correlation between gas and latency over every executed instruction, rather than over the rows.
 - `within-row-variance-share`: the fraction of the variance of instruction latency that is found among executions of the same opcode at the same gas. No pricing of the existing rows can account for this part.
+
+#### Calls Out of Gas
+
+A `CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`, `CREATE` or `CREATE2` that cannot pay for itself fails before calling or creating anything, and the call frame it is in fails with it, burning all the gas that the frame had left. Such instructions are reported on rows of their own, right after the instruction rows:
+
+- `op` is the opcode followed by `_OOG`, such as `CALL_OOG`.
+- `gas` is all the gas that the frame had left when the instruction began, which it burned. An instruction that would need more gas than can be counted, because of the memory it would use, counts as running out, and so does a `CREATE` or `CREATE2` whose init code is too large.
+- The time is that of finding out, and includes one clock read.
+
+A `CREATE` or `CREATE2` whose new contract's address already has a nonce or code creates nothing, and burns all the gas it was to give the contract: all but a 64th of what its frame had left once it had paid for itself. The frame carries on. Such creations come next, on rows of their own:
+
+- `op` is the opcode followed by `_COLLISION`, such as `CREATE2_COLLISION`.
+- `gas` is the gas charged for the instruction plus the gas it burned.
+- The time is that of the whole instruction, as for the instruction rows.
+
+If there were any, the end of the run logs `calls out of gas versus the gas they burned` and `creations finding their address taken versus the gas they cost`, with the same fields as the transaction summaries [below](#time-outside-the-interpreter-loop), except that the gas is `mean-gas`.
+
+Gas burned in any other way is reported nowhere:
+
+- A call frame that fails with an error other than a revert burns all the gas it was given, less what its reported rows account for. Such errors include running out of gas at an instruction other than those above, `INVALID` and undefined opcodes, invalid jumps, stack errors, writing in a read-only context (as a `CALL` transferring value does), and reading return data out of range.
+- So does a creation that fails after its init code has run: because the code it returns is too large or starts with `0xEF`, or because it cannot pay for the code's deposit.
+- A precompile that fails with an error other than running out of gas or a revert burns the rest of the gas supplied to it. A revert is exactly `ErrExecutionReverted`: an error that wraps it burns the gas too.
+- A transaction whose own contract creation finds its address taken burns all the gas it has left after its intrinsic gas.
+
+#### Precompile Runs and Code Deposits
+
+Running a precompile and storing the code of a created contract are paid for by gas of their own: the precompile's gas, and 200 gas per byte of code. That is so whether a `CALL`- or `CREATE`-family instruction does them or the transaction itself does, by calling a precompile or creating a contract. They are reported on rows of their own, after the instruction rows, and their time is excluded from the instruction or transaction that did them. So are calls to a precompile that run out of gas, which burn all the gas supplied to it, whether the precompile could not pay for itself, ran out while running, or passed on the out-of-gas error of a call it made back into the EVM:
+
+- `op` is `PRECOMPILE_<address>` for the runs of a precompile, such as `PRECOMPILE_0x0000000000000000000000000000000000000001` for `ecrecover`, `PRECOMPILE_OOG_<address>` for the calls to it that ran out of gas, and `CODE_DEPOSIT` for code deposits.
+- `gas` is the gas the precompile consumed, all the gas supplied to a call that ran out of gas, or the gas charged for the deposit. When a precompile reverts, the rest of the gas supplied to it goes back to the caller. When it fails with any other error but running out of gas, the rest is burned and not reported ([above](#calls-out-of-gas)).
+- A stateful precompile can call back into the EVM. The call frames that it runs are reported per instruction, and the precompiles that it calls on rows of their own, so neither their time nor their gas is the calling precompile's. Making each call, such as taking a snapshot and loading the callee's code, stays in the calling precompile's time, as it does in a `CALL` instruction's.
+- Clock reads are subtracted as for instructions.
+- `log2_deviation` is measured against the same baseline as the instruction rows. These rows are not part of the baseline or of any of the summaries above.
+
+If there were any, the end of the run logs `precompile runs versus their gas`, `precompile calls out of gas versus the gas they burned` and `code deposits versus their gas`, with the same fields as the transaction summaries [below](#time-outside-the-interpreter-loop), except that the gas is `mean-gas`. For precompiles, `within-row-variance-share` is the fraction of the variance of the time that is found among runs of the same precompile at the same gas: different precompiles charging the same gas are priced by different rules.
+
+#### Time Outside the Interpreter Loop
+
+Applying a transaction takes more than its instructions: it also checks the sender's nonce and balance, buys gas, prepares the access list, loads the recipient and its code, transfers value, refunds gas and pays the fee, and a plain value transfer runs no instructions at all. That work is paid for by the transaction's intrinsic gas: the base cost plus the calldata, access list and contract creation costs. The rows at the end of the file describe it, one per kind of transaction and intrinsic gas:
+
+- `op` is `TX_NO_CODE` for transactions that ran no code, such as plain value transfers, and `TX_CODE` for those that called an account with code or created a contract with init code. Calling a precompile runs no code, unless the precompile calls back into an account with code.
+- `gas` is the intrinsic gas, less the gas for verifying any predicates in the access list, such as Warp messages. That gas is charged as intrinsic gas, but the predicates are verified with the block, outside `ApplyMessage` (and not at all when re-executing). Parsing them to price them, and adding them to the access list, are done in `ApplyMessage` and timed with the transaction. The end of the run logs how many transactions had predicates and their gas in all, as `intrinsic gas for work outside the transactions, left out of their rows`. A call without calldata or an access list is charged 21000.
+- The time is that of applying the message (`ApplyMessage`) less that of the interpreter loop, which the instruction rows already cover, and less that of running a precompile that the transaction calls directly or storing the code of a contract that it creates, which the [rows above](#precompile-runs-and-code-deposits) cover. Work that the block executor does for a transaction around `ApplyMessage`, such as recovering its sender from its signature (which the 21000 base cost pays for) or building its receipt, is not included, and neither are messages that fail a consensus check and so are not applied. A parallel executor that executes a transaction more than once records it every time, as it does its instructions; the sequential executor records each transaction once.
+- Clock reads are subtracted as for instructions: one, plus one for each interpreter frame, precompile call or code deposit cut out of the time.
+- `log2_deviation` is measured against the same baseline as the instruction rows. These rows are not part of the baseline or of any of the summaries above.
+
+The end of the run logs `time outside the interpreter loop versus intrinsic gas` three times: for all transactions (`txs=all`), for those `without code` and for those `with code`. Here, as on the rows, the intrinsic gas is less any for verifying predicates:
+
+- `count`, `mean-ns` and `mean-intrinsic-gas`: the number of transactions, the average time they spent outside the loop and the average intrinsic gas they were charged.
+- `ns-per-gas` and `log2-deviation`: the total time divided by the total intrinsic gas, and how far that is from the baseline, as for `log2_deviation`.
+- `cv`: the standard deviation of the time over every transaction, relative to `mean-ns`.
+- `within-row-variance-share`: the fraction of the variance of the time that is found among transactions charged the same intrinsic gas, which intrinsic gas cannot account for however it is priced.
+- `time-share` and `gas-share`: the group's share of all the recorded time and gas, that of every kind of row included.
 
 Timing every instruction slows execution down several-fold, so throughput results from a run with this flag set are not comparable to those from a run without it.
 

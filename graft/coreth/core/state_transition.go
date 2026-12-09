@@ -244,6 +244,9 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 // indicates a core error meaning that the message would always fail for that particular
 // state and would never be accepted within a block.
 func ApplyMessage(evm *vm.EVM, msg *Message, gp *GasPool) (*ExecutionResult, error) {
+	if vm.OpLatencyProfilingEnabled() {
+		return applyMessageWithOpLatency(evm, msg, gp)
+	}
 	return NewStateTransition(evm, msg, gp).TransitionDb()
 }
 
@@ -274,6 +277,7 @@ type StateTransition struct {
 	msg          *Message
 	gasRemaining uint64
 	initialGas   uint64
+	intrinsicGas uint64 // set by TransitionDb when the message pays it, before its remaining checks
 	state        vm.StateDB
 	evm          *vm.EVM
 }
@@ -468,6 +472,7 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining, gas)
 	}
 	st.gasRemaining -= gas
+	st.intrinsicGas = gas
 	st.evm.ConsumeTopLevelGas(gas - ethparams.TxGas) // the minimum intrinsic gas (ethparams.TxGas) has been charged upfront in `runtime_state.go`
 
 	// Check clause 6

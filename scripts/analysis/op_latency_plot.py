@@ -1,19 +1,37 @@
 #!/usr/bin/env python3
-"""Plot per-opcode latency against gas cost from op-latency-log.csv.
+"""Plot latency against gas cost from op-latency-log.csv, one point per row.
 
-Each CSV row (one op at one gas value) becomes a point at (gas, mean_ns):
+Every row of the CSV is plotted, but for those that cannot be placed (see
+below): one per (opcode, gas) pair of instructions, and those the report adds
+for calls that failed, precompile calls, code deposits and the time
+transactions spent outside the interpreter loop. Each becomes a point at
+(gas, mean_ns):
   - color encodes |log2_deviation|, i.e. how far the row sits from the
     linear gas->latency model,
   - marker area encodes `count`: rows are bucketed into whole-decade count
     ranges, and each bucket's area ~ (its upper bound)**--size-exponent,
-  - points sharing the same `op` are connected by a thin line (sorted by gas).
+  - points sharing the same name are connected by a thin line (sorted by gas).
+
+Instruction rows are named by their opcode, and the other rows by what they
+are (see row_name):
+  - PRECOMPILE_<address>: the precompile's name, such as "ecrecover",
+  - CODE_DEPOSIT: "code deposit",
+  - TX_NO_CODE and TX_CODE: "tx without code" and "tx with code", whose gas is
+    the intrinsic gas, less any for verifying predicates,
+  - rows of calls that failed: what was called and why it failed, such as
+    "CALL (out of gas)" for CALL_OOG, "ecrecover (out of gas)" for
+    PRECOMPILE_OOG_<address> and "CREATE2 (address collision)" for
+    CREATE2_COLLISION.
+
+Failed calls are drawn but do not set the color scale; see --vmax.
 
 The reference line is the linear model with log2_deviation == 0:
     mean_ns = k * gas,  k = mean_ns_per_gas / 2**log2_deviation
 which is the median ns-per-gas ratio. Both axes are log-scaled (gas and latency
 span several orders of magnitude; the linear model is still a straight line).
-Rows with gas == 0 have no defined deviation and cannot be placed on a log
-x-axis, so they are skipped.
+Rows that cannot be placed on the log axes are skipped: those with gas == 0,
+which also have no defined deviation, and those with mean_ns <= 0, which can
+happen once the clock-read overhead is subtracted.
 
 The figure is ACM single-column width (FIG_SIZE inches).
 
@@ -72,6 +90,38 @@ OP_LINE_COLOR = "#9e9e9e"
 LABEL_FONTSIZE = 8  # same as the axis labels (font.size)
 LEGEND_FONTSIZE = 8
 
+# The precompiles that the C-Chain can run, by address.
+PRECOMPILE_NAMES = {
+    0x01: "ecrecover",
+    0x02: "sha256",
+    0x03: "ripemd160",
+    0x04: "identity",
+    0x05: "modexp",
+    0x06: "ecAdd",
+    0x07: "ecMul",
+    0x08: "ecPairing",
+    0x09: "blake2f",
+    0x0A: "pointEvaluation",
+    0x0100: "p256Verify",
+    0x0100000000000000000000000000000000000000: "genesisContract",
+    0x0100000000000000000000000000000000000001: "nativeAssetBalance",
+    0x0100000000000000000000000000000000000002: "nativeAssetCall",
+    0x0200000000000000000000000000000000000005: "warp",
+}
+# Names of the rows that are neither instructions nor precompile calls.
+OTHER_ROW_NAMES = {
+    "CODE_DEPOSIT": "code deposit",
+    "TX_NO_CODE": "tx without code",
+    "TX_CODE": "tx with code",
+}
+# Why the call of a row with this op suffix failed: CALL-, CREATE- or
+# precompile calls that could not pay their gas, and CREATE or CREATE2 whose
+# address was already taken.
+FAILURE_CAUSES = {
+    "_OOG": "out of gas",
+    "_COLLISION": "address collision",
+}
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -96,7 +146,8 @@ def parse_args() -> argparse.Namespace:
                              "(default: %(default)s).")
     parser.add_argument("--vmax", type=float, default=None,
                         help="Clip |log2_deviation| color scale at this value "
-                             "(default: max observed).")
+                             "(default: max observed over the rows other than "
+                             "failed calls, which are clipped to the darkest color).")
     parser.add_argument("--label-min-count", type=float, default=1e6,
                         help="Only rows with count >= this are eligible for outlier labels "
                              "(default: %(default)g).")
@@ -129,11 +180,38 @@ def en_dash() -> str:
     return "--" if usetex() else "–"
 
 
+def precompile_name(address: str) -> str:
+    value = int(address, 16)
+    return PRECOMPILE_NAMES.get(value, f"precompile {value:#x}")
+
+
+def row_name(op: str) -> str:
+    """The name a row is plotted and labelled under; see the module docstring."""
+    if op in OTHER_ROW_NAMES:
+        return OTHER_ROW_NAMES[op]
+    if op.startswith("PRECOMPILE_OOG_"):
+        return f"{precompile_name(op.removeprefix('PRECOMPILE_OOG_'))} ({FAILURE_CAUSES['_OOG']})"
+    if op.startswith("PRECOMPILE_"):
+        return precompile_name(op.removeprefix("PRECOMPILE_"))
+    for suffix, cause in FAILURE_CAUSES.items():
+        if op.endswith(suffix):
+            return f"{op.removesuffix(suffix)} ({cause})"
+    return op
+
+
+def row_failed(op: str) -> bool:
+    """Whether a row is of calls that failed, which burn gas without doing the
+    work it pays for and so sit far below the model."""
+    return op.startswith("PRECOMPILE_OOG_") or op.endswith(tuple(FAILURE_CAUSES))
+
+
 def load(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path)
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise SystemExit(f"{path}: missing columns {missing}")
+    df["name"] = df["op"].map(row_name)
+    df["failed"] = df["op"].map(row_failed)
     df = df.dropna(subset=["log2_deviation", "mean_ns_per_gas"])
     df = df[(df["gas"] > 0) & (df["mean_ns"] > 0) & (df["count"] > 0)].copy()
     df["abs_dev"] = df["log2_deviation"].abs()
@@ -207,15 +285,16 @@ GROUP_DX_PT = (12, 16, 24, 34, 46, 60, 80)
 GROUP_DY_PT = tuple(range(-120, 121, 10))
 LABEL_LINE_PT = LABEL_FONTSIZE * 1.35  # row pitch inside a stacked group
 LABEL_COVER_WEIGHT = 3.0
-# Hand-placed labels: op -> (dx, dy) offset in points from its point, label
-# centred there. These ops skip the automatic placement and clustering.
+# Hand-placed labels: name -> (dx, dy) offset in points from its point, label
+# centred there. These names skip the automatic placement and clustering.
 LABEL_FIXED_OFFSETS_PT = {
     "CALL": (0, 8),
 }
-# Hand-placed label columns for groups: set of ops -> (dx, dy, row order). The
-# column goes dx points right of the group's rightmost point (left of the
+# Hand-placed label columns for groups: set of names -> (dx, dy, row order).
+# The column goes dx points right of the group's rightmost point (left of the
 # leftmost if dx < 0), centred dy points above the group's mean height, with
-# rows top to bottom in the given op order (chosen so leader lines don't cross).
+# rows top to bottom in the given name order (chosen so leader lines don't
+# cross).
 # It bypasses the scoring and the overlap checks.
 LABEL_GROUP_FIXED_PT = {
     frozenset({"LOG1", "LOG2", "LOG3", "LOG4"}): (14, -20, ("LOG2", "LOG3", "LOG4", "LOG1")),
@@ -289,9 +368,9 @@ def _group_candidates(anchors: np.ndarray, pt: float):
 
 
 def label_outliers(ax, df: pd.DataFrame, args: argparse.Namespace) -> None:
-    """Label the ops that stray furthest from the model (one label per op, at its
-    worst row), considering only rows that occur at least --label-min-count times
-    and sit at least 2**--label-min-deviation times off the model.
+    """Label the names that stray furthest from the model (one label per name, at
+    its worst row), considering only rows that occur at least --label-min-count
+    times and sit at least 2**--label-min-deviation times off the model.
 
     Each labelled point gets a hollow ring and a leader line to its label. Nearby
     points are labelled as a group (see CLUSTER_PT). A placement must stay inside
@@ -304,7 +383,7 @@ def label_outliers(ax, df: pd.DataFrame, args: argparse.Namespace) -> None:
                   & (df["abs_dev"] >= args.label_min_deviation)]
     if frequent.empty:
         return
-    worst = (frequent.loc[frequent.groupby("op")["abs_dev"].idxmax()]
+    worst = (frequent.loc[frequent.groupby("name")["abs_dev"].idxmax()]
              .nlargest(args.label_top, "abs_dev")).reset_index(drop=True)
 
     fig = ax.figure
@@ -325,11 +404,11 @@ def label_outliers(ax, df: pd.DataFrame, args: argparse.Namespace) -> None:
                       bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.85))
 
     # Hand-placed labels first; they then act as obstacles for the rest.
-    fixed = [i for i in range(len(worst)) if worst.at[i, "op"] in LABEL_FIXED_OFFSETS_PT]
+    fixed = [i for i in range(len(worst)) if worst.at[i, "name"] in LABEL_FIXED_OFFSETS_PT]
     for i in fixed:
         xy = (worst.at[i, "gas"], worst.at[i, "mean_ns"])
-        dx, dy = LABEL_FIXED_OFFSETS_PT[worst.at[i, "op"]]
-        text = ax.annotate(worst.at[i, "op"], xy, xytext=(dx, dy), textcoords="offset points",
+        dx, dy = LABEL_FIXED_OFFSETS_PT[worst.at[i, "name"]]
+        text = ax.annotate(worst.at[i, "name"], xy, xytext=(dx, dy), textcoords="offset points",
                            ha="center", va="center", **text_style)
         obstacles.append(text.get_window_extent(renderer))
         ax.scatter([xy[0]], [xy[1]], s=RING_AREA, facecolor="none",
@@ -344,18 +423,18 @@ def label_outliers(ax, df: pd.DataFrame, args: argparse.Namespace) -> None:
         g_anchors = anchors[group]
         blockers = obstacles + [rings[j] for j in range(len(rings)) if j not in group]
         best = None  # (score, ha, positions)
-        ops = frozenset(worst.at[i, "op"] for i in group)
-        fixed_column = LABEL_GROUP_FIXED_PT.get(ops)
+        names = frozenset(worst.at[i, "name"] for i in group)
+        fixed_column = LABEL_GROUP_FIXED_PT.get(names)
         if fixed_column is not None:
             dx, dy, order = fixed_column
-            group = sorted(group, key=lambda i: order.index(worst.at[i, "op"]))
+            group = sorted(group, key=lambda i: order.index(worst.at[i, "name"]))
             g_anchors = anchors[group]
             best = (0.0, *_fixed_group_column(g_anchors, pt, dx, dy))
         for ha, positions in ([] if fixed_column is not None
                               else _group_candidates(g_anchors, pt)):
             boxes, ok = [], True
             for i, pos in zip(group, positions):
-                probe = ax.annotate(worst.at[i, "op"], tuple(anchors[i]), xycoords="figure pixels",
+                probe = ax.annotate(worst.at[i, "name"], tuple(anchors[i]), xycoords="figure pixels",
                                     xytext=tuple(pos), textcoords="figure pixels",
                                     ha=ha, va="center", **text_style)
                 box = probe.get_window_extent(renderer)
@@ -390,13 +469,13 @@ def label_outliers(ax, df: pd.DataFrame, args: argparse.Namespace) -> None:
                 best = (score, ha, positions)
         if best is None:
             print("label: no free position for "
-                  + ", ".join(worst.at[i, "op"] for i in group) + "; skipped")
+                  + ", ".join(worst.at[i, "name"] for i in group) + "; skipped")
             continue
         _, ha, positions = best
         for i, pos in zip(group, positions):
             xy = (worst.at[i, "gas"], worst.at[i, "mean_ns"])
             text = ax.annotate(
-                worst.at[i, "op"], xy,
+                worst.at[i, "name"], xy,
                 xytext=tuple((pos - anchors[i]) / pt), textcoords="offset points",
                 ha=ha, va="center",
                 # Attach every leader at the middle of the label's near edge.
@@ -422,8 +501,8 @@ def main() -> None:
     ax.set_xscale("log")
     ax.set_yscale("log")
 
-    # Per-op connecting lines, drawn underneath the points.
-    for _, grp in df.groupby("op", sort=False):
+    # Per-name connecting lines, drawn underneath the points.
+    for _, grp in df.groupby("name", sort=False):
         if len(grp) < 2:
             continue
         grp = grp.sort_values("gas")
@@ -437,7 +516,13 @@ def main() -> None:
 
     # Points: draw far-from-model last so they are not buried.
     df = df.sort_values("abs_dev")
-    vmax = args.vmax if args.vmax is not None else df["abs_dev"].max()
+    if args.vmax is not None:
+        vmax = args.vmax
+    else:
+        # A failed call can sit 2**15 times off the model or more. Leaving it
+        # out keeps the scale that of the work done, unless that is all failed.
+        done = df.loc[~df["failed"], "abs_dev"]
+        vmax = (df["abs_dev"] if done.empty else done).max()
     ax.scatter(df["gas"], df["mean_ns"],
                s=marker_sizes(df["count"], edges, args),
                c=df["abs_dev"], cmap=DEVIATION_CMAP, norm=Normalize(0, vmax, clip=True),
@@ -469,7 +554,7 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=SAVE_DPI)
     plt.close(fig)
-    print(f"{len(df)} rows, {df['op'].nunique()} ops, model {k:.4g} ns/gas -> {out}")
+    print(f"{len(df)} rows, {df['name'].nunique()} names, model {k:.4g} ns/gas -> {out}")
 
 
 if __name__ == "__main__":

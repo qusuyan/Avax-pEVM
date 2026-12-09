@@ -58,6 +58,10 @@ func TestWriteOpLatencyCSV(t *testing.T) {
 			{IntrinsicGas: 25_000, RanCode: true, Count: 2, Mean: 500_000 + 2*testClockReadNanos, Reads: 2},
 			{IntrinsicGas: 53_000, RanCode: true, Count: 1, Mean: 15, Reads: 2},
 		},
+		tasks: []vm.OpLatencyTaskStat{
+			{Kind: vm.OpLatencyExecuteTask, Gas: 1, Count: 5, Mean: 80 + testClockReadNanos, Reads: 1},
+			{Kind: vm.OpLatencyValidateTask, Gas: 1, Count: 5, Mean: 640 + 3*testClockReadNanos, StdDev: 10, Reads: 3},
+		},
 	}, testClockReadNanos)
 
 	// Of the 21 instructions that charged gas, ordered by latency per gas, the
@@ -104,6 +108,10 @@ func TestWriteOpLatencyCSV(t *testing.T) {
 		{"TX_NO_CODE", "21000", "3", "105000", "5000", "0.047619047619047616", "5", "-3"},
 		{"TX_CODE", "25000", "2", "500000", "0", "0", "20", "-1"},
 		{"TX_CODE", "53000", "1", "0", "0", "", "0", ""},
+		// So are parallel executor tasks, against the gas that the schedule
+		// gives each: twice and 16 times its latency per gas.
+		{"EXECUTE_TASK", "1", "5", "80", "0", "0", "80", "1"},
+		{"VALIDATE_TASK", "1", "5", "640", "10", "0.015625", "640", "4"},
 	}, rows)
 
 	// The calls out of gas, collisions, precompile calls, code deposits and
@@ -472,13 +480,18 @@ func TestAnalyzeOpLatencyReads(t *testing.T) {
 			// A contract creation: the init code and the code deposit.
 			{IntrinsicGas: 53_000, RanCode: true, Count: 1, Mean: 100 + 3*testClockReadNanos, Reads: 3},
 		},
+		tasks: []vm.OpLatencyTaskStat{
+			// A validate task that executed the transaction again: four pauses
+			// and the transaction.
+			{Kind: vm.OpLatencyValidateTask, Gas: 1, Count: 1, Mean: 100 + 6*testClockReadNanos, Reads: 6},
+		},
 	}, testClockReadNanos)
 
 	var rows []opLatencyRow
-	for _, group := range [][]opLatencyRow{report.rows, report.precompileRows, report.codeDepositRows, report.txRows} {
+	for _, group := range [][]opLatencyRow{report.rows, report.precompileRows, report.codeDepositRows, report.txRows, report.taskRows} {
 		rows = append(rows, group...)
 	}
-	require.Len(rows, 7)
+	require.Len(rows, 8)
 	for _, row := range rows {
 		require.InDeltaf(100, row.netMean, tolerance, "%s at gas %d", row.name(), row.Gas)
 	}
@@ -486,6 +499,29 @@ func TestAnalyzeOpLatencyReads(t *testing.T) {
 	// left out of the baseline.
 	require.Equal(vm.CALL, report.baseline.Op)
 	require.InDelta(1, report.baseline.perGas, tolerance)
+}
+
+func TestAnalyzeOpLatencyTasks(t *testing.T) {
+	require := require.New(t)
+	const tolerance = 1e-9
+	report := analyzeOpLatency(opLatencyStats{
+		instructions: []vm.OpLatencyStat{{Op: vm.ADD, Gas: 3, Count: 1, Mean: 30 + testClockReadNanos, Reads: 1}},
+		tasks: []vm.OpLatencyTaskStat{
+			{Kind: vm.OpLatencyExecuteTask, Gas: 1, Count: 2, Mean: 100 + testClockReadNanos, Reads: 1},
+			{Kind: vm.OpLatencyValidateTask, Gas: 1, Count: 2, Mean: 300 + 3*testClockReadNanos, Reads: 3},
+		},
+	}, testClockReadNanos)
+	s := report.tasks
+	require.Equal(uint64(4), s.count)
+	require.InDelta(200, s.meanNanos, tolerance)
+	require.InDelta(1, s.meanGas, tolerance)
+	require.InDelta(200, s.perGas, tolerance)
+	// Execute and validate tasks are priced apart although both at 1 gas, so
+	// all of the variance lies between prices.
+	require.InDelta(0, s.withinShare, tolerance)
+	// The tasks count towards all the time and gas recorded.
+	require.InDelta(800.0/(30+800), s.timeShare, tolerance)
+	require.InDelta(4.0/(3+4), s.gasShare, tolerance)
 }
 
 func TestOpLatencyReport(t *testing.T) {
@@ -551,7 +587,10 @@ func TestOpLatencyReport(t *testing.T) {
 
 	const runs = 5
 	for i := 0; i < runs; i++ {
+		// As a parallel executor's task would apply it.
+		task := evm.BeginOpLatencyTask()
 		applyTx(common.BytesToAddress([]byte("contract")), nil)
+		task.End(vm.OpLatencyValidateTask, 1)
 		// A call to a precompile runs no code, and the precompile's run is
 		// reported on its own.
 		applyTx(identity, identityInput)
@@ -640,6 +679,7 @@ func TestOpLatencyReport(t *testing.T) {
 		{"TX_NO_CODE", "21000"}: strconv.Itoa(runs + 2),
 		{"TX_CODE", "21000"}:    strconv.Itoa(runs + 1),
 		{"TX_CODE", "53000"}:    strconv.Itoa(runs),
+		{"VALIDATE_TASK", "1"}:  strconv.Itoa(runs),
 	}, counts)
 	require.Equal(1, baselines, "exactly one row should be the baseline")
 }

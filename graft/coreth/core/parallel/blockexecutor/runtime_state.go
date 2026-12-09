@@ -404,6 +404,21 @@ func (c *executorCore) acquireWorkerEVM(workerID int) (*vm.EVM, error) {
 	return evm, nil
 }
 
+// beginOpLatencyTask starts timing a task that workerID is about to run, if
+// per-instruction latency profiling is enabled; see [vm.OpLatencyTask]. It
+// returns the zero task, which does nothing, otherwise.
+func (c *executorCore) beginOpLatencyTask(workerID int) vm.OpLatencyTask {
+	if !vm.OpLatencyProfilingEnabled() {
+		return vm.OpLatencyTask{}
+	}
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		// The task fails on its own.
+		return vm.OpLatencyTask{}
+	}
+	return evm.BeginOpLatencyTask()
+}
+
 func (c *executorCore) workerCount() int {
 	return len(c.evmByWorker)
 }

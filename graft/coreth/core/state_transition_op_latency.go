@@ -16,21 +16,27 @@ import (
 // the interpreter loop against the intrinsic gas it was charged, less any for
 // verifying its predicates; see [vm.OpLatencyTx].
 func applyMessageWithOpLatency(evm *vm.EVM, msg *Message, gp *GasPool) (*ExecutionResult, error) {
-	// Computed before the message is timed, so as not to add to its time.
+	// Everything from here on is cut out of the task of a parallel executor
+	// that applies the message, if any.
+	tx := evm.BeginOpLatencyTx()
+	// Computed before the message's sample starts, so as not to add to its
+	// time.
 	var predicateGas uint64
 	if len(msg.AccessList) > 0 {
 		rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, params.IsMergeTODO, evm.Context.Time)
 		predicateGas = opLatencyPredicateGas(params.GetRulesExtra(rules), msg.AccessList)
 	}
-	tx := evm.BeginOpLatencyTx()
+	tx.Start()
 	st := NewStateTransition(evm, msg, gp)
 	res, err := st.TransitionDb()
 	// A message that fails a consensus check is not applied and is not
 	// recorded, although any instructions it ran before its execution was
 	// invalidated already are.
-	if err == nil {
-		tx.End(st.intrinsicGas, predicateGas)
+	if err != nil {
+		tx.Discard()
+		return res, err
 	}
+	tx.End(st.intrinsicGas, predicateGas)
 	return res, err
 }
 

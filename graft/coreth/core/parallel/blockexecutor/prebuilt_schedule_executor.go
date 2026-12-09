@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ava-labs/libevm/core/types"
+	"github.com/ava-labs/libevm/core/vm"
 )
 
 // TaskKind discriminates the two kinds of scheduled tasks.
@@ -589,6 +590,22 @@ func (e *PrebuiltScheduleExecutor) commitCompletionIfDone(txIndex int) (bool, ui
 	return true, e.txMeta[txIndex].commitCompletionPos.Load()
 }
 
+// opLatencyTaskGas is the nominal gas price of a task's own work, which
+// per-instruction latency profiling records the tasks' time against; see
+// [vm.OpLatencyTask]. Only a validate task charges it to the worker's gas
+// clock, as commitTx ends, matching the 1 gas that the packer gives every
+// validate task. An execute task charges no gas of its own, and the packer
+// only starts its validate task at least 1 gas after it ends, which some
+// policies leave as a 1-gas gap and others fill. All else that the tasks
+// charge is the gas of the transactions they apply, which is profiled with
+// them. Gaps between tasks are fast-forwarded before the next task starts,
+// outside any task.
+//
+// This holds only while vm.AlignSchedulerGasWithExecutionTime is false, as it
+// is unless a test sets it: otherwise the tasks also charge gas for the state
+// they validate and commit, and executeTx pre-charges a different amount.
+const opLatencyTaskGas = 1
+
 func (e *PrebuiltScheduleExecutor) runExecutionTask(
 	ctx context.Context,
 	workerID int,
@@ -603,24 +620,30 @@ func (e *PrebuiltScheduleExecutor) runExecutionTask(
 	executionStartGas := workerGas
 	startVersion := startVersionForWorkerGas(workerGas)
 	start := time.Now()
+	task := e.core.beginOpLatencyTask(workerID)
 	data, err := e.core.executeTx(ctx, workerID, txIndex, startVersion)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	// The task's own timing is left out of its profile.
+	task.Pause()
 	executionDuration := time.Since(start)
 	durations[txIndex].firstExecution = executionDuration
 	durations[txIndex].lastExecutionDuration = executionDuration
 	durations[txIndex].firstExecutionFinish = time.Since(blockStart)
+	task.Resume()
 
 	workerGas, err = e.core.workerGasConsumed(workerID)
 	if err != nil {
 		e.core.releaseExecutionData(data)
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
-	durations[txIndex].firstExecutionRatio = runtimeGasRatio(workerGas-executionStartGas, executionDuration)
 	e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txExecData[txIndex].data.Store(data)
 	e.txMeta[txIndex].state.Store(slotReady)
+	task.End(vm.OpLatencyExecuteTask, opLatencyTaskGas)
+	// Read only once every task has ended.
+	durations[txIndex].firstExecutionRatio = runtimeGasRatio(workerGas-executionStartGas, executionDuration)
 	return nil
 }
 
@@ -648,7 +671,11 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	}
 	validateVersion := commitVersionForWorkerGas(workerGas, txIndex)
 	validateStart := time.Now()
+	// The task's own timing of its parts, and the bookkeeping that goes with
+	// it, is left out of its profile.
+	task := e.core.beginOpLatencyTask(workerID)
 	valid, err := e.core.validateTx(ctx, txIndex, data, workerID, validateVersion)
+	task.Pause()
 	validateDuration := time.Since(validateStart)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
@@ -662,13 +689,17 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	if !valid {
 		reexecutionStartGas := workerGas
 		start := time.Now()
+		task.Resume()
 		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, validateVersion)
 		if err != nil {
 			return &TxIndexedError{Index: txIndex, Err: err}
 		}
+		task.Pause()
 		reexecutionDuration := time.Since(start)
+		task.Resume()
 		old := e.txExecData[txIndex].data.Swap(reexecData)
 		e.core.releaseExecutionData(old)
+		task.Pause()
 		data = reexecData
 		durations[txIndex].reExecution = reexecutionDuration
 		durations[txIndex].lastExecutionDuration = reexecutionDuration
@@ -682,6 +713,7 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 
 	writeSetCommitStartGas := workerGas
 	writeSetCommitStart := time.Now()
+	task.Resume()
 	if data.exec.Err == nil {
 		commitGas, err := data.txState.EstimateCommitGas()
 		if err != nil {
@@ -697,7 +729,9 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	}
 	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
 	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
+	task.Pause()
 	writeSetCommitDuration := time.Since(writeSetCommitStart)
+	task.Resume()
 	e.txExecData[txIndex].data.Store(nil)
 	e.core.releaseExecutionData(data)
 	if err != nil {
@@ -713,10 +747,12 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 		receipts[txIndex] = result.Receipt
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
-	durations[txIndex].writeSetCommitRatio = runtimeGasRatio(workerGas-writeSetCommitStartGas, writeSetCommitDuration)
 	e.txMeta[txIndex].commitCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txMeta[txIndex].state.Store(slotCommitted)
 	receipts[txIndex] = result.Receipt
+	task.End(vm.OpLatencyValidateTask, opLatencyTaskGas)
+	// Read only once every task has ended.
+	durations[txIndex].writeSetCommitRatio = runtimeGasRatio(workerGas-writeSetCommitStartGas, writeSetCommitDuration)
 	return nil
 }
 

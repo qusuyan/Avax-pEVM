@@ -228,3 +228,38 @@ func opLatencyTestWarpMessage(t *testing.T) *avalancheWarp.Message {
 	require.NoError(t, err)
 	return msg
 }
+
+// TestApplyMessageOpLatencyInTask checks that every message ApplyMessage is
+// given, applied or not, is cut out of a parallel executor task under way on
+// the same EVM: each leaves exactly one clock read in the task's sample.
+func TestApplyMessageOpLatencyInTask(t *testing.T) {
+	evm, statedb, _ := newOpLatencyTestEVM(t, params.TestChainConfig, types.GenesisAlloc{})
+	vm.ResetOpLatencyStats()
+	vm.SetOpLatencyProfiling(true)
+	t.Cleanup(func() {
+		vm.SetOpLatencyProfiling(false)
+		vm.ResetOpLatencyStats()
+	})
+	to := common.Address{'e', 'o', 'a'}
+	apply := func(nonce uint64) error {
+		msg := &Message{
+			To: &to, From: testAddr, Nonce: nonce, Value: common.Big0, GasLimit: 100_000,
+			GasPrice: common.Big0, GasFeeCap: common.Big0, GasTipCap: common.Big0,
+		}
+		// As a parallel executor's worker does between transactions.
+		evm.Reset(NewEVMTxContext(msg), statedb)
+		_, err := ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit))
+		return err
+	}
+	task := evm.BeginOpLatencyTask()
+	require.NoError(t, apply(0))
+	require.ErrorIs(t, apply(5), ErrNonceTooHigh)
+	task.End(vm.OpLatencyExecuteTask, 1)
+
+	stats := vm.OpLatencyTaskStats()
+	require.Len(t, stats, 1)
+	require.Equal(t, float64(1+2), stats[0].Reads, "one read per message, the one not applied included")
+	txs := vm.OpLatencyTxStats()
+	require.Len(t, txs, 1)
+	require.Equal(t, uint64(1), txs[0].Count, "the message not applied is not recorded")
+}

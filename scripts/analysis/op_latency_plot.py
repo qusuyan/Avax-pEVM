@@ -3,8 +3,9 @@
 
 Every row of the CSV is plotted, but for those that cannot be placed (see
 below): one per (opcode, gas) pair of instructions, and those the report adds
-for calls that failed, precompile calls, code deposits and the time
-transactions spent outside the interpreter loop. Each becomes a point at
+for calls that failed, precompile calls, code deposits, the time
+transactions spent outside the interpreter loop and the time parallel executor
+tasks spent outside the transactions they applied. Each becomes a point at
 (gas, mean_ns):
   - color encodes |log2_deviation|, i.e. how far the row sits from the
     linear gas->latency model,
@@ -18,12 +19,17 @@ are (see row_name):
   - CODE_DEPOSIT: "code deposit",
   - TX_NO_CODE and TX_CODE: "tx without code" and "tx with code", whose gas is
     the intrinsic gas, less any for verifying predicates,
+  - EXECUTE_TASK and VALIDATE_TASK: "execute task" and "validate task", the
+    time the prebuilt-schedule executor's tasks spent outside the
+    transactions they applied, whose gas is a nominal 1 gas per task,
   - rows of calls that failed: what was called and why it failed, such as
     "CALL (out of gas)" for CALL_OOG, "ecrecover (out of gas)" for
     PRECOMPILE_OOG_<address> and "CREATE2 (address collision)" for
     CREATE2_COLLISION.
 
-Failed calls are drawn but do not set the color scale; see --vmax.
+Failed calls and tasks are drawn but do not set the color scale; see --vmax.
+Both sit far off the model: failed calls burn gas without doing the work it
+pays for, and tasks are priced at a nominal 1 gas.
 
 The reference line is the linear model with log2_deviation == 0:
     mean_ns = k * gas,  k = mean_ns_per_gas / 2**log2_deviation
@@ -113,6 +119,8 @@ OTHER_ROW_NAMES = {
     "CODE_DEPOSIT": "code deposit",
     "TX_NO_CODE": "tx without code",
     "TX_CODE": "tx with code",
+    "EXECUTE_TASK": "execute task",
+    "VALIDATE_TASK": "validate task",
 }
 # Why the call of a row with this op suffix failed: CALL-, CREATE- or
 # precompile calls that could not pay their gas, and CREATE or CREATE2 whose
@@ -147,7 +155,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vmax", type=float, default=None,
                         help="Clip |log2_deviation| color scale at this value "
                              "(default: max observed over the rows other than "
-                             "failed calls, which are clipped to the darkest color).")
+                             "failed calls and tasks, which are clipped to the "
+                             "darkest color).")
     parser.add_argument("--label-min-count", type=float, default=1e6,
                         help="Only rows with count >= this are eligible for outlier labels "
                              "(default: %(default)g).")
@@ -199,6 +208,10 @@ def row_name(op: str) -> str:
     return op
 
 
+# Rows whose gas is a nominal price rather than gas charged for their work.
+NOMINAL_GAS_ROWS = {"EXECUTE_TASK", "VALIDATE_TASK"}
+
+
 def row_failed(op: str) -> bool:
     """Whether a row is of calls that failed, which burn gas without doing the
     work it pays for and so sit far below the model."""
@@ -212,6 +225,7 @@ def load(path: Path) -> pd.DataFrame:
         raise SystemExit(f"{path}: missing columns {missing}")
     df["name"] = df["op"].map(row_name)
     df["failed"] = df["op"].map(row_failed)
+    df["nominal"] = df["op"].isin(NOMINAL_GAS_ROWS)
     df = df.dropna(subset=["log2_deviation", "mean_ns_per_gas"])
     df = df[(df["gas"] > 0) & (df["mean_ns"] > 0) & (df["count"] > 0)].copy()
     df["abs_dev"] = df["log2_deviation"].abs()
@@ -519,9 +533,10 @@ def main() -> None:
     if args.vmax is not None:
         vmax = args.vmax
     else:
-        # A failed call can sit 2**15 times off the model or more. Leaving it
-        # out keeps the scale that of the work done, unless that is all failed.
-        done = df.loc[~df["failed"], "abs_dev"]
+        # A failed call can sit 2**15 times off the model or more, and a task
+        # priced at a nominal 1 gas further still. Leaving them out keeps the
+        # scale that of the work charged for, unless there is none.
+        done = df.loc[~df["failed"] & ~df["nominal"], "abs_dev"]
         vmax = (df["abs_dev"] if done.empty else done).max()
     ax.scatter(df["gas"], df["mean_ns"],
                s=marker_sizes(df["count"], edges, args),

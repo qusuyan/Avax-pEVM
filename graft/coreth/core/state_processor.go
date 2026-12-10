@@ -125,6 +125,9 @@ func (p *StateProcessor) processSerial(block *types.Block, parent *types.Header,
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
+		// The rows that the transaction's profile recorded, if tallied; see
+		// [vm.OpLatencyTxRows].
+		vm.CollectOpLatencyTxRows(header.Number.Uint64(), i, vmenv.TakeOpLatencyTxRows())
 		receipts = append(receipts, receipt)
 		allLogs = append(allLogs, receipt.Logs...)
 	}

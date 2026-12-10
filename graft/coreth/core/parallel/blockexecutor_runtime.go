@@ -33,6 +33,10 @@ type ExecutionResult struct {
 	GasUsed uint64
 	Failed  bool
 	Err     error
+	// OpLatencyRows is the tally of the rows that the transaction's
+	// per-instruction latency profile recorded, if tallied; see
+	// [vm.OpLatencyTxRows].
+	OpLatencyRows *vm.OpLatencyTxRows
 }
 
 type RuntimeBuilder interface {

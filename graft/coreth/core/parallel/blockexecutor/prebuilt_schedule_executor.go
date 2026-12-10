@@ -640,8 +640,10 @@ func (e *PrebuiltScheduleExecutor) runExecutionTask(
 	}
 	e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txExecData[txIndex].data.Store(data)
+	// The task ends before it marks the transaction ready (slotReady), after which a
+	// validation task may use the transaction's tally, which End adds to.
+	task.End(vm.OpLatencyExecuteTask, opLatencyTaskGas, data.exec.OpLatencyRows)
 	e.txMeta[txIndex].state.Store(slotReady)
-	task.End(vm.OpLatencyExecuteTask, opLatencyTaskGas)
 	// Read only once every task has ended.
 	durations[txIndex].firstExecutionRatio = runtimeGasRatio(workerGas-executionStartGas, executionDuration)
 	return nil
@@ -698,6 +700,10 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 		reexecutionDuration := time.Since(start)
 		task.Resume()
 		old := e.txExecData[txIndex].data.Swap(reexecData)
+		// The re-execution's profile supersedes the first execution's.
+		if old != nil && old.exec != nil {
+			old.exec.OpLatencyRows.Release()
+		}
 		e.core.releaseExecutionData(old)
 		task.Pause()
 		data = reexecData
@@ -728,6 +734,7 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 		}
 	}
 	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
+	opLatencyRows := data.exec.OpLatencyRows
 	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
 	task.Pause()
 	writeSetCommitDuration := time.Since(writeSetCommitStart)
@@ -750,7 +757,8 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	e.txMeta[txIndex].commitCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txMeta[txIndex].state.Store(slotCommitted)
 	receipts[txIndex] = result.Receipt
-	task.End(vm.OpLatencyValidateTask, opLatencyTaskGas)
+	task.End(vm.OpLatencyValidateTask, opLatencyTaskGas, opLatencyRows)
+	e.core.collectOpLatencyTxRows(workerID, txIndex, opLatencyRows)
 	// Read only once every task has ended.
 	durations[txIndex].writeSetCommitRatio = runtimeGasRatio(workerGas-writeSetCommitStartGas, writeSetCommitDuration)
 	return nil

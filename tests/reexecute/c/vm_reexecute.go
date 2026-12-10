@@ -233,7 +233,7 @@ func init() {
 
 	flag.StringVar(&benchmarkOutputFileArg, "benchmark-output-file", benchmarkOutputFileArg, "Filepath where benchmark results will be written to.")
 	flag.BoolVar(&repackedBlock, "repacked", false, "Whether the blocks being re-executed is a repacked block.")
-	flag.StringVar(&opLatencyOutputFileArg, "op-latency-output-file", opLatencyOutputFileArg, "Filepath where the mean and standard deviation of EVM instruction latency, per opcode and gas cost, will be written to as CSV. Setting this enables per-instruction timing, which slows down execution. Empty to disable.")
+	flag.StringVar(&opLatencyOutputFileArg, "op-latency-output-file", opLatencyOutputFileArg, "Filepath where, for every transaction, the latency of its EVM instructions and other work, per row such as (opcode, gas cost), will be written to, block by block, as CSV (see README.md; scripts/analysis/op_latency_breakdown.py analyses it). Only the serial path and parallel-deterministic-prebuilt-delta record transactions. Setting this enables per-instruction timing, which slows down execution. Empty to disable.")
 
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return
@@ -443,10 +443,11 @@ func benchmarkReexecuteRange(
 	r.NoError(err)
 
 	if opLatencyOutputFileArg != "" {
-		stopOpLatencyProfiling, err := startOpLatencyProfiling(log, opLatencyOutputFileArg)
+		stopOpLatencyProfiling, afterBlock, err := startOpLatencyProfiling(log, opLatencyOutputFileArg)
 		r.NoError(err)
-		// Deferred so that a run that fails part-way still reports what it
-		// recorded.
+		executor.afterBlock = afterBlock
+		// Deferred so that a run that fails part-way still writes the last
+		// block it recorded.
 		defer func() {
 			r.NoError(stopOpLatencyProfiling())
 		}()
@@ -484,6 +485,8 @@ type vmExecutor struct {
 	vm         block.ChainVM
 	metrics    *consensusMetrics
 	etaTracker *timer.EtaTracker
+	// afterBlock, if not nil, is called after each block is accepted.
+	afterBlock func() error
 }
 
 func newVMExecutor(vm block.ChainVM, config vmExecutorConfig) (*vmExecutor, error) {
@@ -608,6 +611,13 @@ func (e *vmExecutor) executeSequence(ctx context.Context, blkChan <-chan reexecu
 		}
 		if err := e.execute(ctx, blkResult.BlockBytes); err != nil {
 			return err
+		}
+		// Between blocks, so that nothing it does overlaps the execution that
+		// is being profiled.
+		if e.afterBlock != nil {
+			if err := e.afterBlock(); err != nil {
+				return fmt.Errorf("after block at height %d: %w", blkResult.Height, err)
+			}
 		}
 
 		if err := ctx.Err(); err != nil {

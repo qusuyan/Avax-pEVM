@@ -2,6 +2,7 @@ package blockexecutor
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -21,11 +22,11 @@ func TestPrebuiltScheduleOpLatencyTasks(t *testing.T) {
 		applied = 60 * time.Millisecond // work applying a transaction
 		slack   = 20 * time.Millisecond
 	)
-	vm.ResetOpLatencyStats()
+	vm.ResetOpLatencyTxRows()
 	vm.SetOpLatencyProfiling(true)
 	t.Cleanup(func() {
 		vm.SetOpLatencyProfiling(false)
-		vm.ResetOpLatencyStats()
+		vm.ResetOpLatencyTxRows()
 	})
 
 	// Transaction 1 fails its first validation and is executed again.
@@ -40,6 +41,9 @@ func TestPrebuiltScheduleOpLatencyTasks(t *testing.T) {
 		time.Sleep(applied) // ApplyMessage
 		res, err := inner(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
 		tx.End(21_000, 0)
+		if res != nil {
+			res.OpLatencyRows = evm.TakeOpLatencyTxRows()
+		}
 		return res, err
 	}
 	sched := &Schedule{Txs: []TxPlacement{
@@ -51,43 +55,103 @@ func TestPrebuiltScheduleOpLatencyTasks(t *testing.T) {
 	_, err = ex.Run(context.Background())
 	require.NoError(t, err)
 
-	stats := vm.OpLatencyTaskStats()
-	require.Len(t, stats, 2)
-	for i, want := range []struct {
-		kind  vm.OpLatencyTaskKind
-		reads float64
-		// The mean of the tasks' own work.
-		mean time.Duration
-	}{
-		// Each applies a transaction and pauses once, around the executor's
-		// timing of it.
-		{vm.OpLatencyExecuteTask, 1 + 1 + 1, own},
-		// Transaction 0 is validated and committed, with two pauses (3
-		// reads). Transaction 1 is validated, executed again and committed,
-		// with four pauses and a transaction (6 reads).
-		{vm.OpLatencyValidateTask, (3 + 6) / 2.0, (2*own + 3*own) / 2},
-	} {
-		s := stats[i]
-		require.Equal(t, want.kind, s.Kind)
-		require.Equal(t, uint64(1), s.Gas, "every task is priced at 1 gas")
-		require.Equal(t, uint64(len(sched.Txs)), s.Count, "one task of each kind per transaction")
-		require.Equal(t, want.reads, s.Reads)
-		require.GreaterOrEqualf(t, s.Mean, float64(want.mean), "kind %d: the task's own work is left out", s.Kind)
-		require.Lessf(t, s.Mean, float64(want.mean+slack), "kind %d: work not the task's is included", s.Kind)
+	// Each transaction's rows are those of the execution committed, and the
+	// tasks for it. Transaction 1's first execution, and its execute task, are
+	// superseded by its re-execution.
+	collected := vm.TakeCollectedOpLatencyTxRows()
+	require.Len(t, collected, len(sched.Txs))
+	var (
+		execute  = vm.OpLatencyRow{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyExecuteTask, Gas: 1}
+		validate = vm.OpLatencyRow{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyValidateTask, Gas: 1}
+	)
+	for i, tx := range collected {
+		require.Equal(t, uint64(testBlockNumber), tx.Block)
+		require.Equal(t, i, tx.Index)
+		samples := make(map[vm.OpLatencyRow]vm.OpLatencyTxRowSample)
+		var rows []vm.OpLatencyRow
+		for _, s := range tx.Rows.Samples {
+			require.Equalf(t, uint64(1), s.Count, "%+v", s.Row)
+			samples[s.Row] = s
+			rows = append(rows, s.Row)
+		}
+		want := []vm.OpLatencyRow{{Kind: vm.OpLatencyTxRow, Gas: 21_000}, execute, validate}
+		if i == 1 {
+			want = slices.Delete(want, 1, 2)
+		}
+		require.Equal(t, want, rows)
+
+		for _, task := range []struct {
+			row   vm.OpLatencyRow
+			reads uint64
+			// The task's own work.
+			own time.Duration
+		}{
+			// It applies a transaction and pauses once, around the executor's
+			// timing of it.
+			{execute, 1 + 1 + 1, own},
+			// Transaction 0 is validated and committed, with two pauses (3
+			// reads). Transaction 1 is validated, executed again and
+			// committed, with four pauses and a transaction (6 reads).
+			{validate, []uint64{3, 6}[i], []time.Duration{2 * own, 3 * own}[i]},
+		} {
+			s, ok := samples[task.row]
+			if !ok {
+				continue
+			}
+			require.Equalf(t, task.reads, s.Reads, "tx %d %+v", i, task.row)
+			require.GreaterOrEqualf(t, s.Nanos, float64(task.own), "tx %d %+v: the task's own work is left out", i, task.row)
+			require.Lessf(t, s.Nanos, float64(task.own+slack), "tx %d %+v: work not the task's is included", i, task.row)
+		}
+		tx.Rows.Release()
 	}
-	txs := vm.OpLatencyTxStats()
-	require.Len(t, txs, 1)
-	require.Equal(t, uint64(3), txs[0].Count, "two executions and a re-execution")
 }
 
-func TestPrebuiltScheduleOpLatencyDisabled(t *testing.T) {
-	vm.ResetOpLatencyStats()
+// TestPrebuiltScheduleOpLatencyTxIndex checks that a transaction's rows are
+// collected under its own index when it is validated on a worker other than
+// the one with its index.
+func TestPrebuiltScheduleOpLatencyTxIndex(t *testing.T) {
+	vm.ResetOpLatencyTxRows()
+	vm.SetOpLatencyProfiling(true)
+	t.Cleanup(func() {
+		vm.SetOpLatencyProfiling(false)
+		vm.ResetOpLatencyTxRows()
+	})
+	rt := newTestRuntime(2, newRuntimeRecorder(nil))
+	inner := rt.ExecuteTx
+	rt.ExecuteTx = func(ctx context.Context, workerID, txIndex int, parsed any, txState parallel.TxnState, evm *vm.EVM, remainingGas uint64) (*ExecutionResult, error) {
+		tx := evm.BeginOpLatencyTx()
+		res, err := inner(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
+		// Keyed by the index, to tell the transactions' tallies apart.
+		tx.End(21_000+uint64(txIndex), 0)
+		if res != nil {
+			res.OpLatencyRows = evm.TakeOpLatencyTxRows()
+		}
+		return res, err
+	}
+	// Transaction 0 executes on worker 0, transaction 1 on worker 1, and
+	// worker 1 validates both.
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 30_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 31_000, WorkerID: 1}},
 	}}
-	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, rt, sched)
 	require.NoError(t, err)
 	_, err = ex.Run(context.Background())
 	require.NoError(t, err)
-	require.Empty(t, vm.OpLatencyTaskStats())
+
+	collected := vm.TakeCollectedOpLatencyTxRows()
+	require.Len(t, collected, 2)
+	for i, tx := range collected {
+		require.Equal(t, i, tx.Index)
+		var rows []vm.OpLatencyRow
+		for _, s := range tx.Rows.Samples {
+			rows = append(rows, s.Row)
+		}
+		require.Equal(t, []vm.OpLatencyRow{
+			{Kind: vm.OpLatencyTxRow, Gas: 21_000 + uint64(i)},
+			{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyExecuteTask, Gas: 1},
+			{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyValidateTask, Gas: 1},
+		}, rows, "tx %d", i)
+		tx.Rows.Release()
+	}
 }

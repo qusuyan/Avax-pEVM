@@ -3,6 +3,7 @@ package blockexecutor
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"sync"
 	"testing"
 
@@ -142,6 +143,9 @@ func (stubBlockState) Commit(uint64, bool, ...stateconf.StateDBCommitOption) (co
 	return common.Hash{}, nil
 }
 
+// testBlockNumber is the number of the block that newTestRuntime executes.
+const testBlockNumber = 7
+
 func newTestRuntime(txCount int, recorder *runtimeRecorder) *Runtime {
 	txs := make(types.Transactions, txCount)
 	for i := range txs {
@@ -160,6 +164,7 @@ func newTestRuntime(txCount int, recorder *runtimeRecorder) *Runtime {
 		},
 		NewWorkerEVM: func(workerID int, state vm.StateDB) (*vm.EVM, error) {
 			return vm.NewEVM(vm.BlockContext{
+				BlockNumber: big.NewInt(testBlockNumber),
 				CanTransfer: func(vm.StateDB, common.Address, *uint256.Int) bool { return true },
 				Transfer:    func(vm.StateDB, common.Address, common.Address, *uint256.Int) {},
 			}, vm.TxContext{}, state, coreparams.TestChainConfig, vm.Config{}), nil

@@ -419,6 +419,21 @@ func (c *executorCore) beginOpLatencyTask(workerID int) vm.OpLatencyTask {
 	return evm.BeginOpLatencyTask()
 }
 
+// collectOpLatencyTxRows keeps rows, the tally of the transaction at txIndex,
+// to be written out with the block that workerID executes; see
+// [vm.CollectOpLatencyTxRows].
+func (c *executorCore) collectOpLatencyTxRows(workerID, txIndex int, rows *vm.OpLatencyTxRows) {
+	if rows == nil {
+		return
+	}
+	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		rows.Release()
+		return
+	}
+	vm.CollectOpLatencyTxRows(evm.Context.BlockNumber.Uint64(), txIndex, rows)
+}
+
 func (c *executorCore) workerCount() int {
 	return len(c.evmByWorker)
 }

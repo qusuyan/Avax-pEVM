@@ -73,8 +73,9 @@ func newStateProcessorExecutorRuntimeBuilder(
 				return &parallel.ExecutionResult{Err: err}, nil
 			}
 			return &parallel.ExecutionResult{
-				GasUsed: result.UsedGas,
-				Failed:  result.Failed(),
+				GasUsed:       result.UsedGas,
+				Failed:        result.Failed(),
+				OpLatencyRows: evm.TakeOpLatencyTxRows(),
 			}, nil
 		},
 		BuildReceipt: func(txIndex int, txState parallel.TxnState, exec *parallel.ExecutionResult, cumulativeGasUsed uint64) *types.Receipt {

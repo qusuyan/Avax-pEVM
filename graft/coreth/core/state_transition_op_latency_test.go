@@ -4,12 +4,15 @@
 package core
 
 import (
+	"context"
 	"math/big"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/avalanchego/graft/coreth/params"
 	"github.com/ava-labs/avalanchego/graft/coreth/params/extras"
+	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/upgrade/ap0"
 	"github.com/ava-labs/avalanchego/graft/coreth/plugin/evm/upgrade/ap1"
 	"github.com/ava-labs/avalanchego/graft/coreth/precompile/precompileconfig"
 	"github.com/ava-labs/avalanchego/ids"
@@ -54,6 +57,27 @@ func newOpLatencyTestEVM(t *testing.T, config *params.ChainConfig, alloc types.G
 	return evm, statedb, blockchain.chainConfig.Rules(header.Number, params.IsMergeTODO, header.Time)
 }
 
+// opLatencyTestProfiling enables profiling for the rest of the test.
+func opLatencyTestProfiling(t *testing.T) {
+	t.Helper()
+	vm.ResetOpLatencyTxRows()
+	vm.SetOpLatencyProfiling(true)
+	t.Cleanup(func() {
+		vm.SetOpLatencyProfiling(false)
+		vm.ResetOpLatencyTxRows()
+	})
+}
+
+// opLatencyTestRow returns the sample of row in rows, if any.
+func opLatencyTestRow(rows *vm.OpLatencyTxRows, row vm.OpLatencyRow) (vm.OpLatencyTxRowSample, bool) {
+	for _, s := range rows.Samples {
+		if s.Row == row {
+			return s, true
+		}
+	}
+	return vm.OpLatencyTxRowSample{}, false
+}
+
 func TestApplyMessageOpLatency(t *testing.T) {
 	var (
 		eoa      = common.Address{'e', 'o', 'a'}
@@ -64,7 +88,8 @@ func TestApplyMessageOpLatency(t *testing.T) {
 	})
 
 	var nonce uint64
-	apply := func(to common.Address, data []byte) error {
+	// apply applies a message and returns the tally of its rows, if any.
+	apply := func(to common.Address, data []byte) (*vm.OpLatencyTxRows, error) {
 		msg := &Message{
 			To:        &to,
 			From:      testAddr,
@@ -81,47 +106,42 @@ func TestApplyMessageOpLatency(t *testing.T) {
 		if err == nil {
 			nonce++
 		}
-		return err
+		return evm.TakeOpLatencyTxRows(), err
 	}
 
 	t.Run("disabled", func(t *testing.T) {
-		vm.ResetOpLatencyStats()
-		require.NoError(t, apply(eoa, nil))
-		require.Empty(t, vm.OpLatencyTxStats())
+		rows, err := apply(eoa, nil)
+		require.NoError(t, err)
+		require.Nil(t, rows)
 	})
 
-	vm.ResetOpLatencyStats()
-	vm.SetOpLatencyProfiling(true)
-	t.Cleanup(func() {
-		vm.SetOpLatencyProfiling(false)
-		vm.ResetOpLatencyStats()
-	})
+	opLatencyTestProfiling(t)
 
 	data := []byte{1, 2, 3, 0}
 	callGas, err := IntrinsicGas(data, nil, false, rules)
 	require.NoError(t, err)
 	require.Greater(t, callGas, ethparams.TxGas)
 
-	require.NoError(t, apply(eoa, nil), "plain transfer")
-	require.NoError(t, apply(contract, data), "contract call")
-	nonce += 5
-	require.ErrorIs(t, apply(eoa, nil), ErrNonceTooHigh, "messages that fail a consensus check are not applied")
+	transfer, err := apply(eoa, nil)
+	require.NoError(t, err, "plain transfer")
+	require.Len(t, transfer.Samples, 1, "a plain transfer runs no code")
+	s, ok := opLatencyTestRow(transfer, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Gas: ethparams.TxGas})
+	require.True(t, ok)
+	require.Equal(t, uint64(1), s.Count)
+	require.Positive(t, s.Nanos)
 
-	type key struct {
-		intrinsicGas uint64
-		ranCode      bool
-	}
-	got := make(map[key]uint64)
-	for _, s := range vm.OpLatencyTxStats() {
-		got[key{s.IntrinsicGas, s.RanCode}] = s.Count
-		require.Positive(t, s.Mean)
-	}
-	want := map[key]uint64{
-		{ethparams.TxGas, false}: 1,
-		{callGas, true}:          1,
-	}
-	require.Equal(t, want, got)
-	require.NotEmpty(t, vm.OpLatencyStats(), "the contract's instructions are recorded per instruction")
+	call, err := apply(contract, data)
+	require.NoError(t, err, "contract call")
+	s, ok = opLatencyTestRow(call, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Flag: true, Gas: callGas})
+	require.True(t, ok)
+	require.Equal(t, uint64(1), s.Count)
+	_, ok = opLatencyTestRow(call, vm.OpLatencyRow{Kind: vm.OpLatencyInstructionRow, Op: vm.ADD, Gas: 3})
+	require.True(t, ok, "the contract's instructions are recorded per instruction")
+
+	nonce += 5
+	rows, err := apply(eoa, nil)
+	require.ErrorIs(t, err, ErrNonceTooHigh)
+	require.Nil(t, rows, "messages that fail a consensus check are not applied")
 }
 
 // opLatencyTestPredicater charges a fixed gas per predicate, or fails if the
@@ -176,12 +196,7 @@ func TestApplyMessageOpLatencyPredicates(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, intrinsicGas, ethparams.TxGas)
 
-	vm.ResetOpLatencyStats()
-	vm.SetOpLatencyProfiling(true)
-	t.Cleanup(func() {
-		vm.SetOpLatencyProfiling(false)
-		vm.ResetOpLatencyStats()
-	})
+	opLatencyTestProfiling(t)
 
 	to := common.Address{'e', 'o', 'a'}
 	msg := &Message{
@@ -199,14 +214,12 @@ func TestApplyMessageOpLatencyPredicates(t *testing.T) {
 	require.NoError(t, err)
 
 	// With only the predicate in its access list, the transfer is recorded as
-	// one without an access list, and the predicate's gas is tallied apart.
-	txs := vm.OpLatencyTxStats()
-	require.Len(t, txs, 1)
-	require.Equal(t, ethparams.TxGas, txs[0].IntrinsicGas)
-	require.False(t, txs[0].RanCode)
-	untimedTxs, untimedGas := vm.OpLatencyUntimedTxGas()
-	require.Equal(t, uint64(1), untimedTxs)
-	require.Equal(t, intrinsicGas-ethparams.TxGas, untimedGas)
+	// one without an access list, and the predicate's gas is kept apart.
+	rows := evm.TakeOpLatencyTxRows()
+	require.NotNil(t, rows)
+	require.Len(t, rows.Samples, 1)
+	require.Equal(t, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Gas: ethparams.TxGas}, rows.Samples[0].Row)
+	require.Equal(t, intrinsicGas-ethparams.TxGas, rows.UntimedGas)
 }
 
 // opLatencyTestWarpMessage returns a Warp message that parses, although its
@@ -234,12 +247,7 @@ func opLatencyTestWarpMessage(t *testing.T) *avalancheWarp.Message {
 // the same EVM: each leaves exactly one clock read in the task's sample.
 func TestApplyMessageOpLatencyInTask(t *testing.T) {
 	evm, statedb, _ := newOpLatencyTestEVM(t, params.TestChainConfig, types.GenesisAlloc{})
-	vm.ResetOpLatencyStats()
-	vm.SetOpLatencyProfiling(true)
-	t.Cleanup(func() {
-		vm.SetOpLatencyProfiling(false)
-		vm.ResetOpLatencyStats()
-	})
+	opLatencyTestProfiling(t)
 	to := common.Address{'e', 'o', 'a'}
 	apply := func(nonce uint64) error {
 		msg := &Message{
@@ -253,13 +261,101 @@ func TestApplyMessageOpLatencyInTask(t *testing.T) {
 	}
 	task := evm.BeginOpLatencyTask()
 	require.NoError(t, apply(0))
+	rows := evm.TakeOpLatencyTxRows()
+	require.NotNil(t, rows)
 	require.ErrorIs(t, apply(5), ErrNonceTooHigh)
-	task.End(vm.OpLatencyExecuteTask, 1)
+	require.Nil(t, evm.TakeOpLatencyTxRows(), "the message not applied is not recorded")
+	task.End(vm.OpLatencyExecuteTask, 1, rows)
 
-	stats := vm.OpLatencyTaskStats()
-	require.Len(t, stats, 1)
-	require.Equal(t, float64(1+2), stats[0].Reads, "one read per message, the one not applied included")
-	txs := vm.OpLatencyTxStats()
-	require.Len(t, txs, 1)
-	require.Equal(t, uint64(1), txs[0].Count, "the message not applied is not recorded")
+	s, ok := opLatencyTestRow(rows, vm.OpLatencyRow{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyExecuteTask, Gas: 1})
+	require.True(t, ok)
+	require.Equal(t, uint64(1), s.Count)
+	require.Equal(t, uint64(1+2), s.Reads, "one read per message, the one not applied included")
+	s, ok = opLatencyTestRow(rows, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Gas: ethparams.TxGas})
+	require.True(t, ok)
+	require.Equal(t, uint64(1), s.Count)
+}
+
+func TestProcessSerialOpLatencyTxRows(t *testing.T) {
+	var (
+		db    = rawdb.NewMemoryDatabase()
+		gspec = &Genesis{
+			Config:   params.TestApricotPhase5Config,
+			Alloc:    types.GenesisAlloc{testAddr: {Balance: big.NewInt(2_000_000_000_000_000_000)}},
+			GasLimit: ap1.GasLimit,
+		}
+		genesis       = gspec.ToBlock()
+		engine        = dummy.NewFaker()
+		blockchain, _ = NewBlockChain(db, DefaultCacheConfig, gspec, engine, vm.Config{}, common.Hash{}, false)
+	)
+	defer blockchain.Stop()
+	statedb, err := state.New(genesis.Root(), blockchain.stateCache, blockchain.snaps)
+	require.NoError(t, err)
+
+	to := common.Address{'t', 'o'}
+	block := GenerateBadBlock(genesis, engine, []*types.Transaction{
+		makeTx(0, to, common.Big1, ethparams.TxGas, big.NewInt(ap0.MinGasPrice), nil),
+		makeTx(1, to, common.Big1, ethparams.TxGas, big.NewInt(ap0.MinGasPrice), nil),
+	}, blockchain.chainConfig)
+
+	opLatencyTestProfiling(t)
+	_, _, _, err = blockchain.processor.Process(block, genesis.Header(), statedb, blockchain.vmConfig)
+	require.NoError(t, err)
+
+	collected := vm.TakeCollectedOpLatencyTxRows()
+	require.Len(t, collected, 2)
+	for i, tx := range collected {
+		require.Equal(t, block.NumberU64(), tx.Block)
+		require.Equal(t, i, tx.Index)
+		require.Len(t, tx.Rows.Samples, 1)
+		s := tx.Rows.Samples[0]
+		require.Equal(t, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Gas: ethparams.TxGas}, s.Row)
+		require.Equal(t, uint64(1), s.Count)
+		tx.Rows.Release()
+	}
+}
+
+// TestParallelRuntimeOpLatencyTxRows checks that the parallel executors'
+// runtime hands each transaction's tally to the executor with its result.
+func TestParallelRuntimeOpLatencyTxRows(t *testing.T) {
+	var (
+		gspec = &Genesis{
+			Config: params.TestApricotPhase5Config,
+			Alloc: types.GenesisAlloc{
+				testAddr: {Balance: big.NewInt(2_000_000_000_000_000_000)},
+			},
+			GasLimit: ap1.GasLimit,
+		}
+		genesis       = gspec.ToBlock()
+		engine        = dummy.NewFaker()
+		blockchain, _ = NewBlockChain(rawdb.NewMemoryDatabase(), DefaultCacheConfig, gspec, engine, vm.Config{}, common.Hash{}, false)
+	)
+	defer blockchain.Stop()
+	statedb, err := state.New(genesis.Root(), blockchain.stateCache, blockchain.snaps)
+	require.NoError(t, err)
+	tx := makeTx(0, common.Address{'t', 'o'}, common.Big1, ethparams.TxGas, big.NewInt(ap0.MinGasPrice), nil)
+	block := GenerateBadBlock(genesis, engine, []*types.Transaction{tx}, blockchain.chainConfig)
+
+	builder := newStateProcessorExecutorRuntimeBuilder(blockchain.chainConfig, blockchain, block, statedb, vm.Config{ParallelExecutionWorkers: 1}, parallel.NewParallelDeltaTxnState)
+	rt, err := builder.NewLastWriterWinsRuntime()
+	require.NoError(t, err)
+
+	opLatencyTestProfiling(t)
+	parsed, err := rt.ParseTx(0, tx)
+	require.NoError(t, err)
+	txState := rt.TxnStateFactory(rt.BlockState, tx.Hash(), 0, 0, parallel.COMMITTED_VERSION)
+	evm, err := rt.NewWorkerEVM(0, txState)
+	require.NoError(t, err)
+	res, err := rt.ExecuteTx(context.Background(), 0, 0, parsed, txState, evm, block.GasLimit())
+	require.NoError(t, err)
+	require.NoError(t, res.Err)
+
+	rows := res.OpLatencyRows
+	require.NotNil(t, rows)
+	require.Len(t, rows.Samples, 1)
+	s, ok := opLatencyTestRow(rows, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Gas: ethparams.TxGas})
+	require.True(t, ok, "%+v", rows.Samples)
+	require.Equal(t, uint64(1), s.Count)
+	require.Nil(t, evm.TakeOpLatencyTxRows(), "the tally was handed over")
+	rows.Release()
 }

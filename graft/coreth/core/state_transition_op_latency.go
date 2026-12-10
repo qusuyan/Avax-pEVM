@@ -30,8 +30,8 @@ func applyMessageWithOpLatency(evm *vm.EVM, msg *Message, gp *GasPool) (*Executi
 	st := NewStateTransition(evm, msg, gp)
 	res, err := st.TransitionDb()
 	// A message that fails a consensus check is not applied and is not
-	// recorded, although any instructions it ran before its execution was
-	// invalidated already are.
+	// recorded, nor are any instructions it ran before its execution was
+	// invalidated: its tally is dropped.
 	if err != nil {
 		tx.Discard()
 		return res, err

@@ -206,6 +206,12 @@ func FactoryByType(executorType string) Factory {
 		return NewBlockSTMExecutorFactory
 	case ExecutorTypeDeterministicBlockSTM:
 		return NewDeterministicBlockSTMExecutorFactory
+	case ExecutorTypeWrappedDeterministic:
+		return NewWrappedDeterministicExecutorFactory
+	case ExecutorTypeWrappedDeterministicEager:
+		return NewWrappedDeterministicEagerExecutorFactory
+	case ExecutorTypeWrappedDeterministicBlockSTM:
+		return NewWrappedDeterministicBlockSTMExecutorFactory
 	case ExecutorTypeInformed:
 		return NewInformedExecutorFactory
 	default:

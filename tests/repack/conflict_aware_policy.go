@@ -53,13 +53,26 @@ func (ConflictAwarePolicy) Name() string { return "conflict_aware" }
 // plus the 1-gas gap that lets a conflicting successor clear it). writeSet /
 // readSet are an O(K) pre-check that lets pickQueue skip the O(P) scan of placed
 // when the candidate conflicts with nothing.
+//
+// gasUsed is a position on the worker's gas clock. deferredGas is the gas that
+// the execution tasks placed on the worker consume without advancing its
+// clock; the deterministic executors charge it against the worker's gas limit
+// (doc/deferred_sstore_worker_gas_design.md). What the worker has used of the
+// queue gas limit is the two together: gasLimitUsed.
 type conflictAwareQueueState struct {
 	workerID     int
 	gasUsed      uint64
+	deferredGas  uint64
 	isFull       bool
 	writeSet     AccessSet // non-commutative writes placed on this queue
 	readSet      AccessSet
 	commWriteSet AccessSet // commutative balance-delta writes placed on this queue
+}
+
+// gasLimitUsed is how much of the worker's gas limit is used once its clock has
+// reached the watermark.
+func (q *conflictAwareQueueState) gasLimitUsed() uint64 {
+	return q.gasUsed + q.deferredGas
 }
 
 // conflicts reports whether the candidate overlaps the queue's access unions
@@ -92,7 +105,11 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 		return PushResult{}, fmt.Errorf("nil tx at sequence %d", candidate.Sequence)
 	}
 	txGasLimit := candidate.Tx.Gas()
-	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
+	// The execution task's footprint on the worker's clock is the gas that
+	// advances the clock in the deterministic executors. The gas they defer is
+	// reserved against the worker's gas limit instead.
+	clockGas := candidate.Metadata.ClockGas(txGasLimit)
+	deferredGas := candidate.Metadata.EffectiveDeferredGas()
 
 	// Oversized-singleton widening: reserve room for BOTH the execution task
 	// (worst-case reservation txGasLimit) AND the validation task, which sits at
@@ -117,13 +134,15 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	// execution-completion position on this worker). resolveValCollisions bumps
 	// V only if it would clash with another worker's V under Rule 3.
 	eStart := q.gasUsed
-	eEnd := eStart + txGasUsed
+	eEnd := eStart + clockGas
 	vStart := resolveValCollisions(p.placed, eEnd+1, q.workerID)
 	vEnd := vStart + validationGasPerTx
 
-	// Fit check: E's worst-case reservation (txGasLimit) and the installed E+V
-	// footprint (vEnd) must both fit under queueGasLimit.
-	if eStart+txGasLimit > queueGasLimit || vEnd > queueGasLimit {
+	// Fit check, against the worker's gas limit. E's worst-case reservation
+	// (txGasLimit) must fit in what the worker has left when E starts, and the
+	// installed E+V footprint (vEnd) together with everything deferred on the
+	// worker, this candidate's deferred gas included, must fit the gas limit.
+	if q.gasLimitUsed()+txGasLimit > queueGasLimit || vEnd+q.deferredGas+deferredGas > queueGasLimit {
 		if hasConflict {
 			// The candidate must run after its conflicting predecessors, which
 			// live on this queue; it cannot be relocated. Mark only this queue
@@ -143,14 +162,15 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 			// queue is the emptiest, so retiring only it would perversely close
 			// the queue with the most room while leaving fuller ones open.
 			//
-			// A queue can't host the candidate when its watermark leaves room
-			// for neither E's worst-case reservation (txGasLimit) nor the
-			// installed E+V footprint (txGasUsed + the 1-gas idle + V's slot);
-			// a scalar-watermark queue has no sub-watermark gaps to reclaim.
+			// A queue can't host the candidate when its gas limit lacks room for
+			// E's worst-case reservation (txGasLimit), or for the installed E+V
+			// footprint (clockGas + the 1-gas idle + V's slot) plus the gas the
+			// candidate defers; a scalar-watermark queue has no sub-watermark
+			// gaps to reclaim.
 			for i := range p.queues {
 				qf := &p.queues[i]
-				if qf.gasUsed+txGasLimit > queueGasLimit ||
-					qf.gasUsed+txGasUsed+1+validationGasPerTx > queueGasLimit {
+				if qf.gasLimitUsed()+txGasLimit > queueGasLimit ||
+					qf.gasLimitUsed()+clockGas+1+validationGasPerTx+deferredGas > queueGasLimit {
 					qf.isFull = true
 				}
 			}
@@ -171,6 +191,7 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	// Advance the watermark past V plus a 1-gas gap, so a conflicting successor
 	// appended here starts at V.startGas + 2 and clears this tx's commit version.
 	q.gasUsed = vEnd + 1
+	q.deferredGas += deferredGas
 	q.writeSet.AddAll(candidate.Metadata.WriteSet)
 	q.readSet.AddAll(candidate.Metadata.ReadSet)
 	q.commWriteSet.AddAll(candidate.Metadata.CommWriteSet)
@@ -213,13 +234,18 @@ func (p *ConflictAwarePolicy) pickQueue(cand Candidate) (int, bool, bool) {
 	if busiest != -1 {
 		return busiest, true, true
 	}
+	// Least-loaded is by gas limit used, not by clock: it is the gas limit used that decides
+	// whether a queue can still host the candidate, so the fit check's "if the
+	// least-loaded queue cannot, none can" holds only in that order. (The
+	// conflicting pick above is by clock, because there it is the position that
+	// has to clear the predecessors.)
 	best := -1
 	for i := range p.queues {
 		if p.queues[i].isFull {
 			continue
 		}
-		if best == -1 || p.queues[i].gasUsed < p.queues[best].gasUsed ||
-			(p.queues[i].gasUsed == p.queues[best].gasUsed && p.queues[i].workerID < p.queues[best].workerID) {
+		if best == -1 || p.queues[i].gasLimitUsed() < p.queues[best].gasLimitUsed() ||
+			(p.queues[i].gasLimitUsed() == p.queues[best].gasLimitUsed() && p.queues[i].workerID < p.queues[best].workerID) {
 			best = i
 		}
 	}
@@ -270,14 +296,16 @@ func (p *ConflictAwarePolicy) flush() (*PackedBlock, *blockexecutor.Schedule) {
 		gasLimit = p.currentGasLimit
 	}
 	block := PackedBlock{
-		GasLimit:     gasLimit,
-		Txs:          make([]PackedTx, len(p.placed)),
-		QueueGasUsed: make([]uint64, p.constraints.Workers),
+		GasLimit:         gasLimit,
+		Txs:              make([]PackedTx, len(p.placed)),
+		QueueGasUsed:     make([]uint64, p.constraints.Workers),
+		QueueDeferredGas: make([]uint64, p.constraints.Workers),
 	}
 	copy(block.Txs, p.placed)
 	block.SortByValidatePosition()
 	for w := range p.queues {
 		block.QueueGasUsed[w] = p.queues[w].gasUsed
+		block.QueueDeferredGas[w] = p.queues[w].deferredGas
 	}
 	schedule := scheduleFromBlock(&block)
 	p.resetCurrent()

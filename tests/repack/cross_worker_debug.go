@@ -33,6 +33,10 @@ const (
 	// CWReasonNoFitExec means chooseExecWorker found no worker that can host the
 	// execution reservation at or above execFloor.
 	CWReasonNoFitExec = "nofit-exec"
+	// CWReasonStrand means the rules allow an execution placement at or above
+	// execFloor, but the stranded-gap guard declined every one of them
+	// (CrossWorkerTunableConfig.StrandedGasTolerance).
+	CWReasonStrand = "strand"
 	// CWReasonNoFitVal means the execution slot was found but chooseValWorker
 	// found no worker for the validation task at or above validateFloor.
 	CWReasonNoFitVal = "nofit-val"
@@ -48,7 +52,10 @@ type CrossWorkerDebugEvent struct {
 	Seq        uint64
 	Sender     common.Address
 	TxGasLimit uint64 // tx.Gas(): the worst-case reservation findGap enforces
-	SchedGas   uint64 // Metadata.EffectiveGas: the span actually occupied
+	SchedGas   uint64 // Metadata.EffectiveGas: the transaction's clock gas and deferred gas together
+	// DeferredGas is the part of SchedGas that takes no room on the worker's
+	// clock: the task's footprint there is SchedGas - DeferredGas.
+	DeferredGas uint64
 
 	// Conflict floors computed for this candidate (0 = unconstrained).
 	ExecFloor     uint64
@@ -112,6 +119,7 @@ func (p *CrossWorkerTunablePolicy) debugDefer(candidate Candidate, reason string
 		Sender:        candidate.Sender,
 		TxGasLimit:    candidate.Tx.Gas(),
 		SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
+		DeferredGas:   candidate.Metadata.EffectiveDeferredGas(),
 		ExecFloor:     execFloor,
 		ValidateFloor: validateFloor,
 		QueueGasLimit: queueGasLimit,

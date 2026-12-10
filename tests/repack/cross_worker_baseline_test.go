@@ -315,7 +315,8 @@ func TestCrossWorkerPlacementReservesAtLeastTxGasUsed(t *testing.T) {
 	policy := newCrossWorkerPolicy(t, 1, 1000)
 	// Seed the worker queue with a tight hole exactly txGasLimit wide but
 	// strictly narrower than the stipend-inflated txGasUsed.
-	policy.queues[0].tasks = []queueEntry{{startGas: 0, endGas: 10}, {startGas: 50, endGas: 60}}
+	policy.queues[0].insertTask(queueEntry{startGas: 0, endGas: 10})
+	policy.queues[0].insertTask(queueEntry{startGas: 50, endGas: 60})
 
 	cand := candidateWithAccess(0, 30, 50, nil, nil) // txGasLimit=30, txGasUsed=50
 	result, err := policy.PushCandidate(cand)
@@ -977,7 +978,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "single task, fits before it",
-			tasks:         []queueEntry{{50, 60}},
+			tasks:         []queueEntry{{startGas: 50, endGas: 60}},
 			lo:            0,
 			size:          20,
 			queueGasLimit: 1000,
@@ -985,7 +986,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "single task, gap below too small, fits after",
-			tasks:         []queueEntry{{30, 40}},
+			tasks:         []queueEntry{{startGas: 30, endGas: 40}},
 			lo:            0,
 			size:          50,
 			queueGasLimit: 1000,
@@ -996,7 +997,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "floor lands inside a task, fits after",
-			tasks:         []queueEntry{{30, 40}},
+			tasks:         []queueEntry{{startGas: 30, endGas: 40}},
 			lo:            35,
 			size:          5,
 			queueGasLimit: 1000,
@@ -1004,7 +1005,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "no gap fits, return not-found",
-			tasks:         []queueEntry{{0, 50}, {51, 52}, {52, 100}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 50}, {startGas: 51, endGas: 52}, {startGas: 52, endGas: 100}},
 			lo:            0,
 			size:          20,
 			queueGasLimit: 100,
@@ -1012,7 +1013,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "fits exactly at queueGasLimit",
-			tasks:         []queueEntry{{0, 50}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 50}},
 			lo:            0,
 			size:          50,
 			queueGasLimit: 100,
@@ -1028,7 +1029,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "two tasks with a gap between, fits in the gap",
-			tasks:         []queueEntry{{0, 30}, {60, 100}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 30}, {startGas: 60, endGas: 100}},
 			lo:            0,
 			size:          20,
 			queueGasLimit: 100,
@@ -1039,7 +1040,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "two tasks with a gap, but floor pushes past",
-			tasks:         []queueEntry{{0, 30}, {60, 100}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 30}, {startGas: 60, endGas: 100}},
 			lo:            50,
 			size:          20,
 			queueGasLimit: 1000,
@@ -1050,7 +1051,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "floor between tasks, fits in the gap above floor",
-			tasks:         []queueEntry{{0, 30}, {100, 200}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 30}, {startGas: 100, endGas: 200}},
 			lo:            50,
 			size:          20,
 			queueGasLimit: 300,
@@ -1064,7 +1065,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 			// Three zero-gap-adjacent intervals at [0,10), [10,20), [20,30);
 			// no free space below 30. size=15 forces walking past all
 			// three to find the [30, qlimit) tail.
-			tasks:         []queueEntry{{0, 10}, {10, 20}, {20, 30}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 10}, {startGas: 10, endGas: 20}, {startGas: 20, endGas: 30}},
 			lo:            0,
 			size:          15,
 			queueGasLimit: 100,
@@ -1072,7 +1073,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 		},
 		{
 			name:          "adjacent intervals with floor inside last, fits after",
-			tasks:         []queueEntry{{0, 10}, {10, 20}, {20, 30}},
+			tasks:         []queueEntry{{startGas: 0, endGas: 10}, {startGas: 10, endGas: 20}, {startGas: 20, endGas: 30}},
 			lo:            25, // inside the third interval
 			size:          5,
 			queueGasLimit: 100,
@@ -1086,7 +1087,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 			// enough room before nextStart, and the worst-case footprint
 			// fits in the queue's gas budget.
 			name:               "stipend-inflated txGasUsed fits an interior gap",
-			tasks:              []queueEntry{{0, 10}, {80, 100}},
+			tasks:              []queueEntry{{startGas: 0, endGas: 10}, {startGas: 80, endGas: 100}},
 			lo:                 0,
 			txGasLimitOverride: 30,
 			txGasUsedOverride:  50,
@@ -1100,7 +1101,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 			// txGasUsed exceeds the gap before nextStart even though
 			// txGasLimit does not. Must walk past the next task.
 			name:               "stipend-inflated txGasUsed overflows next task, walks past",
-			tasks:              []queueEntry{{0, 10}, {40, 50}},
+			tasks:              []queueEntry{{startGas: 0, endGas: 10}, {startGas: 40, endGas: 50}},
 			lo:                 0,
 			txGasLimitOverride: 20,
 			txGasUsedOverride:  35,
@@ -1124,7 +1125,7 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 			// txGasLimit fits the queue at the tail, but stipend-inflated
 			// txGasUsed runs past queueGasLimit at the tail — defer.
 			name:               "stipend-inflated txGasUsed runs past queueGasLimit at tail",
-			tasks:              []queueEntry{{0, 70}},
+			tasks:              []queueEntry{{startGas: 0, endGas: 70}},
 			lo:                 0,
 			txGasLimitOverride: 20,
 			txGasUsedOverride:  35,
@@ -1144,7 +1145,8 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 			if tc.txGasUsedOverride != 0 {
 				txGasUsed = tc.txGasUsedOverride
 			}
-			startGas, gap, ok := findGap(tc.tasks, tc.lo, txGasLimit, txGasUsed, tc.queueGasLimit)
+			block := blockWithTasks(tc.queueGasLimit, tc.tasks...)
+			startGas, gap, ok := block.findGap(0, tc.lo, execRequest{txGasLimit: txGasLimit, clockGas: txGasUsed}, tc.queueGasLimit)
 			if ok != tc.want.ok {
 				t.Fatalf("ok: got %v want %v", ok, tc.want.ok)
 			}
@@ -1166,20 +1168,20 @@ func TestCrossWorkerIntervalFindGapDirect(t *testing.T) {
 // the queue.
 func TestCrossWorkerIntervalInsertTaskPanicsOnOverlap(t *testing.T) {
 	q := &crossQueueState{workerID: 0}
-	q.insertTask(10, 20)
+	q.insertTask(queueEntry{startGas: 10, endGas: 20})
 	defer func() {
 		if r := recover(); r == nil {
 			t.Fatalf("expected panic on overlapping insert")
 		}
 	}()
-	q.insertTask(15, 25)
+	q.insertTask(queueEntry{startGas: 15, endGas: 25})
 }
 
-// TestCrossWorkerIntervalCurrentGasLimitWidens verifies the
-// `currentGasLimit` field grows when an oversized singleton forces a
+// TestCrossWorkerIntervalBlockGasLimitWidens verifies the block's
+// `blockGasLimit` grows when an oversized singleton forces a
 // widened queueGasLimit; the emitted PackedBlock must report that
 // widened limit.
-func TestCrossWorkerIntervalCurrentGasLimitWidens(t *testing.T) {
+func TestCrossWorkerIntervalBlockGasLimitWidens(t *testing.T) {
 	policy := newCrossWorkerPolicy(t, 2, 100)
 	pushIncluded(t, policy, candidateWithGas(0, 150, 90), "singleton")
 	block, _, err := policy.ForceEmitCurrent()
@@ -1208,9 +1210,9 @@ func TestCrossWorkerIntervalMarkFullChecksSubFloorGaps(t *testing.T) {
 	// Queue with a single task occupying the high range. maxEnd=100 so
 	// the maxEnd<execFloor fast path won't apply for any positive floor.
 	// Sub-floor range [0, 60) is open.
-	policy.queues[0].tasks = []queueEntry{{startGas: 60, endGas: 100}}
+	policy.queues[0].insertTask(queueEntry{startGas: 60, endGas: 100})
 
-	policy.markFullForCandidate(70 /*execFloor*/, 20 /*txGasLimit*/, 20 /*txGasUsed*/, 100 /*queueGasLimit*/)
+	policy.markFullForCandidate(70 /*execFloor*/, execRequest{txGasLimit: 20, clockGas: 20}, 100 /*queueGasLimit*/)
 	if policy.queues[0].isFull {
 		t.Fatalf("queue should NOT be marked full — sub-floor gap [0,60) fits a 20-gas tx")
 	}
@@ -1219,7 +1221,7 @@ func TestCrossWorkerIntervalMarkFullChecksSubFloorGaps(t *testing.T) {
 	// (above-floor or below). The queue genuinely has nowhere for a
 	// 70-gas reservation. Mark full.
 	policy.queues[0].isFull = false
-	policy.markFullForCandidate(70 /*execFloor*/, 70 /*txGasLimit*/, 70 /*txGasUsed*/, 100 /*queueGasLimit*/)
+	policy.markFullForCandidate(70 /*execFloor*/, execRequest{txGasLimit: 70, clockGas: 70}, 100 /*queueGasLimit*/)
 	if !policy.queues[0].isFull {
 		t.Fatalf("queue should be marked full — no 70-gas gap fits anywhere in [0,60)+[100,100)")
 	}

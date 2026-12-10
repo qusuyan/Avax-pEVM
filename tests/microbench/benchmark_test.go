@@ -91,7 +91,9 @@ func TestMain(m *testing.M) {
 		os.Stderr, log.LevelCrit, true,
 	)))
 
-	os.Exit(m.Run())
+	code := m.Run()
+	removeWorkerClockTraceFile()
+	os.Exit(code)
 }
 
 // BenchmarkParallelEVM measures serial, OCC, deterministic, and
@@ -226,6 +228,16 @@ func buildExecutorCases() []executorCase {
 		detBlockSTMBase := executorCase{name: fmt.Sprintf("deterministic-block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		detBlockSTMDelta := executorCase{name: fmt.Sprintf("deterministic-block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta, detBlockSTMBase, detBlockSTMDelta)
+		// Opt-in: the counterparts built on the generic deterministic
+		// scheduler wrapper.
+		if os.Getenv("PEVM_MICROBENCH_WRAPPED") == "1" {
+			executors = append(executors,
+				executorCase{name: fmt.Sprintf("wrapped-deterministic_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeWrappedDeterministic, workers: workers, txnStateType: parallel.TxnStateTypeDelta},
+				executorCase{name: fmt.Sprintf("wrapped-deterministic-eager_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeWrappedDeterministicEager, workers: workers, txnStateType: parallel.TxnStateTypeDelta},
+				executorCase{name: fmt.Sprintf("wrapped-deterministic-block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeWrappedDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase},
+				executorCase{name: fmt.Sprintf("wrapped-deterministic-block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeWrappedDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta},
+			)
+		}
 	}
 	return executors
 }
@@ -742,6 +754,12 @@ func buildVMConfig(cfg Config) vm.Config {
 		executorFactory = blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicBlockSTM:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory)
+	case blockexecutor.ExecutorTypeWrappedDeterministic:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewWrappedDeterministicExecutorFactory)
+	case blockexecutor.ExecutorTypeWrappedDeterministicEager:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewWrappedDeterministicEagerExecutorFactory)
+	case blockexecutor.ExecutorTypeWrappedDeterministicBlockSTM:
+		executorFactory = blockexecutor.Factory(blockexecutor.NewWrappedDeterministicBlockSTMExecutorFactory)
 	default:
 		panic(fmt.Sprintf("unsupported benchmark executor type %q", cfg.executorType()))
 	}

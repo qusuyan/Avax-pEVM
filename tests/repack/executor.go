@@ -54,6 +54,7 @@ func (e *Executor) ObserveCandidate(
 	}
 	txState := parallel.NewDeltaTxnState(blockState, tx.Hash(), int(sequence), 0, parallel.ERROR_VERSION)
 	preStipendCount := evm.ValueTransferCallStipendCount()
+	preDeferredGas := evm.DeferredTopLevelGas()
 	// Time the isolated execution: an executor-independent per-tx cost used as the
 	// weight for the time-weighted longest dependency chain.
 	execStart := time.Now()
@@ -62,7 +63,7 @@ func (e *Executor) ObserveCandidate(
 	if err != nil {
 		return Candidate{}, fmt.Errorf("execute tx %s for metadata: %w", tx.Hash(), err)
 	}
-	// Metadata.GasUsed is the *scheduler-clock* gas, not the consensus receipt
+	// Metadata.GasUsed is the *scheduler* gas, not the consensus receipt
 	// GasUsed. Each value-transferring CALL/CALLCODE hands its child the
 	// EIP-150 CallStipend (params.CallStipend = 2300) of "free" gas which the
 	// parent never pays for; that gas still flows through the EVM's
@@ -72,10 +73,16 @@ func (e *Executor) ObserveCandidate(
 	// stipend gas is later refunded into perWorkerGasAdmission at commit.
 	stipendCount := evm.ValueTransferCallStipendCount() - preStipendCount
 	schedulerGas := receipt.GasUsed + ethparams.CallStipend*stipendCount
+	// Of that, the SSTORE and LOG gas that the deterministic executors defer
+	// does not advance a worker's clock; it counts against the worker's limit
+	// instead. The EVM measures it only if it splits gas cost itself (see
+	// packedBlockBuilder.beginBlock); otherwise this is zero and the schedule
+	// is laid out as for a clock that counts SSTORE and LOG in full.
+	deferredGas := evm.DeferredTopLevelGas() - preDeferredGas
 	writes, commWrites := accessSetsFromWriteSet(txState.WriteSet())
 	return Candidate{
 		Tx:       tx,
-		Metadata: TxMetadata{GasUsed: schedulerGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: writes, CommWriteSet: commWrites, ExecNanos: execNanos},
+		Metadata: TxMetadata{GasUsed: schedulerGas, DeferredGas: deferredGas, ReadSet: accessSetFromReadSet(txState.ReadSet()), WriteSet: writes, CommWriteSet: commWrites, ExecNanos: execNanos},
 		BatchID:  batchID,
 		Sequence: sequence,
 		Sender:   sender,

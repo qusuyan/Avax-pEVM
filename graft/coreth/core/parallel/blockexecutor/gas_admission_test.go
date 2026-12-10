@@ -78,6 +78,70 @@ func TestSharedGasAdmissionSharesRemainingGasAcrossWorkers(t *testing.T) {
 	}
 }
 
+func TestSharedGasAdmissionChecksGasLimitAtCommit(t *testing.T) {
+	// The shared pool admits a transaction when it commits: as for a block's
+	// gas pool, the transaction's whole gas limit has to fit in what the
+	// transactions before it left, although only the gas it used is consumed.
+	// Both transactions execute before either commits, so that nothing but the
+	// commit can catch the second one. The test runtime reports txIndex+1 as
+	// the gas a transaction used.
+	const tx1GasLimit = uint64(50)
+	for _, tc := range []struct {
+		name       string
+		blockLimit uint64
+		wantErr    bool
+	}{
+		// tx0 leaves the pool one gas short of tx1's gas limit.
+		{name: "gas limit does not fit", blockLimit: tx1GasLimit, wantErr: true},
+		{name: "gas limit just fits", blockLimit: tx1GasLimit + 1, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := newRuntimeRecorder(map[int]bool{})
+			runtimeCfg := newTestRuntime(2, recorder)
+			runtimeCfg.BlockGasLimit = tc.blockLimit
+			runtimeCfg.Txs[0] = types.NewTx(&types.LegacyTx{Nonce: 0, Gas: 1})
+			runtimeCfg.Txs[1] = types.NewTx(&types.LegacyTx{Nonce: 1, Gas: tx1GasLimit})
+
+			core, err := newSharedTestExecutorCore(runtimeCfg, 2)
+			if err != nil {
+				t.Fatalf("new executor core: %v", err)
+			}
+			tx0, err := core.executeTx(WithWorkerID(context.Background(), 0), 0, 0, parallel.ERROR_VERSION)
+			if err != nil {
+				t.Fatalf("tx0 execute failed: %v", err)
+			}
+			defer core.releaseExecutionData(tx0)
+			tx1, err := core.executeTx(WithWorkerID(context.Background(), 1), 1, 1, parallel.ERROR_VERSION)
+			if err != nil {
+				t.Fatalf("tx1 execute failed: %v", err)
+			}
+			defer core.releaseExecutionData(tx1)
+
+			if _, err := core.commitTx(0, tx0, 1, 0); err != nil {
+				t.Fatalf("tx0 commit failed: %v", err)
+			}
+			_, err = core.commitTx(1, tx1, 2, 0)
+			if tc.wantErr {
+				if err == nil || err.Error() != "gas limit reached" {
+					t.Fatalf("expected gas limit reached for tx1, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("tx1 commit failed: %v", err)
+			}
+			// Only the gas the two transactions used has left the pool.
+			remaining, err := core.remainingGas(0)
+			if err != nil {
+				t.Fatalf("remaining gas: %v", err)
+			}
+			if want := tc.blockLimit - 1 - 2; remaining != want {
+				t.Fatalf("unexpected remaining gas: got %d want %d", remaining, want)
+			}
+		})
+	}
+}
+
 func TestPerWorkerGasAdmissionIsolatesWorkers(t *testing.T) {
 	// perWorkerGasAdmission derives each worker's remaining gas from its
 	// EVM's top-level gas counter, so the isolation property reduces to
@@ -264,27 +328,26 @@ func TestSequentialValidateExecutorUsesSharedGasAdmission(t *testing.T) {
 }
 
 func TestPerWorkerGasAdmissionExhaustionDoesNotMutateOtherWorkers(t *testing.T) {
-	// When one worker overshoots its per-worker gas limit, the commit-time
-	// "gas limit reached" error path must still fire AND the other worker's
-	// remaining gas must be untouched (per-worker isolation). The remaining
-	// budget is derived from each worker's EVM top-level counter, so the
-	// failed commit cannot leak state into another worker.
+	// When one worker uses up its per-worker gas limit, it must be refused its
+	// next execution with "gas limit reached" AND the other worker's remaining
+	// gas must be untouched (per-worker isolation). The remaining budget is
+	// derived from each worker's EVM top-level counter, so the exhausted
+	// worker cannot leak state into another worker.
+	//
+	// A per-worker budget is checked when an execution starts, not when it
+	// commits: the transaction that used the budget up still commits.
 	recorder := newRuntimeRecorder(map[int]bool{})
 	runtimeCfg := newTestRuntime(2, recorder)
 	const blockLimit = uint64(1_000_000)
 	runtimeCfg.BlockGasLimit = blockLimit
-	// Worker 0's tx has a per-tx Gas large enough to trigger the
-	// "txGasLimit > remainingGas" path after the EVM consumes more gas than
-	// the block budget would allow on its own.
 	runtimeCfg.Txs[0] = types.NewTx(&types.LegacyTx{Nonce: 0, Gas: 100})
 	runtimeCfg.Txs[1] = types.NewTx(&types.LegacyTx{Nonce: 1, Gas: 100})
 	runtimeCfg.ExecuteTx = func(ctx context.Context, workerID int, txIndex int, parsed any, txState parallel.TxnState, evm *vm.EVM, remainingGas uint64) (*ExecutionResult, error) {
 		if parsed.(int) != txIndex {
 			return nil, fmt.Errorf("parsed tx mismatch")
 		}
-		// Worker 0 consumes all but a tiny sliver of the per-worker budget so
-		// the remaining < txGasLimit check fires at commit time. Worker 1's
-		// EVM is left untouched.
+		// Worker 0 consumes all but a tiny sliver of the per-worker budget.
+		// Worker 1's EVM is left untouched.
 		if txIndex == 0 {
 			bumpTopLevelGasConsumed(evm, blockLimit-ethparams.TxGas-1)
 		}
@@ -302,7 +365,17 @@ func TestPerWorkerGasAdmissionExhaustionDoesNotMutateOtherWorkers(t *testing.T) 
 	}
 	defer core.releaseExecutionData(tx0)
 
-	if _, err := core.commitTx(0, tx0, 1, 0); err == nil || err.Error() != "gas limit reached" {
+	// Less than tx0's gas limit remains on worker 0 now, which is no reason not
+	// to commit it: it has already been charged for.
+	if remaining0, err := core.remainingGas(0); err != nil || remaining0 >= runtimeCfg.Txs[0].Gas() {
+		t.Fatalf("worker 0 should have less than tx0's gas limit left, got %d (err %v)", remaining0, err)
+	}
+	if _, err := core.commitTx(0, tx0, 1, 0); err != nil {
+		t.Fatalf("tx0 commit failed: %v", err)
+	}
+
+	// Worker 0 cannot start another execution.
+	if _, err := core.executeTx(WithWorkerID(context.Background(), 0), 0, 1, parallel.ERROR_VERSION); err == nil || err.Error() != "gas limit reached" {
 		t.Fatalf("expected gas limit reached for worker 0, got %v", err)
 	}
 

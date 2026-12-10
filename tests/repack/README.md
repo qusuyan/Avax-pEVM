@@ -189,16 +189,21 @@ transactions are not logged. Columns:
 | `src_height`     | source block the transaction came from (`Candidate.BatchID`)             |
 | `src_index`      | its position in that source block                                        |
 | `arrival_height` | height of the candidate block under construction when it was first seen |
-| `sched_gas`      | gas the policy reserved for placement (receipt gas plus 2300 stipend headroom per value-transferring call) |
+| `sched_gas`      | gas the transaction counts for against a gas limit (receipt gas plus 2300 stipend headroom per value-transferring call) |
 | `block_height`   | emitted block it was placed in                                           |
 | `worker`         | worker queue of its execution placement                                  |
-| `start_gas`      | start-gas position of its execution placement (in `sched_gas` units)     |
+| `start_gas`      | start position of its execution placement on the worker's gas clock      |
+| `deferred_gas`   | the part of `sched_gas` the deterministic executors defer: it counts against the worker's gas limit without advancing its clock |
 
 `block_height - arrival_height` is how many blocks a transaction was deferred
-through the pending queue. Gas refunds are disabled on the
-C-chain since Apricot Phase 1, so `sched_gas` is also what the executor's
-per-worker clock advances by when it runs the transaction, less any unspent
-stipend headroom. The file has one row per source transaction, so it is
+through the pending queue. Under the policies that emit a schedule, a
+transaction takes `sched_gas - deferred_gas` on its worker's clock from
+`start_gas`. Gas refunds are disabled on the C-chain since Apricot Phase 1,
+so that is also what the executor's per-worker clock advances by when it runs
+the transaction, less any unspent stipend headroom (see
+`doc/deferred_sstore_worker_gas_design.md`). The single-lane policies
+(`sequential_fill`, `very_bad`) emit no schedule and lay transactions out by
+all of `sched_gas`. The file has one row per source transaction, so it is
 opt-in.
 
 ## Emitted Tx Ordering

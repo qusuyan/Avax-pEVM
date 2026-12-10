@@ -1095,8 +1095,10 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*Emitt
 	// Reserve the same per-worker headroom the packing policy widens to for an
 	// oversized singleton (its execution task plus the validation task at eEnd+1);
 	// see the queueGasLimit widening in cross_worker_*_policy.go. Keeping the two
-	// in lockstep ensures the schedule's top validation position never exceeds the
-	// executor's per-worker admission budget (= header.GasLimit / NumWorkers).
+	// in lockstep ensures the schedule's top validation position never exceeds
+	// header.GasLimit / NumWorkers, the per-worker limit the policy packs
+	// against. (The executor's own per-worker gas limit is the whole
+	// header.GasLimit.)
 	minSingletonGas := candidate.Tx.Gas() + 1 + validationGasPerTx
 	if b.builder.CurrentBlockGasLimit() < minSingletonGas {
 		if err := b.builder.SetCurrentBlockGasLimit(minSingletonGas * b.policy.NumWorkers()); err != nil {
@@ -1128,6 +1130,10 @@ func (b *packedBlockBuilder) beginBlock() error {
 	b.blockState = parallel.NewSequentialBlockState(statedb)
 	b.header = header
 	b.evm = vm.NewEVM(context, vm.TxContext{}, statedb, b.config, vm.Config{})
+	// Split SSTORE and LOG gas as the deterministic executors' worker EVMs do, so that
+	// the executor can report how much of a transaction's gas they defer.
+	// Consensus gas, and so everything else observed here, is unaffected.
+	b.evm.SplitGasCost()
 	b.usedGas = 0
 	b.txs = nil
 	b.receipts = nil

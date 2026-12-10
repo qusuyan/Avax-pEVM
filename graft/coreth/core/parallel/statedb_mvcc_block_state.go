@@ -610,12 +610,20 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 				// INITIAL_STATE_OBJECT_VALUE tagged with createVersion. Validate
 				// must therefore treat createVersion as the "current" version when
 				// the post-create object history is empty.
+				//
+				// Balance survives an in-block create (Read and WriteBack both
+				// look it up with no create cutoff), so validation must not cut
+				// the balance history off at createVersion either. Otherwise a
+				// balance written before a later re-create of the same account
+				// is invisible here, and every reader of it fails validation.
 				currentVersion := COMMITTED_VERSION
+				minVersion := COMMITTED_VERSION
 				if createVersion != COMMITTED_VERSION && key.Kind != StateObjectBalance {
 					currentVersion = createVersion
+					minVersion = createVersion
 				}
 				if history := account.objectHistory(key); history != nil {
-					if entry := history.newestBefore(snapshotVersion, createVersion); entry != nil {
+					if entry := history.newestBefore(snapshotVersion, minVersion); entry != nil {
 						currentVersion = entry.Version
 					}
 				}

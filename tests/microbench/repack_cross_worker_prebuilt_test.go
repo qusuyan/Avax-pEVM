@@ -2,9 +2,14 @@ package microbench
 
 import (
 	"crypto/ecdsa"
+	"encoding/csv"
+	"io"
 	"math/big"
 	"math/rand/v2"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/consensus/dummy"
@@ -39,6 +44,9 @@ type crossWorkerCase struct {
 	deploy   []*types.Block
 	bench    []*types.Block
 	schedule []*blockexecutor.Schedule
+	// packed holds, per benchmark block, the policy's placement of its
+	// transactions and the metadata it placed them by.
+	packed []*repack.PackedBlock
 }
 
 func newCrossWorkerCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
@@ -185,6 +193,7 @@ func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBl
 	var (
 		benchBlocks []*types.Block
 		schedules   []*blockexecutor.Schedule
+		packed      []*repack.PackedBlock
 	)
 	collect := func(emitted []*repack.EmittedBlock) {
 		for _, eb := range emitted {
@@ -193,6 +202,7 @@ func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBl
 			}
 			benchBlocks = append(benchBlocks, eb.Block)
 			schedules = append(schedules, eb.Schedule)
+			packed = append(packed, eb.Packed)
 		}
 	}
 	for txIdx := 0; txIdx < numTxns; txIdx++ {
@@ -239,6 +249,7 @@ func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBl
 		deploy:   deployBlocks,
 		bench:    benchBlocks,
 		schedule: schedules,
+		packed:   packed,
 	}
 }
 
@@ -437,4 +448,237 @@ func TestCrossWorkerPolicyAllIndependentBlocksRunOnPrebuiltExecutor(t *testing.T
 func reexecutionCount() int64 {
 	_, _, _, reexec, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ := core.ReportStats()
 	return reexec
+}
+
+// TestRepackSchedulesAreLaidOutOnDeferringClock checks, on real contract
+// transactions, that the metadata the builder captures reports the SSTORE gas
+// the deterministic executors defer, and that the schedule-emitting policies
+// lay the block out accordingly: an execution task takes only the room on its
+// worker's clock that advances the clock, and the deferred gas counts against
+// the worker's gas limit instead. TestRepackClockGasMatchesWorkerClock checks
+// that metadata against what an executor's worker does, and the replay tests
+// above run such schedules on the prebuilt executor.
+func TestRepackSchedulesAreLaidOutOnDeferringClock(t *testing.T) {
+	const (
+		workers      = 2
+		perWorkerGas = uint64(1_000_000)
+	)
+	for _, tc := range []struct {
+		name    string
+		newCase func(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase
+	}{
+		{name: "cross-worker", newCase: newCrossWorkerCase},
+		{name: "conflict-aware", newCase: newConflictAwareCase},
+	} {
+		for _, op := range []struct {
+			name   string
+			op     OperationType
+			writes bool
+		}{
+			{name: "writes", op: WriteOnly, writes: true},
+			{name: "reads", op: ReadOnly, writes: false},
+		} {
+			t.Run(tc.name+"/"+op.name, func(t *testing.T) {
+				c := tc.newCase(t, 8, 32, 2, op.op, workers, perWorkerGas, workers*perWorkerGas)
+				if len(c.packed) != len(c.bench) {
+					t.Fatalf("%d packed blocks for %d benchmark blocks", len(c.packed), len(c.bench))
+				}
+				for i, block := range c.packed {
+					var usedGas, deferredGas uint64
+					for _, tx := range block.Txs {
+						meta, gasLimit := tx.Candidate.Metadata, tx.Candidate.Tx.Gas()
+						usedGas += meta.EffectiveGas(gasLimit)
+						deferredGas += meta.EffectiveDeferredGas()
+						if meta.DeferredGas > meta.GasUsed {
+							t.Fatalf("block %d: tx defers %d of the %d gas it uses", i, meta.DeferredGas, meta.GasUsed)
+						}
+						if op.writes && meta.DeferredGas == 0 {
+							t.Fatalf("block %d: a transaction that writes storage defers no gas", i)
+						}
+						if !op.writes && meta.DeferredGas != 0 {
+							t.Fatalf("block %d: a transaction that only reads storage defers %d gas", i, meta.DeferredGas)
+						}
+						if got, want := tx.Execute.EndGas-tx.Execute.StartGas, meta.GasUsed-meta.DeferredGas; got != want {
+							t.Fatalf("block %d: execution task spans %d on the clock, want gas used %d less deferred %d = %d",
+								i, got, meta.GasUsed, meta.DeferredGas, want)
+						}
+					}
+					// Storage writes are where much of these transactions' gas goes.
+					if op.writes && 4*deferredGas < usedGas {
+						t.Fatalf("block %d: only %d of %d gas is deferred", i, deferredGas, usedGas)
+					}
+					// Where each worker's clock ends: the end of its last task.
+					clockEnd := make([]uint64, len(block.QueueGasUsed))
+					for _, tx := range block.Txs {
+						clockEnd[tx.Execute.WorkerID] = max(clockEnd[tx.Execute.WorkerID], tx.Execute.EndGas)
+						clockEnd[tx.Validate.WorkerID] = max(clockEnd[tx.Validate.WorkerID], tx.Validate.EndGas)
+					}
+					var scheduledGas uint64
+					for w := range clockEnd {
+						used := clockEnd[w] + block.QueueDeferredGas[w]
+						if used > block.GasLimit {
+							t.Fatalf("block %d worker %d: clock %d + deferred %d is over the gas limit %d",
+								i, w, clockEnd[w], block.QueueDeferredGas[w], block.GasLimit)
+						}
+						scheduledGas += used
+					}
+					// What the block's transactions cost fits what the schedule holds for them.
+					if got := c.bench[i].GasUsed(); got > scheduledGas {
+						t.Fatalf("block %d: gas used %d is over the %d the schedule holds on its workers", i, got, scheduledGas)
+					}
+				}
+			})
+		}
+	}
+}
+
+// taskTraceFileEnv makes the deterministic executors record each task's span
+// on its worker's clock (blockexecutor/task_trace.go).
+const taskTraceFileEnv = "CORETH_PARALLEL_TASK_TRACE_FILE"
+
+// workerClockTraceFile creates, once, the file this test binary has the
+// executors write their task traces to. The executors open the trace file once
+// per process, so it is one file for the whole run; TestMain removes it.
+var (
+	workerClockTraceOnce sync.Once
+	workerClockTracePath string
+	workerClockTraceErr  error
+)
+
+func workerClockTraceFile() (string, error) {
+	workerClockTraceOnce.Do(func() {
+		f, err := os.CreateTemp("", "microbench-task-trace-*.csv")
+		if err != nil {
+			workerClockTraceErr = err
+			return
+		}
+		workerClockTracePath, workerClockTraceErr = f.Name(), f.Close()
+	})
+	return workerClockTracePath, workerClockTraceErr
+}
+
+// removeWorkerClockTraceFile removes the trace file if a test created one.
+func removeWorkerClockTraceFile() {
+	if workerClockTracePath != "" {
+		_ = os.Remove(workerClockTracePath)
+	}
+}
+
+// traceWorkerClocks turns task tracing on for the rest of the test. It returns
+// the trace file and how long it is already, so that the caller can read the
+// rows its own blocks add. A test is skipped when tracing is already directed
+// to a file from outside: other processes may be writing to that one too.
+func traceWorkerClocks(t *testing.T) (string, int64) {
+	t.Helper()
+	if external := os.Getenv(taskTraceFileEnv); external != "" {
+		t.Skipf("%s is set to %s; not reading a trace file this test does not own", taskTraceFileEnv, external)
+	}
+	path, err := workerClockTraceFile()
+	if err != nil {
+		t.Fatalf("create task trace file: %v", err)
+	}
+	t.Setenv(taskTraceFileEnv, path)
+	var offset int64
+	if info, err := os.Stat(path); err == nil {
+		offset = info.Size()
+	}
+	return path, offset
+}
+
+type blockTx struct {
+	block   uint64
+	txIndex int
+}
+
+// executionClockAdvances reads, from the task trace rows after offset, how far
+// each transaction's execution advanced its worker's clock. For a transaction
+// that was executed again it is the last execution, the one that committed.
+func executionClockAdvances(t *testing.T, path string, offset int64) map[blockTx]uint64 {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open task trace: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		t.Fatalf("seek task trace: %v", err)
+	}
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatalf("read task trace: %v", err)
+	}
+	// block_number, worker, kind, tx_index, incarnation, claim_gas, end_gas, ...
+	advances := make(map[blockTx]uint64)
+	incarnations := make(map[blockTx]uint64)
+	for _, row := range rows {
+		if len(row) < 13 || row[2] != string(rune(blockexecutor.TaskTraceKindExecute)) || row[12] != blockexecutor.TaskTraceFlagOK {
+			continue
+		}
+		var fields [5]uint64
+		for i, col := range []int{0, 3, 4, 5, 6} {
+			if fields[i], err = strconv.ParseUint(row[col], 10, 64); err != nil {
+				t.Fatalf("task trace row %q: %v", row, err)
+			}
+		}
+		key := blockTx{block: fields[0], txIndex: int(fields[1])}
+		if _, seen := advances[key]; seen && fields[2] < incarnations[key] {
+			continue
+		}
+		incarnations[key] = fields[2]
+		advances[key] = fields[4] - fields[3]
+	}
+	return advances
+}
+
+// TestRepackClockGasMatchesWorkerClock checks the metadata the policies lay a
+// block out by against an executor: the room an execution task is given on its
+// worker's clock is exactly how far a deterministic executor's worker clock
+// advances when it executes the transaction. Too little room and the schedule
+// cannot be replayed; too much and workers idle through the difference.
+func TestRepackClockGasMatchesWorkerClock(t *testing.T) {
+	for _, op := range []struct {
+		name string
+		op   OperationType
+	}{
+		{name: "writes", op: WriteOnly},
+		{name: "reads", op: ReadOnly},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			c := newCrossWorkerCase(t, 8, 32, 2, op.op, 2, 1_000_000, 2_000_000)
+			path, offset := traceWorkerClocks(t)
+			runChainWithVMConfig(t, c, vm.Config{
+				ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory),
+				ParallelExecutionWorkers: 2,
+				ParallelTxnStateType:     parallel.TxnStateFactoryByType(parallel.TxnStateTypeDelta),
+			}, nil, nil)
+			advances := executionClockAdvances(t, path, offset)
+
+			checked := 0
+			for i, block := range c.packed {
+				txIndex := make(map[common.Hash]int)
+				for j, tx := range c.bench[i].Transactions() {
+					txIndex[tx.Hash()] = j
+				}
+				for _, tx := range block.Txs {
+					j, ok := txIndex[tx.Candidate.Tx.Hash()]
+					if !ok {
+						t.Fatalf("block %d: packed transaction %s is not in the block", i, tx.Candidate.Tx.Hash())
+					}
+					got, ok := advances[blockTx{block: c.bench[i].NumberU64(), txIndex: j}]
+					if !ok {
+						t.Fatalf("block %d tx %d: no execution in the task trace", i, j)
+					}
+					meta := tx.Candidate.Metadata
+					if want := meta.ClockGas(tx.Candidate.Tx.Gas()); got != want {
+						t.Fatalf("block %d tx %d: the worker's clock advanced by %d, the policy placed it with clock gas %d (gas used %d, deferred %d)",
+							i, j, got, want, meta.GasUsed, meta.DeferredGas)
+					}
+					checked++
+				}
+			}
+			if checked == 0 {
+				t.Fatalf("no transaction was checked")
+			}
+		})
+	}
 }

@@ -180,12 +180,20 @@ type TxLogRecord struct {
 	// ArrivalHeight is the height of the candidate block under construction
 	// when the builder first observed the transaction (Candidate.ArrivalHeight).
 	ArrivalHeight uint64
-	// SchedulerGas is the gas the policy reserved for the transaction
+	// SchedulerGas is the gas the transaction counts for against a gas limit
 	// (Metadata.EffectiveGas: receipt gas plus 2300 of call-stipend headroom per
-	// value-transferring call), the unit StartGas is measured in. On the C-chain
-	// gas refunds are disabled since Apricot Phase 1, so the executor's worker
-	// clock advances by exactly this less any unspent stipend headroom.
+	// value-transferring call).
 	SchedulerGas uint64
+	// DeferredGas is the part of SchedulerGas that the deterministic executors
+	// defer (Metadata.EffectiveDeferredGas): it counts against the worker's gas
+	// limit without advancing its clock. For the policies that emit a schedule,
+	// StartGas is a position on that clock, on which the transaction takes
+	// SchedulerGas - DeferredGas. On the C-chain gas refunds are disabled since
+	// Apricot Phase 1, so the executor's worker clock advances by exactly that
+	// less any unspent stipend headroom. The single-lane policies
+	// (sequential_fill, very_bad) emit no schedule and lay transactions out by
+	// all of SchedulerGas.
+	DeferredGas uint64
 	// BlockHeight is the emitted block the transaction was placed in; Worker
 	// and StartGas are its execution placement (PackedTx.Execute) within it.
 	BlockHeight uint64
@@ -382,6 +390,7 @@ func (b *SummaryBuilder) ObserveEmittedBlockWithDAG(packed PackedBlock, block *t
 				SourceIndex:   cand.SourceIndex,
 				ArrivalHeight: cand.ArrivalHeight,
 				SchedulerGas:  cand.Metadata.EffectiveGas(cand.Tx.Gas()),
+				DeferredGas:   cand.Metadata.EffectiveDeferredGas(),
 				BlockHeight:   blockHeight,
 				Worker:        packedTx.Execute.WorkerID,
 				StartGas:      packedTx.Execute.StartGas,
@@ -565,7 +574,7 @@ func NewTxLogCSVWriter(path string) (*TxLogCSVWriter, error) {
 	w := csv.NewWriter(bufio.NewWriterSize(f, 1<<20))
 	if err := w.Write([]string{
 		"src_height", "src_index", "arrival_height", "sched_gas",
-		"block_height", "worker", "start_gas",
+		"block_height", "worker", "start_gas", "deferred_gas",
 	}); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("write txlog csv header: %w", err)
@@ -583,6 +592,7 @@ func (c *TxLogCSVWriter) Write(r TxLogRecord) error {
 		strconv.FormatUint(r.BlockHeight, 10),
 		strconv.Itoa(r.Worker),
 		strconv.FormatUint(r.StartGas, 10),
+		strconv.FormatUint(r.DeferredGas, 10),
 	})
 }
 

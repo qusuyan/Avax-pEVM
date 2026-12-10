@@ -38,11 +38,24 @@ type BlockMetric struct {
 	Util     float64
 	Makespan uint64 // max over workers of QueueGasUsed (the schedule's critical span)
 	WorkSum  uint64 // sum over workers of QueueGasUsed (per-worker spans incl. idle gaps)
-	Workers  int    // worker count (for fill/balance decomposition)
-	GasLimit uint64 // per-worker gas limit (Capacity/Workers)
-	// Speedup = ExecGas / Makespan: achieved parallel speedup of THIS schedule
-	// (load balance across workers). 1.0 for a single-worker schedule. The gap
-	// between Speedup and min(IBPGas, Workers) is scheduling loss.
+	// ClockGas is the part of ExecGas that advances the workers' clocks, and
+	// DeferredGas the part that the deterministic executors defer and charge
+	// against the workers' gas limits instead. Makespan and WorkSum are
+	// positions on those clocks, so they compare with ClockGas, not ExecGas.
+	ClockGas    uint64
+	DeferredGas uint64
+	// GasLimitSpan is the most any worker uses of its gas limit: the max over
+	// workers of QueueGasUsed + QueueDeferredGas. Without deferred gas it
+	// equals Makespan.
+	GasLimitSpan uint64
+	Workers      int    // worker count (for fill/balance decomposition)
+	GasLimit     uint64 // per-worker gas limit (Capacity/Workers)
+	// Speedup = ClockGas / Makespan: achieved parallel speedup of THIS schedule
+	// (load balance across workers). 1.0 for a single-worker schedule. With
+	// nothing deferred, the gap between Speedup and min(IBPGas, Workers) is
+	// scheduling loss. With deferred gas the two are in different units —
+	// IBPGas weighs a dependency chain by all of its gas, Speedup by the gas
+	// on the workers' clocks — and Speedup can exceed IBPGas.
 	Speedup float64
 	// Forced is true when the builder force-sealed this block at a max-age boundary
 	// or at Finish, false when the policy sealed it naturally on fill.
@@ -194,15 +207,22 @@ func dropKeys(set AccessSet, drop AccessSet) {
 
 func blockMetric(index int, eb *EmittedBlock, constraints Constraints) BlockMetric {
 	packed := eb.Packed
-	var execGas uint64
+	var execGas, clockGas uint64
 	for _, pt := range packed.Txs {
 		execGas += pt.Candidate.Metadata.EffectiveGas(pt.Candidate.Tx.Gas())
+		clockGas += pt.Candidate.Metadata.ClockGas(pt.Candidate.Tx.Gas())
 	}
-	var makespan, workSum uint64
-	for _, g := range packed.QueueGasUsed {
+	var makespan, workSum, gasLimitSpan uint64
+	for w, g := range packed.QueueGasUsed {
 		workSum += g
 		if g > makespan {
 			makespan = g
+		}
+		if w < len(packed.QueueDeferredGas) {
+			g += packed.QueueDeferredGas[w]
+		}
+		if g > gasLimitSpan {
+			gasLimitSpan = g
 		}
 	}
 	m := BlockMetric{
@@ -212,6 +232,9 @@ func blockMetric(index int, eb *EmittedBlock, constraints Constraints) BlockMetr
 		LongestChain:    packed.LongestChain,
 		LongestGasChain: packed.LongestGasChain,
 		ExecGas:         execGas,
+		ClockGas:        clockGas,
+		DeferredGas:     execGas - clockGas,
+		GasLimitSpan:    gasLimitSpan,
 		Makespan:        makespan,
 		WorkSum:         workSum,
 		Workers:         int(constraints.Workers),
@@ -234,8 +257,10 @@ func blockMetric(index int, eb *EmittedBlock, constraints Constraints) BlockMetr
 	// Achieved schedule speedup. A single-worker schedule (sequential_fill,
 	// very_bad) leaves QueueGasUsed empty/zero, so makespan is 0 — by definition
 	// no parallelism, speedup 1.
+	// Both sides are clock gas: the work as the clock counts it over how far
+	// the busiest worker's clock runs.
 	if makespan > 0 {
-		m.Speedup = float64(execGas) / float64(makespan)
+		m.Speedup = float64(clockGas) / float64(makespan)
 	} else {
 		m.Speedup = 1
 	}

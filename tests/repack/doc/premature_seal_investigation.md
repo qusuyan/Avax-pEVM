@@ -64,6 +64,11 @@ For each candidate, `chooseExecWorker` needs a worker with a feasible slot:
   worst-case reservation against the *declared* limit, and
 - `startGas ≥ execFloor` (RAW floor: latest writer's V position + 2).
 
+(This is the condition as it stood during the investigation, when nothing was
+deferred. Since deferred `SSTORE` gas, a gap needs the width of the
+transaction's clock gas, and the reservation also counts the gas deferred on
+the worker; see `findGap` and `doc/deferred_sstore_worker_gas_design.md`.)
+
 On no-fit, `markFullForCandidate` marks every queue on which the candidate fits
 *nowhere at any position ≥ 0* (queues whose content is entirely below the
 candidate's floor are skipped). The block seals when all W queues are marked.

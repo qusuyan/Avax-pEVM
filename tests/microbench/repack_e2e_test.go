@@ -172,7 +172,39 @@ type repackExecSpec struct{ name, typ string }
 // (deterministic, deterministic-prebuilt). The "serial" entry is the native
 // serial baseline (no executor type): it runs only on the single-lane (w1)
 // packing, once per (zipf, packing).
+//
+// REPACK_WRAPPED=1 additionally replays every packing that hosts deterministic or
+// deterministic-block-stm under its counterparts built on the generic
+// deterministic scheduler wrapper (wrapped-deterministic and
+// wrapped-deterministic-eager, wrapped-deterministic-block-stm), listed right
+// after it. They are opt-in so the default matrix and its analysis scripts are
+// unchanged.
 func repackParallelExecutors() map[string][]repackExecSpec {
+	executors := repackBaseParallelExecutors()
+	if os.Getenv("REPACK_WRAPPED") != "1" {
+		return executors
+	}
+	wrapped := map[string][]repackExecSpec{
+		blockexecutor.ExecutorTypeDeterministic: {
+			{"wrapped-deterministic", blockexecutor.ExecutorTypeWrappedDeterministic},
+			{"wrapped-deterministic-eager", blockexecutor.ExecutorTypeWrappedDeterministicEager},
+		},
+		blockexecutor.ExecutorTypeDeterministicBlockSTM: {
+			{"wrapped-deterministic-block-stm", blockexecutor.ExecutorTypeWrappedDeterministicBlockSTM},
+		},
+	}
+	for packing, specs := range executors {
+		var withWrapped []repackExecSpec
+		for _, spec := range specs {
+			withWrapped = append(withWrapped, spec)
+			withWrapped = append(withWrapped, wrapped[spec.typ]...)
+		}
+		executors[packing] = withWrapped
+	}
+	return executors
+}
+
+func repackBaseParallelExecutors() map[string][]repackExecSpec {
 	return map[string][]repackExecSpec{
 		packingPolicySequentialFill: {
 			{"serial", ""},
@@ -902,6 +934,12 @@ func buildRepackVMConfig(cfg repackE2EConfig) vm.Config {
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicPrebuiltExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicBlockSTM:
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory)
+	case blockexecutor.ExecutorTypeWrappedDeterministic:
+		factory = blockexecutor.Factory(blockexecutor.NewWrappedDeterministicExecutorFactory)
+	case blockexecutor.ExecutorTypeWrappedDeterministicEager:
+		factory = blockexecutor.Factory(blockexecutor.NewWrappedDeterministicEagerExecutorFactory)
+	case blockexecutor.ExecutorTypeWrappedDeterministicBlockSTM:
+		factory = blockexecutor.Factory(blockexecutor.NewWrappedDeterministicBlockSTMExecutorFactory)
 	case blockexecutor.ExecutorTypeInformed:
 		factory = blockexecutor.Factory(blockexecutor.NewInformedExecutorFactory)
 	default:

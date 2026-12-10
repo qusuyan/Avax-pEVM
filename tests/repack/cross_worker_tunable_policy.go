@@ -15,7 +15,7 @@ import (
 // as "cw_baseline"; other configurations toggle one knob at a time so each lever
 // can be measured in isolation. (The standalone
 // CrossWorkerConflictPolicy this generalized was removed once it became an exact
-// special case; the shared interval primitives live in cross_worker_common.go.)
+// special case; the interval primitives live in cross_worker_tunable_helpers.go.)
 //
 // The dominant finding the investigation surfaced: the baseline scatters
 // validation tasks across workers at the gas positions dictated by each E's
@@ -55,7 +55,10 @@ const (
 	// stay available as dedicated homes for large-reservation singletons instead
 	// of being nibbled by small round-robin fills — the premature-seal
 	// investigation's lazy-lane-opening proposal. Ranked by
-	// (emptyFlag, startGas, workerID).
+	// (emptyFlag, startGas, gap, workerID): among lanes that offer the same
+	// start, the one where the placement opens the smallest gap. With
+	// AllowStranding the gap is left out of the ranking, as it was before the
+	// stranded-gap guard.
 	ExecLazyOpen
 )
 
@@ -156,16 +159,66 @@ type CrossWorkerTunableConfig struct {
 	// held in reserve for candidates that fit no opened lane. 0 keeps the fully
 	// lazy behavior (the first tx opens lane 0, reserve = W-1).
 	LazyOpenWarmFrac float64
+
+	// StrandedGasTolerance and AllowStranding set the stranded-gap guard,
+	// which is on unless AllowStranding is set.
+	//
+	// With deferred gas, a placement can leave gaps on a worker's clock that
+	// can never be backfilled (see "Stranded gaps" in
+	// cross_worker_tunable_helpers.go). The guard declines an execution
+	// placement that would strand more than StrandedGasTolerance of a
+	// worker's idle clock gas, by the estimate of newlyStrandedGas. A
+	// candidate with no other placement is deferred to a later block, as one
+	// that fits nowhere is; the block stays open. Zero selects
+	// DefaultStrandedGasTolerance; 1 is the strictest setting.
+	//
+	// The guard never declines the first transaction of a block: on an empty
+	// worker a placement at the start of the clock opens no gap.
+	StrandedGasTolerance uint64
+	// BackfillDeferredRatio is what the guard's estimate assumes of the
+	// transactions that would backfill a gap: how much gas they defer for
+	// each gas they put on the clock. A gap can be backfilled as far as the
+	// worker has room for that deferred gas. Zero selects
+	// DefaultBackfillDeferredRatio. It is a property of the workload, not of
+	// the block: the guard goes by it from the first transaction on, whether
+	// or not the block has deferred anything yet.
+	BackfillDeferredRatio float64
+	// AllowStranding turns the stranded-gap guard off: every placement that
+	// the rules allow is taken, as before the guard.
+	AllowStranding bool
 }
 
+// DefaultStrandedGasTolerance is the stranded-gap guard's tolerance when
+// CrossWorkerTunableConfig.StrandedGasTolerance is zero. Declining costs
+// something too: a declined transaction waits for a later block, and a chain
+// of dependent transactions gets through fewer of its links per block. Small
+// strandings are not worth that. 500,000 gas is 2.5% of a 20M-gas worker.
+const DefaultStrandedGasTolerance uint64 = 500_000
+
+// DefaultBackfillDeferredRatio is the stranded-gap guard's
+// CrossWorkerTunableConfig.BackfillDeferredRatio when that is zero: 0.32 gas
+// deferred for each gas on the clock.
+//
+// It is an estimate. The transactions of mainnet blocks 67,000,001-67,010,000
+// average 0.26 with only SSTORE gas deferred (a capture's txlog.csv:
+// sum(deferred_gas) / sum(sched_gas - deferred_gas)). Deferring LOG gas as
+// well adds about 17% to the deferred gas, going by per-opcode counts from a
+// mainnet replay, which makes it 0.32. Recompute it from the next capture.
+const DefaultBackfillDeferredRatio = 0.32
+
+// backfillRatioClockGas is the clock gas that the configured ratio is turned
+// into an amount of deferred gas for (see deferredRatio).
+const backfillRatioClockGas = 1_000_000
+
 type CrossWorkerTunablePolicy struct {
-	constraints     Constraints
-	config          CrossWorkerTunableConfig
-	queues          []crossQueueState
-	placed          []PackedTx
-	currentGasLimit uint64
-	priorWriteV     map[string]uint64
-	priorReadV      map[string]uint64
+	constraints Constraints
+	config      CrossWorkerTunableConfig
+	// crossBlockState is the block under construction: the workers' queues
+	// and the per-worker gas limit they are held to.
+	crossBlockState
+	placed      []PackedTx
+	priorWriteV map[string]uint64
+	priorReadV  map[string]uint64
 	// priorCommWriteV is the per-key index for commutative balance-delta writes,
 	// kept separate from priorWriteV so a candidate's own commutative writes can
 	// gate on prior reads/absolute-sets without gating on prior commutative writes
@@ -205,6 +258,14 @@ type CrossWorkerTunablePolicy struct {
 	// ExecLazyOpen (ceil(LazyOpenWarmFrac * Workers)); lanes with workerID below
 	// it count as opened even while empty. 0 = fully lazy.
 	lazyOpenWarm int
+	// strandGuard is whether the stranded-gap guard is on,
+	// strandedGasTolerance what it tolerates, and backfill the ratio its
+	// estimate goes by (see CrossWorkerTunableConfig.StrandedGasTolerance and
+	// BackfillDeferredRatio). backfill is the zero ratio with the guard off,
+	// under which nothing counts as stranded.
+	strandGuard          bool
+	strandedGasTolerance uint64
+	backfill             deferredRatio
 }
 
 func (p *CrossWorkerTunablePolicy) Name() string { return p.config.PolicyName }
@@ -228,6 +289,22 @@ func NewCrossWorkerTunablePolicy(constraints Constraints, config CrossWorkerTuna
 		}
 		p.lazyOpenWarm = warm
 	}
+	p.strandGuard = !config.AllowStranding
+	p.strandedGasTolerance = config.StrandedGasTolerance
+	if p.strandedGasTolerance == 0 {
+		p.strandedGasTolerance = DefaultStrandedGasTolerance
+	}
+	ratio := config.BackfillDeferredRatio
+	if ratio == 0 {
+		ratio = DefaultBackfillDeferredRatio
+	}
+	// The ratio has to come out as a whole, non-zero amount of deferred gas.
+	if !(ratio >= 1.0/backfillRatioClockGas && ratio <= 1e6) {
+		return nil, fmt.Errorf("backfill deferred ratio %v is not between %v and 1e6", ratio, 1.0/backfillRatioClockGas)
+	}
+	if p.strandGuard {
+		p.backfill = deferredRatio{deferredGas: uint64(math.Round(ratio * backfillRatioClockGas)), clockGas: backfillRatioClockGas}
+	}
 	p.resetCurrent()
 	return p, nil
 }
@@ -238,6 +315,14 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	}
 	txGasLimit := candidate.Tx.Gas()
 	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
+	// What the execution task needs from a worker: room on its clock for the
+	// transaction's clock gas, and room below its gas limit for the
+	// transaction's deferred gas and for its gas limit (see findGap).
+	exec := execRequest{
+		clockGas:    candidate.Metadata.ClockGas(txGasLimit),
+		deferredGas: candidate.Metadata.EffectiveDeferredGas(),
+		txGasLimit:  txGasLimit,
+	}
 
 	var execFloor, validateFloor uint64
 	depth := 1 // RAW dependency depth: 1 + max depth of the latest writer of any key read
@@ -329,11 +414,17 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		queueGasLimit = minSingletonGas
 	}
 
-	eWorker, eStart, ePrevEnd := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	eWorker, eStart, ePrevEnd, declined := p.chooseExecWorker(execFloor, exec, queueGasLimit)
 	if eWorker < 0 {
-		return p.handleNoFit(candidate, CWReasonNoFitExec, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
+		// A candidate that the stranded-gap guard left without a placement is
+		// handled as one that fits nowhere, under its own reason.
+		reason := CWReasonNoFitExec
+		if declined {
+			reason = CWReasonStrand
+		}
+		return p.handleNoFit(candidate, reason, execFloor, validateFloor, exec, queueGasLimit)
 	}
-	eEnd := eStart + txGasUsed
+	eEnd := eStart + exec.clockGas
 
 	// Knob C1: if admitting this candidate would idle too large a fraction of
 	// the chosen worker's remaining range, defer it. Only meaningful on a
@@ -351,13 +442,15 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	if eEnd+1 > validateFloor {
 		validateFloor = eEnd + 1
 	}
-	vWorker, vStart := p.chooseValWorker(eWorker, validateFloor, queueGasLimit)
+	// The execution task is not on its worker yet while the validation task is
+	// placed, so the search is told what it will defer there.
+	vWorker, vStart := p.chooseValWorker(pendingExec{worker: eWorker, deferredGas: exec.deferredGas}, validateFloor, queueGasLimit)
 	if vWorker < 0 {
-		return p.handleNoFit(candidate, CWReasonNoFitVal, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
+		return p.handleNoFit(candidate, CWReasonNoFitVal, execFloor, validateFloor, exec, queueGasLimit)
 	}
 	vEnd := vStart + validationGasPerTx
-	p.queues[eWorker].insertTask(eStart, eEnd)
-	p.queues[vWorker].insertTask(vStart, vEnd)
+	p.queues[eWorker].insertTask(queueEntry{startGas: eStart, endGas: eEnd, txGasLimit: exec.txGasLimit, deferredGas: exec.deferredGas})
+	p.queues[vWorker].insertTask(queueEntry{startGas: vStart, endGas: vEnd})
 
 	packed := PackedTx{
 		Candidate: candidate,
@@ -366,25 +459,38 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	}
 	p.insertPlaced(packed)
 	p.indexPlaced(candidate.Metadata, vStart, depth, gasDepth, timeDepth)
-	if queueGasLimit > p.currentGasLimit {
-		p.currentGasLimit = queueGasLimit
+	if queueGasLimit > p.blockGasLimit {
+		p.blockGasLimit = queueGasLimit
 	}
 	return PushResult{CandidateIncluded: true}, nil
 }
 
-// chooseExecWorker returns (worker, startGas, prevEnd). prevEnd is the end of
-// the task immediately preceding the chosen slot (or 0), used by Knob C1.
-func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) (int, uint64, uint64) {
+// chooseExecWorker returns (worker, startGas, prevEnd, declined). prevEnd is
+// the end of the task immediately preceding the chosen slot (or 0), used by
+// Knob C1. declined reports that the stranded-gap guard turned down a
+// placement that the rules allow; with worker -1 it is why the candidate has
+// no placement.
+func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor uint64, exec execRequest, queueGasLimit uint64) (int, uint64, uint64, bool) {
 	best := -1
 	var bestStart, bestPrevEnd uint64
 	var bestKey execRankKey
+	declined := false
 	for i := range p.queues {
 		q := &p.queues[i]
-		startGas, gap, ok := findGap(q.tasks, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+		startGas, gap, ok := p.findGap(i, execFloor, exec, queueGasLimit)
+		// Pass over the positions that would strand too much of the worker's
+		// idle clock gas, for the next one up on the same worker.
+		for ok && p.newlyStrandedGas(i, startGas, exec, queueGasLimit, p.backfill) > p.strandedGasTolerance {
+			declined = true
+			var resume uint64
+			if resume, ok = q.endOfTaskFrom(startGas); ok {
+				startGas, gap, ok = p.findGap(i, resume, exec, queueGasLimit)
+			}
+		}
 		if !ok {
 			continue
 		}
-		key := p.execKey(gap, startGas, startGas+txGasUsed, q.maxEnd(), q.workerID)
+		key := p.execKey(gap, startGas, startGas+exec.clockGas, q.maxEnd(), q.workerID)
 		if best == -1 || key.less(bestKey) {
 			best = i
 			bestStart = startGas
@@ -393,15 +499,15 @@ func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGas
 		}
 	}
 	if best == -1 {
-		return -1, 0, 0
+		return -1, 0, 0, declined
 	}
-	return best, bestStart, bestPrevEnd
+	return best, bestStart, bestPrevEnd, declined
 }
 
-// execRankKey is a 3-level lexicographic ranking key for exec-worker selection,
+// execRankKey is a 4-level lexicographic ranking key for exec-worker selection,
 // all levels compared ascending (descending components are stored negated). The
 // strategy decides what each level holds; see execKey.
-type execRankKey struct{ a, b, c int64 }
+type execRankKey struct{ a, b, c, d int64 }
 
 func (k execRankKey) less(o execRankKey) bool {
 	if k.a != o.a {
@@ -410,7 +516,10 @@ func (k execRankKey) less(o execRankKey) bool {
 	if k.b != o.b {
 		return k.b < o.b
 	}
-	return k.c < o.c
+	if k.c != o.c {
+		return k.c < o.c
+	}
+	return k.d < o.d
 }
 
 func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore uint64, workerID int) execRankKey {
@@ -418,16 +527,16 @@ func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore u
 	case ExecBestFit:
 		// Tightest fit: prefer the highest startGas (consolidate onto fuller
 		// workers, keep emptier workers free for large future candidates).
-		return execRankKey{int64(gap), -int64(startGas), int64(workerID)}
+		return execRankKey{a: int64(gap), b: -int64(startGas), c: int64(workerID)}
 	case ExecWorstFit:
 		// Spread: prefer the worker that ends emptiest after placement.
-		return execRankKey{int64(gap), int64(endAfter), int64(workerID)}
+		return execRankKey{a: int64(gap), b: int64(endAfter), c: int64(workerID)}
 	case ExecLeastLoaded:
 		// Balance primary: emptiest worker first, then smallest gap.
-		return execRankKey{int64(loadBefore), int64(gap), int64(workerID)}
+		return execRankKey{a: int64(loadBefore), b: int64(gap), c: int64(workerID)}
 	case ExecMinGapLoadTie:
 		// Backfill primary (min gap), but spread on ties by least-loaded worker.
-		return execRankKey{int64(gap), int64(loadBefore), int64(workerID)}
+		return execRankKey{a: int64(gap), b: int64(loadBefore), c: int64(workerID)}
 	case ExecLazyOpen:
 		// Opened lanes first at the earliest feasible start; a reserve lane is a
 		// last resort, so the reserve shrinks only when nothing opened fits. A
@@ -438,31 +547,45 @@ func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore u
 		if loadBefore == 0 && workerID >= p.lazyOpenWarm {
 			reserved = 1
 		}
-		return execRankKey{reserved, int64(startGas), int64(workerID)}
+		if !p.strandGuard {
+			return execRankKey{a: reserved, b: int64(startGas), c: int64(workerID)}
+		}
+		// A candidate that a dependency keeps from starting earlier has the
+		// same start on every lane that is free there. Of those, take the lane
+		// where the task below it ends closest: the placement opens the
+		// smallest gap there, and a small gap is less to backfill.
+		return execRankKey{a: reserved, b: int64(startGas), c: int64(gap), d: int64(workerID)}
 	default: // ExecMinGap
-		return execRankKey{int64(gap), int64(startGas), int64(workerID)}
+		return execRankKey{a: int64(gap), b: int64(startGas), c: int64(workerID)}
 	}
 }
 
+// pendingExec is the candidate's execution task while its validation task is
+// being placed: chosen, but not on its worker's queue yet.
+type pendingExec struct {
+	worker      int
+	deferredGas uint64
+}
+
 // chooseValWorker selects the validation worker subject to the Val strategy.
-func (p *CrossWorkerTunablePolicy) chooseValWorker(eWorker int, validateFloor, queueGasLimit uint64) (int, uint64) {
+func (p *CrossWorkerTunablePolicy) chooseValWorker(exec pendingExec, validateFloor, queueGasLimit uint64) (int, uint64) {
 	switch p.config.Val {
 	case ValSameWorker:
-		return p.valOnWorker(eWorker, validateFloor, queueGasLimit)
+		return p.valOnWorker(exec.worker, exec, validateFloor, queueGasLimit)
 	case ValSameWorkerPreferred:
-		if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
+		if w, start := p.valOnWorker(exec.worker, exec, validateFloor, queueGasLimit); w >= 0 {
 			return w, start
 		}
-		return p.valMinGap(validateFloor, queueGasLimit)
+		return p.valMinGap(exec, validateFloor, queueGasLimit)
 	case ValEarliest:
-		return p.valEarliest(validateFloor, queueGasLimit)
+		return p.valEarliest(exec, validateFloor, queueGasLimit)
 	case ValLocalElseEarliest:
-		if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
+		if w, start := p.valOnWorker(exec.worker, exec, validateFloor, queueGasLimit); w >= 0 {
 			return w, start
 		}
-		return p.valEarliest(validateFloor, queueGasLimit)
+		return p.valEarliest(exec, validateFloor, queueGasLimit)
 	default: // ValMinGap
-		return p.valMinGap(validateFloor, queueGasLimit)
+		return p.valMinGap(exec, validateFloor, queueGasLimit)
 	}
 }
 
@@ -470,12 +593,12 @@ func (p *CrossWorkerTunablePolicy) chooseValWorker(eWorker int, validateFloor, q
 // (ties by workerID): the earliest possible commit position for this tx. A low
 // commit raises later WAR/WAW dependents' floors by less. Cf. valMinGap, which
 // minimizes the idle gap rather than the absolute start.
-func (p *CrossWorkerTunablePolicy) valEarliest(validateFloor, queueGasLimit uint64) (int, uint64) {
+func (p *CrossWorkerTunablePolicy) valEarliest(exec pendingExec, validateFloor, queueGasLimit uint64) (int, uint64) {
 	best := -1
 	var bestStart uint64
 	for i := range p.queues {
 		q := &p.queues[i]
-		start, _, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+		start, _, ok := p.findValGapFor(q, exec, validateFloor, queueGasLimit)
 		if !ok {
 			continue
 		}
@@ -487,21 +610,21 @@ func (p *CrossWorkerTunablePolicy) valEarliest(validateFloor, queueGasLimit uint
 	return best, bestStart
 }
 
-func (p *CrossWorkerTunablePolicy) valOnWorker(worker int, validateFloor, queueGasLimit uint64) (int, uint64) {
+func (p *CrossWorkerTunablePolicy) valOnWorker(worker int, exec pendingExec, validateFloor, queueGasLimit uint64) (int, uint64) {
 	q := &p.queues[worker]
-	start, _, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+	start, _, ok := p.findValGapFor(q, exec, validateFloor, queueGasLimit)
 	if !ok {
 		return -1, 0
 	}
 	return worker, start
 }
 
-func (p *CrossWorkerTunablePolicy) valMinGap(validateFloor, queueGasLimit uint64) (int, uint64) {
+func (p *CrossWorkerTunablePolicy) valMinGap(exec pendingExec, validateFloor, queueGasLimit uint64) (int, uint64) {
 	best := -1
 	var bestStart, bestGap uint64
 	for i := range p.queues {
 		q := &p.queues[i]
-		start, gap, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
+		start, gap, ok := p.findValGapFor(q, exec, validateFloor, queueGasLimit)
 		if !ok {
 			continue
 		}
@@ -514,10 +637,16 @@ func (p *CrossWorkerTunablePolicy) valMinGap(validateFloor, queueGasLimit uint64
 	return best, bestStart
 }
 
-// findValGap runs the shared validation-gap search (cross_worker_common.go)
-// against this policy's placed slice for Rule 3 collision resolution.
-func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLimit uint64, workerID int) (uint64, uint64, bool) {
-	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
+// findValGapFor runs the validation-gap search on one worker's queue, against
+// this policy's placed slice for Rule 3 collision resolution. On the worker
+// that will host the candidate's execution task it counts the gas that task
+// defers.
+func (p *CrossWorkerTunablePolicy) findValGapFor(q *crossQueueState, exec pendingExec, lo, queueGasLimit uint64) (uint64, uint64, bool) {
+	var pendingDeferredGas uint64
+	if q.workerID == exec.worker {
+		pendingDeferredGas = exec.deferredGas
+	}
+	return p.findValGap(p.placed, q.workerID, lo, queueGasLimit, pendingDeferredGas)
 }
 
 func (p *CrossWorkerTunablePolicy) indexPlaced(meta TxMetadata, valStart uint64, depth int, gasDepth uint64, timeDepth int64) {
@@ -571,13 +700,15 @@ func (p *CrossWorkerTunablePolicy) insertPlaced(packed PackedTx) {
 func (p *CrossWorkerTunablePolicy) handleNoFit(
 	candidate Candidate,
 	reason string,
-	execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
+	execFloor, validateFloor uint64,
+	exec execRequest,
+	queueGasLimit uint64,
 ) (PushResult, error) {
 	fullBefore := 0
 	if p.debug != nil {
 		fullBefore = p.debugCountFull()
 	}
-	p.markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	p.markFullForCandidate(execFloor, exec, queueGasLimit)
 	if allCrossQueuesFull(p.queues) {
 		if len(p.placed) == 0 {
 			return PushResult{}, fmt.Errorf("candidate at sequence %d does not fit on any worker (execFloor=%d, queueGasLimit=%d)", candidate.Sequence, execFloor, queueGasLimit)
@@ -590,6 +721,7 @@ func (p *CrossWorkerTunablePolicy) handleNoFit(
 				Sender:        candidate.Sender,
 				TxGasLimit:    candidate.Tx.Gas(),
 				SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
+				DeferredGas:   exec.deferredGas,
 				ExecFloor:     execFloor,
 				ValidateFloor: validateFloor,
 				QueueGasLimit: queueGasLimit,
@@ -611,6 +743,7 @@ func (p *CrossWorkerTunablePolicy) handleNoFit(
 			Sender:        candidate.Sender,
 			TxGasLimit:    candidate.Tx.Gas(),
 			SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
+			DeferredGas:   exec.deferredGas,
 			ExecFloor:     execFloor,
 			ValidateFloor: validateFloor,
 			QueueGasLimit: queueGasLimit,
@@ -669,21 +802,22 @@ func (p *CrossWorkerTunablePolicy) recordDeferred(candidate Candidate) {
 	}
 }
 
-func (p *CrossWorkerTunablePolicy) markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) {
+func (p *CrossWorkerTunablePolicy) markFullForCandidate(execFloor uint64, exec execRequest, queueGasLimit uint64) {
 	// By default a queue is "full" when it cannot host the current candidate's
 	// worst-case reservation. With MarkFullProbeGas set, fullness is judged
 	// against a small fixed probe instead, so a large no-fit candidate defers
 	// (the block stays open for smaller candidates) rather than forcing an emit.
-	probeLimit, probeUsed := txGasLimit, txGasUsed
+	// The probe stands for a minimal transaction, which defers nothing.
+	probe := exec
 	if p.config.MarkFullProbeGas > 0 {
-		probeLimit, probeUsed = p.config.MarkFullProbeGas, p.config.MarkFullProbeGas
+		probe = execRequest{txGasLimit: p.config.MarkFullProbeGas, clockGas: p.config.MarkFullProbeGas}
 	}
 	for i := range p.queues {
 		q := &p.queues[i]
 		if q.maxEnd() < execFloor {
 			continue
 		}
-		if _, _, ok := findGap(q.tasks, 0, probeLimit, probeUsed, queueGasLimit); !ok {
+		if _, _, ok := p.findGap(i, 0, probe, queueGasLimit); !ok {
 			q.isFull = true
 		}
 	}
@@ -698,14 +832,11 @@ func (p *CrossWorkerTunablePolicy) ForceEmitCurrent() (*PackedBlock, *blockexecu
 }
 
 func (p *CrossWorkerTunablePolicy) flush() (*PackedBlock, *blockexecutor.Schedule) {
-	gasLimit := p.constraints.GasLimit
-	if p.currentGasLimit > gasLimit {
-		gasLimit = p.currentGasLimit
-	}
 	block := PackedBlock{
-		GasLimit:         gasLimit,
+		GasLimit:         p.blockGasLimit,
 		Txs:              make([]PackedTx, len(p.placed)),
 		QueueGasUsed:     make([]uint64, p.constraints.Workers),
+		QueueDeferredGas: make([]uint64, p.constraints.Workers),
 		LongestChain:     p.blockMaxDepth,
 		LongestGasChain:  p.blockMaxGasDepth,
 		LongestTimeChain: p.blockMaxTimeDepth,
@@ -714,6 +845,7 @@ func (p *CrossWorkerTunablePolicy) flush() (*PackedBlock, *blockexecutor.Schedul
 	block.SortByValidatePosition()
 	for w := range p.queues {
 		block.QueueGasUsed[w] = p.queues[w].maxEnd()
+		block.QueueDeferredGas[w] = p.queues[w].deferredGas
 	}
 	schedule := scheduleFromBlock(&block)
 	p.resetCurrent()
@@ -721,10 +853,7 @@ func (p *CrossWorkerTunablePolicy) flush() (*PackedBlock, *blockexecutor.Schedul
 }
 
 func (p *CrossWorkerTunablePolicy) resetCurrent() {
-	p.queues = make([]crossQueueState, p.constraints.Workers)
-	for i := range p.queues {
-		p.queues[i] = crossQueueState{workerID: i}
-	}
+	p.crossBlockState = newCrossBlockState(int(p.constraints.Workers), p.constraints.GasLimit)
 	clear(p.placed)
 	p.placed = p.placed[:0]
 	p.priorWriteV = make(map[string]uint64)
@@ -739,7 +868,6 @@ func (p *CrossWorkerTunablePolicy) resetCurrent() {
 	p.deferredRead = make(AccessSet)
 	p.deferredWrite = make(AccessSet)
 	p.deferredSenders = make(map[common.Address]struct{})
-	p.currentGasLimit = p.constraints.GasLimit
 }
 
 func (p *CrossWorkerTunablePolicy) GasLimit() uint64   { return p.constraints.GasLimit }

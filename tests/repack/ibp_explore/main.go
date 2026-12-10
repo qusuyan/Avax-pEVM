@@ -166,7 +166,7 @@ func main() {
 
 type agg struct {
 	avgIBP, aggIBP, avgIBPGas, aggIBPGas, avgSpeedup, aggSpeedup float64
-	fill, balance                                                float64 // makespan/gasLimit ; worksum/(W*makespan)
+	fill, balance                                                float64 // gasLimitSpan/gasLimit ; worksum/(W*makespan)
 	ibpQ1, ibpQ5, ibpSlopePerK                                   float64
 	// Emission split: forcedFrac is the fraction of blocks the builder force-sealed
 	// at a boundary flush or at Finish (vs sealed naturally on fill). natUtil/fwdUtil
@@ -185,7 +185,7 @@ func aggregate(mets []repack.BlockMetric) agg {
 	}
 	var sumIBP, sumIBPGas, sumSpeedup, sumFill, sumBalance float64
 	var sumTx, sumChain int
-	var sumExecGas, sumGasChain, sumMakespan uint64
+	var sumExecGas, sumClockGas, sumGasChain, sumMakespan uint64
 	var nMulti float64
 	for _, m := range mets {
 		sumIBP += m.IBP
@@ -194,12 +194,14 @@ func aggregate(mets []repack.BlockMetric) agg {
 		sumTx += m.TxCount
 		sumChain += m.LongestChain
 		sumExecGas += m.ExecGas
+		sumClockGas += m.ClockGas
 		sumGasChain += m.LongestGasChain
 		sumMakespan += m.Makespan
-		// fill = how full the fullest worker is at emit; balance = how evenly
-		// loaded the workers are. Only defined for multi-worker schedules.
+		// fill = how much of its gas limit the fullest worker uses at emit (its clock plus
+		// the gas deferred on it); balance = how evenly loaded the workers'
+		// clocks are. Only defined for multi-worker schedules.
 		if m.Makespan > 0 && m.GasLimit > 0 && m.Workers > 0 {
-			sumFill += float64(m.Makespan) / float64(m.GasLimit)
+			sumFill += float64(m.GasLimitSpan) / float64(m.GasLimit)
 			sumBalance += float64(m.WorkSum) / (float64(m.Workers) * float64(m.Makespan))
 			nMulti++
 		}
@@ -268,9 +270,10 @@ func aggregate(mets []repack.BlockMetric) agg {
 		a.aggIBPGas = float64(sumExecGas) / float64(sumGasChain)
 	}
 	// Aggregate achieved speedup = total work / total parallel gas-time (sum of
-	// per-block makespans). 0 for single-lane policies (makespan 0).
+	// per-block makespans), both on the workers' clocks as in
+	// BlockMetric.Speedup. 0 for single-lane policies (makespan 0).
 	if sumMakespan > 0 {
-		a.aggSpeedup = float64(sumExecGas) / float64(sumMakespan)
+		a.aggSpeedup = float64(sumClockGas) / float64(sumMakespan)
 	}
 	// Trend over emission order: mean IBP of the first vs last quintile, plus an
 	// OLS slope of IBP per 1000 blocks (negative => IBP declines as more blocks
@@ -319,7 +322,7 @@ func olsSlope(mets []repack.BlockMetric) float64 {
 }
 
 func dumpPerBlock(path string, mets []repack.BlockMetric) {
-	rows := [][]string{{"index", "tx_count", "longest_chain", "ibp", "ibp_gas", "exec_gas", "gas_used", "capacity", "util", "makespan", "speedup", "forced"}}
+	rows := [][]string{{"index", "tx_count", "longest_chain", "ibp", "ibp_gas", "exec_gas", "gas_used", "capacity", "util", "makespan", "speedup", "forced", "clock_gas", "deferred_gas", "gas_limit_span"}}
 	for _, m := range mets {
 		forced := "0"
 		if m.Forced {
@@ -329,6 +332,7 @@ func dumpPerBlock(path string, mets []repack.BlockMetric) {
 			strconv.Itoa(m.Index), strconv.Itoa(m.TxCount), strconv.Itoa(m.LongestChain),
 			f(m.IBP), f(m.IBPGas), strconv.FormatUint(m.ExecGas, 10), strconv.FormatUint(m.GasUsed, 10),
 			strconv.FormatUint(m.Capacity, 10), f(m.Util), strconv.FormatUint(m.Makespan, 10), f(m.Speedup), forced,
+			strconv.FormatUint(m.ClockGas, 10), strconv.FormatUint(m.DeferredGas, 10), strconv.FormatUint(m.GasLimitSpan, 10),
 		})
 	}
 	writeCSV(path, rows)

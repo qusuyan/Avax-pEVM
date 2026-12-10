@@ -47,8 +47,21 @@ func Overlaps(a, b AccessSet) bool {
 
 // TxMetadata is the speculative metadata the custom packer needs.
 type TxMetadata struct {
+	// GasUsed is the gas the transaction counts for against a gas limit: the
+	// receipt's gas used, plus the worst-case EIP-150 call stipend inflation
+	// (see Executor.ObserveCandidate). It is how far the transaction advances
+	// the gas clock of an executor that counts every opcode in full.
 	GasUsed uint64
-	ReadSet AccessSet
+	// DeferredGas is the part of GasUsed that does not advance a worker's gas
+	// clock in the deterministic executors: the SSTORE and LOG gas they defer
+	// and charge against the worker's gas limit instead (see
+	// doc/deferred_sstore_worker_gas_design.md). A schedule-emitting policy
+	// gives the transaction's execution task ClockGas of room on the worker's
+	// clock and reserves DeferredGas against the worker's limit. It is never
+	// more than GasUsed, and zero for a candidate that was not produced by
+	// executing the transaction with deferral measured.
+	DeferredGas uint64
+	ReadSet     AccessSet
 	// WriteSet holds the NON-commutative writes (absolute balance sets, nonce,
 	// code, storage, lifecycle) — the ones whose order matters.
 	WriteSet AccessSet
@@ -69,12 +82,36 @@ type TxMetadata struct {
 	ExecNanos int64
 }
 
-// EffectiveGas returns the gas value used for packing decisions.
+// EffectiveGas returns the gas the transaction counts for against a gas
+// limit: GasUsed, or the fallback (the transaction's gas limit) when the
+// candidate carries no gas metadata.
 func (m TxMetadata) EffectiveGas(fallback uint64) uint64 {
 	if m.GasUsed != 0 {
 		return m.GasUsed
 	}
 	return fallback
+}
+
+// EffectiveDeferredGas returns the part of EffectiveGas that does not advance
+// a worker's gas clock in the deterministic executors: DeferredGas, or nothing
+// when the candidate carries no gas metadata.
+//
+// It is always less than the gas used, so that ClockGas is not zero for a
+// transaction that uses gas: an execution always advances its worker's clock
+// (by the intrinsic gas at least), and the policies place execution tasks as
+// non-empty intervals.
+func (m TxMetadata) EffectiveDeferredGas() uint64 {
+	if m.GasUsed == 0 {
+		return 0
+	}
+	return min(m.DeferredGas, m.GasUsed-1)
+}
+
+// ClockGas returns how far the transaction's execution advances a worker's gas
+// clock in the deterministic executors: EffectiveGas less what is deferred.
+// ClockGas and EffectiveDeferredGas always add up to EffectiveGas.
+func (m TxMetadata) ClockGas(fallback uint64) uint64 {
+	return m.EffectiveGas(fallback) - m.EffectiveDeferredGas()
 }
 
 // Candidate is a transaction in the repacking stream.
@@ -141,10 +178,19 @@ type PackedTx struct {
 
 // PackedBlock is an emitted block candidate from a packing policy.
 type PackedBlock struct {
-	Height       uint64
-	GasLimit     uint64
-	Txs          []PackedTx
+	Height   uint64
+	GasLimit uint64
+	Txs      []PackedTx
+	// QueueGasUsed is, per worker, how far the schedule takes the worker's gas
+	// clock. For CrossWorkerTunablePolicy that is the end of the worker's last
+	// task. ConflictAwarePolicy reports its watermark, one gas past the end of
+	// the worker's last validation task, so on an exact fit QueueGasUsed plus
+	// QueueDeferredGas is one gas over the gas limit.
 	QueueGasUsed []uint64
+	// QueueDeferredGas is, per worker, the gas that the execution tasks
+	// scheduled on it defer. It counts against the worker's gas limit on top of
+	// QueueGasUsed. Nil for a policy that does not track it.
+	QueueDeferredGas []uint64
 	// LongestChain is the block's longest RAW (read-after-write) dependency chain,
 	// computed incrementally by the packing policy as it places transactions
 	// (cross-worker reuses its priorWriteV bookkeeping; sequential_fill its
@@ -181,12 +227,18 @@ func (b PackedBlock) IntraBlockParallelism() float64 {
 	return float64(len(b.Txs)) / float64(b.LongestChain)
 }
 
+// PaddingGas returns how much of the workers' gas limits the block leaves
+// unused: per worker, the limit less where its clock ends and less the gas
+// deferred on it.
 func (b PackedBlock) PaddingGas(queueGasLimit uint64) uint64 {
 	if queueGasLimit == 0 || len(b.QueueGasUsed) == 0 {
 		return 0
 	}
 	var padding uint64
-	for _, gasUsed := range b.QueueGasUsed {
+	for w, gasUsed := range b.QueueGasUsed {
+		if w < len(b.QueueDeferredGas) {
+			gasUsed += b.QueueDeferredGas[w]
+		}
 		if gasUsed < queueGasLimit {
 			padding += queueGasLimit - gasUsed
 		}

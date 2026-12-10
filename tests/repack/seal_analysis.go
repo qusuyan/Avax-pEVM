@@ -20,25 +20,37 @@ type SealBlockRecord struct {
 	Workers       uint64
 	Util          float64 // ReceiptGas / (BlockGasLimit * Workers), as in SummaryBuilder
 
-	// Frontier geometry at emission, from PackedBlock.QueueGasUsed.
+	// Frontier geometry at emission, from PackedBlock.QueueGasUsed and
+	// QueueDeferredGas. A worker's gas limit is used by its clock span and by the
+	// gas deferred on it, so what is free above its frontier is the limit less
+	// both.
 	SumMaxEnd  uint64 // Σ_w maxEnd(w): committed span including interior gaps
-	TopFreeMax uint64 // max_w (BlockGasLimit - maxEnd(w)): the largest top slab left
-	TopFreeSum uint64 // Σ_w (BlockGasLimit - maxEnd(w)): total unreachable-by-seal top space
+	TopFreeMax uint64 // max_w (BlockGasLimit - maxEnd(w) - deferred(w)): the largest top slab left
+	TopFreeSum uint64 // Σ_w (BlockGasLimit - maxEnd(w) - deferred(w)): total unreachable-by-seal top space
 
 	// Natural seals only (Forced=false, cross-worker policies): the candidate
 	// whose no-fit sealed the block. Zero-valued for forced blocks and for
 	// policies without the debug hook.
-	SealSeq        uint64
-	SealGasLimit   uint64
-	SealSchedGas   uint64
-	SealExecFloor  uint64
-	SealValFloor   uint64
-	SealFullBefore int    // queues already marked full before the sealer's own marking pass
-	SealReason     string // CWReasonNoFitExec / CWReasonNoFitVal
-	HasSeal        bool
+	SealSeq         uint64
+	SealGasLimit    uint64
+	SealSchedGas    uint64
+	SealDeferredGas uint64 // the part of SealSchedGas that takes no room on a worker's clock
+	SealExecFloor   uint64
+	SealValFloor    uint64
+	SealFullBefore  int // queues already marked full before the sealer's own marking pass
+	// SealQueueGasLimit is the queue gas limit the sealer was tried against
+	// (the constraints' gas limit, or wider for an oversized singleton).
+	SealQueueGasLimit uint64
+	// SealExecFits says, per worker, whether the sealer's execution task has a
+	// place on the worker's clock in this block when the sealer's conflict
+	// floor is ignored. It is the policy's own gap search from gas 0, so it
+	// applies the worker's gas limit, deferred gas included, as the policy does.
+	SealExecFits []bool
+	SealReason   string // CWReasonNoFitExec / CWReasonNoFitVal / CWReasonStrand
+	HasSeal      bool
 
-	// Deferral traffic attributed to this block (events between the previous
-	// emission and this one).
+	// Deferral traffic attributed to this block: the deferrals the policy
+	// raised while this block was the one under construction.
 	DeferEvents      int // total defer events incl. pending re-offers
 	DeferDistinct    int // distinct sequences deferred
 	DeferNoFitExec   int
@@ -46,6 +58,7 @@ type SealBlockRecord struct {
 	DeferOrder       int
 	DeferGap         int
 	DeferOversized   int
+	DeferStrand      int
 	MaxDeferGasLimit uint64
 
 	// PendingAfter is the builder's pending-queue length right after this block
@@ -55,6 +68,53 @@ type SealBlockRecord struct {
 	// Packed retains the emitted packed block (placements included) so callers
 	// can reconstruct per-worker occupancy; not serialized to CSV.
 	Packed *PackedBlock
+}
+
+// heightEvent is a debug event with the height of the block that was under
+// construction when the policy raised it.
+type heightEvent struct {
+	CrossWorkerDebugEvent
+	height uint64
+}
+
+// sealEventCut returns how many of the buffered debug events belong to the
+// emitted block at the given height: those raised while it was under
+// construction. One builder call can emit several blocks, and events raised
+// against the later ones are already buffered when the first is recorded.
+func sealEventCut(events []heightEvent, height uint64) int {
+	for i := range events {
+		if events[i].height > height {
+			return i
+		}
+	}
+	return len(events)
+}
+
+// sealExecFits runs the policy's execution gap search for the sealing candidate
+// on each worker of the block it sealed, from gas 0. See
+// SealBlockRecord.SealExecFits.
+func sealExecFits(packed *PackedBlock, workers int, rec *SealBlockRecord) []bool {
+	block := newCrossBlockState(workers, packed.GasLimit)
+	for _, tx := range packed.Txs {
+		e, v := tx.Execute, tx.Validate
+		if e.WorkerID >= workers || v.WorkerID >= workers {
+			return nil
+		}
+		block.queues[e.WorkerID].insertTask(queueEntry{
+			startGas:    e.StartGas,
+			endGas:      e.EndGas,
+			txGasLimit:  tx.Candidate.Tx.Gas(),
+			deferredGas: tx.Candidate.Metadata.EffectiveDeferredGas(),
+		})
+		block.queues[v.WorkerID].insertTask(queueEntry{startGas: v.StartGas, endGas: v.EndGas})
+	}
+	deferredGas := min(rec.SealDeferredGas, rec.SealSchedGas)
+	req := execRequest{txGasLimit: rec.SealGasLimit, clockGas: rec.SealSchedGas - deferredGas, deferredGas: deferredGas}
+	fits := make([]bool, workers)
+	for w := range fits {
+		_, _, fits[w] = block.findGap(w, 0, req, rec.SealQueueGasLimit)
+	}
+	return fits
 }
 
 // SealBatchRecord tracks the deferred backlog at each source-batch boundary.
@@ -85,36 +145,21 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 	}
 	summaryBuilder := NewSummaryBuilder(policy.Name(), constraints)
 
-	// Debug events buffered since the last emission; consumed per emitted block.
-	var pendingEvents []CrossWorkerDebugEvent
+	// Debug events not yet consumed by an emitted block's record, each with
+	// the height of the block it was raised against.
+	var pendingEvents []heightEvent
 	if cw, ok := policy.(*CrossWorkerTunablePolicy); ok {
 		cw.SetDebugHook(func(ev CrossWorkerDebugEvent) {
-			pendingEvents = append(pendingEvents, ev)
+			pendingEvents = append(pendingEvents, heightEvent{CrossWorkerDebugEvent: ev, height: assembler.CurrentBlockHeight()})
 		})
 	}
 
 	var result SealProbeResult
 
-	// consumeEvents folds buffered debug events into a block record. A natural
-	// block owns the buffered prefix up to and including its seal event (events
-	// after the seal happened against the freshly opened block); a forced block
-	// owns whatever is buffered when it flushes.
-	consumeEvents := func(rec *SealBlockRecord, natural bool) {
-		cut := len(pendingEvents)
-		if natural {
-			cut = -1
-			for i := range pendingEvents {
-				if pendingEvents[i].Kind == CWDebugSeal {
-					cut = i + 1
-					break
-				}
-			}
-			if cut == -1 {
-				// Natural emission without a seal event (non-cross-worker policy or
-				// an unexpected path): take everything.
-				cut = len(pendingEvents)
-			}
-		}
+	// consumeEvents folds the buffered debug events that belong to the block
+	// at the given height (sealEventCut) into its record.
+	consumeEvents := func(rec *SealBlockRecord, height uint64) {
+		cut := sealEventCut(pendingEvents, height)
 		distinct := make(map[uint64]struct{})
 		for _, ev := range pendingEvents[:cut] {
 			switch ev.Kind {
@@ -123,9 +168,11 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 				rec.SealSeq = ev.Seq
 				rec.SealGasLimit = ev.TxGasLimit
 				rec.SealSchedGas = ev.SchedGas
+				rec.SealDeferredGas = ev.DeferredGas
 				rec.SealExecFloor = ev.ExecFloor
 				rec.SealValFloor = ev.ValidateFloor
 				rec.SealFullBefore = ev.FullBefore
+				rec.SealQueueGasLimit = ev.QueueGasLimit
 				rec.SealReason = ev.Reason
 			case CWDebugDefer:
 				rec.DeferEvents++
@@ -141,6 +188,8 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 					rec.DeferGap++
 				case CWReasonOversized:
 					rec.DeferOversized++
+				case CWReasonStrand:
+					rec.DeferStrand++
 				}
 				if ev.TxGasLimit > rec.MaxDeferGasLimit {
 					rec.MaxDeferGasLimit = ev.TxGasLimit
@@ -171,8 +220,11 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 			if capacity > 0 {
 				rec.Util = float64(rec.ReceiptGas) / float64(capacity)
 			}
-			for _, end := range eb.Packed.QueueGasUsed {
+			for w, end := range eb.Packed.QueueGasUsed {
 				rec.SumMaxEnd += end
+				if w < len(eb.Packed.QueueDeferredGas) {
+					end += eb.Packed.QueueDeferredGas[w]
+				}
 				if end < eb.Packed.GasLimit {
 					free := eb.Packed.GasLimit - end
 					rec.TopFreeSum += free
@@ -181,7 +233,10 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 					}
 				}
 			}
-			consumeEvents(&rec, !eb.Forced)
+			consumeEvents(&rec, eb.Block.NumberU64())
+			if rec.HasSeal {
+				rec.SealExecFits = sealExecFits(eb.Packed, int(constraints.Workers), &rec)
+			}
 			result.Blocks = append(result.Blocks, rec)
 		}
 	}

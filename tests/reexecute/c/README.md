@@ -400,17 +400,17 @@ With `parallel-deterministic-prebuilt-delta`, every transaction is applied in an
 
 #### Analysis
 
-Nothing is analysed during the run. [`scripts/analysis/op_latency_breakdown.py`](../../../scripts/analysis/op_latency_breakdown.py) breaks the file's misalignment of gas with time down into deviation (A), variance (B), deviating rows repeated (C1) or together (C2) in a transaction, samples varying together within (D1) or across (D2) rows in a transaction, and both together (E1, E2), as its docstring defines them. It prints each term overall, by kind of row, and by row name with every gas cost pooled (the `--top` largest). For each of E², D², V², time and gas, it prints the share that the transactions with the largest values of it hold, then the `--top` transactions with the largest E². `--rows-csv` also writes every row's count, mean, variance and terms, and `--txs-csv` every transaction's misalignment. It needs `numpy` and `pandas`:
+Nothing is analysed during the run. [`scripts/analysis/op_latency_breakdown.py`](../../../scripts/analysis/op_latency_breakdown.py) breaks the file's misalignment of gas with time down into deviation (A), variance (B), deviating rows repeated (C1) or together (C2) in a transaction, samples varying together within (D1) or across (D2) rows in a transaction, and both together (E1, E2), as its docstring defines them. It prints each term overall, by kind of row, and by row name with every gas cost pooled (the `--top` largest). For each of E², D², V², time and gas, it prints the share that the transactions with the largest values of it hold, then the `--top` transactions with the largest E². `--rows-csv` also writes every row's count, mean, variance and terms, and `--txs-csv` every transaction's misalignment. By default it measures misalignment against the median ns per gas of a sample, each sample taking its row's mean, over rows that cost gas and are not calls out of gas or creation collisions; it takes the gas of `EXECUTE_TASK` and `VALIDATE_TASK` rows to be 0. It needs `duckdb`, `numpy` and `pandas`:
 
 ```bash
 python3 scripts/analysis/op_latency_breakdown.py <path>
-# Measured against a given ns/gas rather than the overall ratio:
+# Measured against a given ns/gas rather than the median:
 python3 scripts/analysis/op_latency_breakdown.py --k=<ns-per-gas> <path>
 # Its tests:
 python3 scripts/analysis/op_latency_breakdown_test.py
 ```
 
-It reads the file twice, in chunks, at about 2.5M lines a second, so roughly an hour for 62M transactions at some 70 rows each, and keeps each transaction's misalignment in memory, about 3.5 GB for 62M transactions, peaking at two to three times that while it reports. To compute something else, change the script and run it on the same file.
+It first converts the file to Parquet, by default next to it as `<path minus .csv>.parquet` (`--parquet` to put it elsewhere), at about a fifth of its size, and uses that file in place of converting again while the CSV file is unchanged; the Parquet file can also be given in place of the CSV file. DuckDB does the work on every core. It keeps each transaction's misalignment in memory, about 3.5 GB for 62M transactions, peaking at two to three times that while it reports. To compute something else, change the script and run it on the same file.
 
 Timing every instruction slows execution down several-fold, so throughput results from a run with this flag set are not comparable to those from a run without it.
 

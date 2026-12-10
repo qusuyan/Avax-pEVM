@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -47,15 +48,33 @@ def write(path, txs):
                 f.write(f"{block},{index},{name},{gas},{len(xs)},{sum(xs)!r},{sum(x * x for x in xs)!r}\n")
 
 
+def made_up_gas_free(txs):
+    """txs with the gas of rows whose gas is made up taken to be 0."""
+    return [
+        (block, index, {(name, 0 if name in ob.NO_GAS_ROWS else gas): xs for (name, gas), xs in samples.items()})
+        for block, index, samples in txs
+    ]
+
+
+def median_k(all_):
+    """The median ns per gas over the samples of rows that cost gas and are
+    not errors, each sample taking its row's mean."""
+    rates = sorted(
+        sum(xs) / len(xs) / gas for (name, gas), xs in all_.items() for _ in xs if gas > 0 and not ob.is_error_row(name)
+    )
+    return rates[math.ceil(len(rates) / 2) - 1]
+
+
 def brute(txs, k=0.0):
-    """The breakdown, from the definitions."""
+    """The breakdown, from the definitions, of txs whose made-up gas is
+    already taken to be 0."""
     all_ = {}
     for _, _, samples in txs:
         for row, xs in samples.items():
             all_.setdefault(row, []).extend(xs)
     time = sum(sum(v) for v in all_.values())
     gas = sum(len(xs) * row[1] for row, xs in all_.items())
-    k = k or time / gas
+    k = k or median_k(all_)
     mu = {row: sum(v) / len(v) for row, v in all_.items()}
     delta = {row: mu[row] - k * row[1] for row in all_}
     var = {}
@@ -137,10 +156,8 @@ class BreakdownTest(unittest.TestCase):
             txs = random_txs(rng, 60)
             write(self.path, txs)
             for k in [0.0, 3.25]:
-                want = brute(txs, k)
-                for chunk in [1, 5, 1000]:
-                    with self.subTest(seed=seed, k=k, chunk=chunk):
-                        self.check(txs, ob.analyze(self.path, k=k, chunk_lines=chunk), want)
+                with self.subTest(seed=seed, k=k):
+                    self.check(made_up_gas_free(txs), ob.analyze(self.path, k=k), brute(made_up_gas_free(txs), k))
 
     def test_cut_short(self):
         for seed in [10, 14, 15]:
@@ -156,10 +173,9 @@ class BreakdownTest(unittest.TestCase):
                 with open(self.path, "w") as f:
                     f.write(cut)
                 block, index = map(int, lines[-drop - 1].split(",")[:2])
-                kept = [tx for tx in txs if (tx[0], tx[1]) < (block, index)]
-                for chunk in [1, 1000]:
-                    with self.subTest(seed=seed, drop=drop, chunk=chunk):
-                        self.check(kept, ob.analyze(self.path, chunk_lines=chunk), brute(kept))
+                kept = made_up_gas_free([tx for tx in txs if (tx[0], tx[1]) < (block, index)])
+                with self.subTest(seed=seed, drop=drop):
+                    self.check(kept, ob.analyze(self.path), brute(kept))
             # Cut at a line ending, within the last transaction: that cannot be
             # told from a whole file, so its lines so far are taken as all of it.
             with open(self.path, "w") as f:
@@ -177,9 +193,63 @@ class BreakdownTest(unittest.TestCase):
         ]:
             with self.subTest(name):
                 write(self.path, bad)
-                for chunk in [1, 1000]:
-                    with self.assertRaisesRegex(ValueError, "out of order or repeated"):
-                        ob.analyze(self.path, chunk_lines=chunk)
+                with self.assertRaisesRegex(ValueError, "out of order or repeated"):
+                    ob.analyze(self.path)
+        # A row twice in a transaction.
+        write(self.path, txs)
+        with open(self.path) as f:
+            lines = f.read().splitlines()
+        with open(self.path, "w") as f:
+            f.write("\n".join(lines + [lines[-1]]) + "\n")
+        with self.assertRaisesRegex(ValueError, "out of order or repeated"):
+            ob.analyze(self.path)
+
+    def test_malformed(self):
+        txs = random_txs(random.Random(16), 10)
+        write(self.path, txs)
+        with open(self.path) as f:
+            lines = f.read().splitlines()
+        # A malformed line that was not cut short.
+        with open(self.path, "w") as f:
+            f.write("\n".join(lines[:5] + ["1,2,ADD"] + lines[5:]) + "\n")
+        # The header and four lines come before it.
+        with self.assertRaisesRegex(ValueError, "line 6:"):
+            ob.analyze(self.path)
+
+    def test_median_k(self):
+        # The samples at 1, 1, 2, 2, 5, 5 and 5 ns/gas have their median in
+        # MUL, at 2: VALIDATE_TASK, whose gas is made up, and CALL_OOG, an
+        # error, are left out, else nine samples of each would bring it down.
+        txs = [
+            (1, 0, {("ADD", 3): [3.0, 3.0], ("SLOAD", 100): [500.0, 500.0, 500.0], ("VALIDATE_TASK", 1): [1.0] * 9}),
+            (1, 1, {("MUL", 5): [10.0, 10.0], ("CALL_OOG", 50): [1.0] * 9}),
+        ]
+        write(self.path, txs)
+        totals, rows, _ = ob.analyze(self.path)
+        self.assertEqual(totals["k"], 2.0)
+        self.assertEqual(totals["gas"], 2 * 3 + 3 * 100 + 2 * 5 + 9 * 50)
+        self.assertEqual(rows.set_index("name").loc["VALIDATE_TASK", "gas"], 0)
+        self.assertEqual(ob.weighted_median(np.array([3.0, 1.0, 2.0]), np.array([1.0, 1.0, 2.0])), 2.0)
+        self.assertEqual(ob.weighted_median(np.array([1.0, 2.0]), np.array([1.0, 1.0])), 1.0)
+        for name, err in [("CALL_OOG", True), ("CREATE2_COLLISION", True), ("PRECOMPILE_OOG_0x01", True), ("PRECOMPILE_0x01", False), ("SLOAD", False)]:
+            self.assertEqual(ob.is_error_row(name), err, name)
+
+    def test_parquet(self):
+        txs = random_txs(random.Random(17), 20)
+        write(self.path, txs)
+        parquet = os.path.join(self.dir.name, "op_latency.parquet")
+        want = ob.analyze(self.path)
+        self.assertTrue(os.path.exists(parquet))
+        # The Parquet file is used in place of the CSV file, and in place of
+        # converting it again while it is unchanged.
+        mtime = os.stat(parquet).st_mtime_ns
+        for got in [ob.analyze(parquet), ob.analyze(self.path)]:
+            pd.testing.assert_frame_equal(got[1], want[1])
+            pd.testing.assert_frame_equal(got[2], want[2])
+        self.assertEqual(os.stat(parquet).st_mtime_ns, mtime)
+        # Once the CSV file changes, it is converted again.
+        write(self.path, txs[:10])
+        self.assertEqual(ob.analyze(self.path)[0]["txs"], 10)
 
     def test_tail_share(self):
         # The top 5% of ten is one value, rounding up, and 25% three.
@@ -190,7 +260,7 @@ class BreakdownTest(unittest.TestCase):
         # The transaction with the largest |E| has a negative E.
         txs.append((txs[-1][0] + 1, 0, {("TX_CODE", 21000): [1.0], ("DELEGATECALL_OOG", 3_000_000): [5.0]}))
         write(self.path, txs)
-        want = brute(txs)
+        want = brute(made_up_gas_free(txs))
         totals, rows, errs = ob.analyze(self.path)
         S = want["sumsq"]
         head, terms, kinds, names, tail, worst = ob.report_tables(totals, rows, errs, top=3)

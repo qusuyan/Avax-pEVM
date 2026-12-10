@@ -10,17 +10,19 @@ The file has one line for each row of each transaction:
 where a row is a name, such as SLOAD or TX_CODE, and a gas cost; and count,
 nanos and sumsq are the number of the row's samples in the transaction, their
 total latency and the sum of the squares of their latencies, net of
-measurement. A file that does not end with a line ending was cut short: its
-cut line is left out, and so is the transaction of its last whole line, which
-may be missing lines.
+measurement. The gas of EXECUTE_TASK and VALIDATE_TASK rows is made up, and
+is taken to be 0. A file that does not end with a line ending was cut short:
+its cut line is left out, and so is the transaction of its last whole line,
+which may be missing lines.
 
 Transaction i took T_i and was charged G_i gas for the work profiled. At k
-nanoseconds per gas (by default the overall ratio of time to gas), its
-misalignment is E_i = T_i - k*G_i. Row r has N_r samples of mean
-mu_r and sample variance s_r^2, and costs c_r gas, so it
-deviates from k by delta_r = mu_r - k*c_r. Transaction i has n_ir samples of
-row r, totalling S_ir, which vary from their mean by V_ir = S_ir - n_ir*mu_r,
-so that
+nanoseconds per gas (by default the median over samples of mu_r/c_r, so that
+each row counts N_r times, over rows that cost gas and are not errors: calls
+out of gas and creation collisions), its misalignment is E_i = T_i - k*G_i.
+Row r has N_r samples of mean mu_r and sample variance s_r^2, and costs c_r
+gas, so it deviates from k by delta_r = mu_r - k*c_r. Transaction i has n_ir
+samples of row r, totalling S_ir, which vary from their mean by
+V_ir = S_ir - n_ir*mu_r, so that
 
     E_i = D_i + V_i, with D_i = sum_r n_ir*delta_r and V_i = sum_r V_ir,
 
@@ -38,34 +40,49 @@ and sum_i E_i^2 is the sum of
 Each term is also attributed to rows, adding up to it exactly: a term over
 pairs gives each row its side of every pair it is in.
 
-The file is read twice, in chunks, so that it need not fit in memory; every
-transaction's T, G, E, D and V are kept, about 56 bytes each, and memory peaks
-at two to three times that while reporting.
+The work is done by DuckDB, on every core. A CSV file is first converted to
+Parquet, in order, by default next to it with the extension .parquet; the
+Parquet file records the CSV file's size and time of modification, and is
+used in place of converting again while they match. A Parquet file, such as
+one so made, can also be given in place of the CSV file. Every transaction's
+T, G, E, D and V are kept in memory while reporting, about 56 bytes each, and
+memory peaks at two to three times that.
 
-    op_latency_breakdown.py [--k NS_PER_GAS] [--top N] [--chunk-lines N]
+    op_latency_breakdown.py [--k NS_PER_GAS] [--top N] [--parquet PATH]
         [--rows-csv PATH] [--txs-csv PATH] FILE
 """
 
 import argparse
-import io
 import math
 import os
+import shutil
 import sys
+import tempfile
 
+import duckdb
 import numpy as np
 import pandas as pd
 
+# Rows whose gas in the file is made up: their gas is taken to be 0.
+NO_GAS_ROWS = {"EXECUTE_TASK", "VALIDATE_TASK"}
 TERMS = ["A", "B", "C1", "C2", "D1", "D2", "E1", "E2"]
 TAIL_FRACTIONS = [1e-5, 1e-4, 1e-3, 1e-2, 0.1, 0.5]
-DTYPES = {
-    "block": np.int64,
-    "index": np.int64,
-    "row": "category",
-    "gas": np.int64,
-    "count": np.int64,
-    "nanos": np.float64,
-    "sumsq": np.float64,
+CSV_COLUMNS = {
+    "block": "BIGINT",
+    "index": "BIGINT",
+    "row": "VARCHAR",
+    "gas": "BIGINT",
+    "count": "BIGINT",
+    "nanos": "DOUBLE",
+    "sumsq": "DOUBLE",
 }
+
+
+def is_error_row(name):
+    """Whether the row with the given name times an instruction or
+    precompile cut short by an error: a call out of gas or a creation
+    collision."""
+    return name.endswith("_OOG") or name.endswith("_COLLISION") or name.startswith("PRECOMPILE_OOG_")
 
 
 def row_kind(name):
@@ -85,21 +102,6 @@ def row_kind(name):
     return "instructions"
 
 
-class _Limited(io.RawIOBase):
-    """Reads the first n bytes of a file."""
-
-    def __init__(self, f, n):
-        self.f, self.left = f, n
-
-    def readable(self):
-        return True
-
-    def readinto(self, b):
-        n = self.f.readinto(memoryview(b)[: min(len(b), self.left)])
-        self.left -= n or 0
-        return n
-
-
 def whole_lines(path):
     """Returns the length of the file up to its last line ending, and whether
     that is all of it."""
@@ -117,162 +119,189 @@ def whole_lines(path):
     return 0, size == 0
 
 
-class Rows:
-    """Gives every (name, gas) row an id, in the order first seen."""
-
-    def __init__(self):
-        self.ids = {}
-        self.names = []
-        self.gas = []
-
-    def map(self, df):
-        """Returns the ids of the rows of df's lines."""
-        cats = df["row"].cat.categories
-        codes = df["row"].cat.codes.to_numpy().astype(np.int64)
-        gas = df["gas"].to_numpy()
-        key = codes << 48 | gas
-        uniq, inv = np.unique(key, return_inverse=True)
-        local = np.empty(len(uniq), dtype=np.int64)
-        for j, k in enumerate(uniq):
-            name, g = cats[k >> 48], int(k & ((1 << 48) - 1))
-            id_ = self.ids.get((name, g))
-            if id_ is None:
-                id_ = self.ids[(name, g)] = len(self.names)
-                self.names.append(name)
-                self.gas.append(g)
-            local[j] = id_
-        return local[inv]
+def last_line(path, end):
+    """Returns the line of the file that ends at end, a line ending."""
+    with open(path, "rb") as f:
+        pos, tail = end - 1, b""
+        while pos > 0:
+            start = max(0, pos - (1 << 16))
+            f.seek(start)
+            tail = f.read(pos - start) + tail
+            nl = tail.rfind(b"\n")
+            if nl >= 0:
+                return tail[nl + 1 :]
+            pos = start
+        return tail
 
 
-def chunks(path, end, complete, chunk_lines):
-    """Yields the file's lines in DataFrames holding whole transactions, all of
-    them if complete, else all but the last, which may have been cut."""
-    with open(path, "rb") as raw:
-        f = io.BufferedReader(_Limited(raw, end), 1 << 22)
-        reader = pd.read_csv(f, dtype=DTYPES, chunksize=chunk_lines)
-        carry = None
-        for df in reader:
-            if carry is not None:
-                df = pd.concat([carry, df], ignore_index=True)
-                # Keep the row column categorical across chunks.
-                df["row"] = df["row"].astype("category")
-            b, i = df["block"].to_numpy(), df["index"].to_numpy()
-            last = len(df) - 1
-            start = last
-            while start > 0 and b[start - 1] == b[last] and i[start - 1] == i[last]:
-                start -= 1
-            carry = df.iloc[start:].reset_index(drop=True)
-            if start > 0:
-                yield df.iloc[:start].reset_index(drop=True)
-        if complete and carry is not None and len(carry):
-            yield carry
+def sql_str(s):
+    """s as an SQL string literal."""
+    return "'" + s.replace("'", "''") + "'"
 
 
-def tx_starts(df, prev):
-    """Returns the transaction of each line, numbered from zero within df, and
-    the last (block, index), having checked that transactions are in order and
-    not repeated, given the previous last. A chunk starts a transaction."""
-    b, i = df["block"].to_numpy(), df["index"].to_numpy()
-    new = np.r_[True, (b[1:] != b[:-1]) | (i[1:] != i[:-1])]
-    pb = np.concatenate([[prev[0]], b[:-1]])
-    pi = np.concatenate([[prev[1]], i[:-1]])
-    bad = new & ((b < pb) | ((b == pb) & (i <= pi)))
-    if bad.any():
-        j = int(np.argmax(bad))
-        raise ValueError(f"transaction {i[j]} of block {b[j]} out of order or repeated")
-    return np.cumsum(new) - 1, (int(b[-1]), int(i[-1]))
+def source_stamp(path):
+    """The size and time of modification of the file at path, as text."""
+    st = os.stat(path)
+    return f"{st.st_size}:{st.st_mtime_ns}"
 
 
-def analyze(path, k=0.0, chunk_lines=5_000_000):
-    """Returns the breakdown of the file at path: a dict of the totals, a
-    DataFrame of its rows and one of its transactions."""
-    end, complete = whole_lines(path)
+def to_parquet(con, csv_path, parquet_path):
+    """Writes the lines of the CSV file at csv_path to a Parquet file at
+    parquet_path, in order, leaving out a cut line and the transaction of the
+    last whole line before it."""
+    end, complete = whole_lines(csv_path)
+    keep, cut = "true", b""
+    if not complete:
+        with open(csv_path, "rb") as f:
+            f.seek(end)
+            cut = f.read()
+        fields = last_line(csv_path, end).split(b",")
+        try:
+            block, index = int(fields[0]), int(fields[1])
+            keep = f'block < {block} OR (block = {block} AND "index" < {index})'
+        except (IndexError, ValueError):
+            keep = "false"  # The last whole line is the header.
+    cols = "{" + ", ".join(f"{sql_str(k)}: {sql_str(v)}" for k, v in CSV_COLUMNS.items()) + "}"
+    tmp = parquet_path + ".tmp"
+    con.execute(
+        f"""COPY (
+            SELECT * FROM read_csv({sql_str(csv_path)}, header = true, delim = ',', quote = '', escape = '',
+                auto_detect = false, columns = {cols}, store_rejects = true)
+            WHERE {keep}
+        ) TO {sql_str(tmp)} (FORMAT parquet, COMPRESSION zstd,
+            KV_METADATA {{source: {sql_str(source_stamp(csv_path))}}})"""
+    )
+    # Only a cut line may be malformed, and that is left out.
+    for line, text, msg in con.execute("SELECT line, csv_line, error_message FROM reject_errors ORDER BY line").fetchall():
+        if complete or text.encode() != cut.rstrip(b"\r"):
+            os.remove(tmp)
+            raise ValueError(f"{csv_path}: line {line}: {msg}")
+    os.replace(tmp, parquet_path)
 
-    def lines():
-        return chunks(path, end, complete, chunk_lines)
 
-    rows = Rows()
+def parquet_source(con, path):
+    """The source stamp recorded in the Parquet file at path, or None."""
+    try:
+        rows = con.execute(
+            f"SELECT decode(value) FROM parquet_kv_metadata({sql_str(path)}) WHERE decode(key) = 'source'"
+        ).fetchall()
+    except duckdb.Error:
+        return None
+    return rows[0][0] if rows else None
 
-    def grow(a, n):
-        return np.concatenate([a, np.zeros(n - len(a))]) if len(a) < n else a
 
-    # Pass 1: the rows' totals.
-    tot = {name: np.zeros(0) for name in ["count", "txs", "nanos", "sumsq"]}
-    prev = (-1, -1)
-    for df in lines():
-        r = rows.map(df)
-        tx, prev = tx_starts(df, prev)
-        R = len(rows.names)
-        if len(np.unique(tx * R + r)) != len(df):
-            raise ValueError("a transaction has a row twice: out of order or repeated")
-        for name, w in [
-            ("count", df["count"]),
-            ("txs", None),
-            ("nanos", df["nanos"]),
-            ("sumsq", df["sumsq"]),
-        ]:
-            w = None if w is None else w.to_numpy(dtype=np.float64)
-            tot[name] = grow(tot[name], R) + np.bincount(r, weights=w, minlength=R)
-    R = len(rows.names)
-    N, nanos = tot["count"], tot["nanos"]
-    gas = np.array(rows.gas, dtype=np.float64)
+def analyze(path, k=0.0, parquet=None):
+    """Returns the breakdown of the file at path, CSV or Parquet: a dict of
+    the totals, a DataFrame of its rows and one of its transactions. A CSV
+    file is first converted to Parquet at parquet, by default its path with
+    the extension .parquet, unless that was made from it as it is."""
+    if not path.endswith(".parquet"):
+        parquet = parquet or os.path.splitext(path)[0] + ".parquet"
+    # What does not fit in memory spills next to the Parquet file.
+    tmp = tempfile.mkdtemp(prefix=".op_latency_duckdb_", dir=os.path.dirname(os.path.abspath(parquet or path)))
+    con = duckdb.connect(config={"temp_directory": tmp})
+    try:
+        if not path.endswith(".parquet"):
+            if not os.path.exists(parquet) or parquet_source(con, parquet) != source_stamp(path):
+                to_parquet(con, path, parquet)
+            path = parquet
+        return _analyze(con, path, k)
+    finally:
+        con.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _analyze(con, path, k):
+    # Every query below orders what it needs.
+    con.execute("SET preserve_insertion_order = false")
+    con.execute(
+        f"""CREATE VIEW lines AS
+        SELECT block, "index" AS idx, "row" AS name, gas AS file_gas, "count" AS n, nanos, sumsq, file_row_number AS rn
+        FROM read_parquet({sql_str(path)}, file_row_number = true)"""
+    )
+
+    # The rows' totals, in the order first seen.
+    rows = con.execute(
+        """SELECT name, file_gas, sum(n)::DOUBLE AS N, count(*) AS txs, sum(nanos) AS nanos, sum(sumsq) AS sumsq
+        FROM lines GROUP BY name, file_gas ORDER BY min(rn)"""
+    ).df()
+    names = rows["name"].tolist()
+    R = len(names)
+    N, nanos = rows["N"].to_numpy(), rows["nanos"].to_numpy()
+    gas_int = [0 if name in NO_GAS_ROWS else int(g) for name, g in zip(names, rows["file_gas"])]
+    gas = np.array(gas_int, dtype=np.float64)
     with np.errstate(invalid="ignore", divide="ignore"):
         mean = np.where(N > 0, nanos / N, 0.0)
-        var = np.where(N > 1, np.maximum(0.0, (tot["sumsq"] - mean * nanos) / (N - 1)), 0.0)
+        var = np.where(N > 1, np.maximum(0.0, (rows["sumsq"].to_numpy() - mean * nanos) / (N - 1)), 0.0)
     time = float(nanos.sum())
-    total_gas = int(sum(int(n) * g for n, g in zip(N, rows.gas)))
+    total_gas = sum(int(n) * g for n, g in zip(N, gas_int))
     if not k:
-        if total_gas == 0:
-            raise ValueError("no gas recorded")
-        k = time / total_gas
+        ok = (gas > 0) & (N > 0) & ~np.array([is_error_row(n) for n in names], dtype=bool)
+        k = weighted_median((mean / np.where(gas > 0, gas, 1))[ok], N[ok])
     delta = mean - k * gas
     terms = {t: np.zeros(R) for t in TERMS}
     terms["A"] = N * delta**2
     terms["B"] = np.maximum(N - 1, 0) * var
-    # Sum_i Sum_r V_ir^2, less B once the pass is done.
-    terms["D1"] = -terms["B"]
 
-    # Pass 2: the transactions.
-    out = {name: [] for name in ["block", "index", "t_ns", "gas", "e_ns", "d_ns", "v_ns"]}
-    sumsq, prev = 0.0, (-1, -1)
-    for df in lines():
-        r = rows.map(df)
-        tx, prev = tx_starts(df, prev)
-        T = int(tx[-1]) + 1
-        n = df["count"].to_numpy(dtype=np.float64)
-        line_net = df["nanos"].to_numpy(dtype=np.float64)
-        d = n * delta[r]
-        v = line_net - n * mean[r]
-        t_ns = np.bincount(tx, weights=line_net, minlength=T)
-        g = np.bincount(tx, weights=df["count"].to_numpy(dtype=np.float64) * gas[r], minlength=T)
-        D = np.bincount(tx, weights=d, minlength=T)
-        V = np.bincount(tx, weights=v, minlength=T)
-        E = t_ns - k * g
-        Dt, Vt = D[tx], V[tx]
-        for name, w in [
-            ("C1", (n * n - n) * delta[r] ** 2),
-            ("C2", d * (Dt - d)),
-            ("D1", v * v),
-            ("D2", v * (Vt - v)),
-            ("E1", 2 * d * v),
-            ("E2", d * (Vt - v) + v * (Dt - d)),
-        ]:
-            terms[name] += np.bincount(r, weights=w, minlength=R)
-        sumsq += float(np.dot(E, E))
-        first = np.flatnonzero(np.r_[True, tx[1:] != tx[:-1]])
-        out["block"].append(df["block"].to_numpy()[first])
-        out["index"].append(df["index"].to_numpy()[first])
-        for name, a in [("t_ns", t_ns), ("gas", g), ("e_ns", E), ("d_ns", D), ("v_ns", V)]:
-            out[name].append(a)
+    rs = pd.DataFrame(
+        {"rid": np.arange(R), "name": names, "file_gas": rows["file_gas"], "gas": np.array(gas_int, dtype=np.int64), "mean": mean, "delta": delta}
+    )
+    con.register("rs", rs)
+    con.execute("CREATE TEMP TABLE line_rows AS SELECT * FROM rs")
+    con.execute(
+        """CREATE VIEW dv AS
+        SELECT l.block, l.idx, l.rn, l.n, l.nanos, r.rid, r.gas, r.delta, l.n * r.delta AS d, l.nanos - l.n * r.mean AS v
+        FROM lines l JOIN line_rows r ON l.name = r.name AND l.file_gas = r.file_gas"""
+    )
 
-    txs_df = pd.DataFrame({name: np.concatenate(a) if a else np.zeros(0) for name, a in out.items()})
-    txs_df["gas"] = txs_df["gas"].round().astype(np.int64)
+    # The transactions, checked to be in order, each a run of lines with
+    # every row at most once. (A distinct count per transaction would keep
+    # every line in memory; a plain grouping can spill to disk.)
+    con.execute(
+        """CREATE TEMP TABLE tx AS
+        SELECT block, idx, sum(nanos) AS t_ns, sum(n * gas)::BIGINT AS gas, sum(d) AS d_ns, sum(v) AS v_ns,
+            min(rn) AS first, max(rn) AS last, count(*) AS lines
+        FROM dv GROUP BY block, idx"""
+    )
+    bad = con.execute(
+        """SELECT block, idx FROM (
+            SELECT *, lag(block) OVER w AS pb, lag(idx) OVER w AS pi FROM tx WINDOW w AS (ORDER BY first))
+        WHERE last - first + 1 <> lines OR block < pb OR (block = pb AND idx <= pi)
+        ORDER BY first LIMIT 1"""
+    ).fetchall()
+    bad = bad or con.execute(
+        "SELECT block, idx FROM lines GROUP BY block, idx, name, file_gas HAVING count(*) > 1 LIMIT 1"
+    ).fetchall()
+    if bad:
+        raise ValueError(f"transaction {bad[0][1]} of block {bad[0][0]} out of order or repeated")
+
+    # The rows' parts of the terms over transactions.
+    by_row = con.execute(
+        """SELECT rid,
+            sum((x.n * x.n - x.n)::DOUBLE * x.delta * x.delta) AS C1,
+            sum(d * (t.d_ns - d)) AS C2,
+            sum(v * v) AS D1,
+            sum(v * (t.v_ns - v)) AS D2,
+            sum(2 * d * v) AS E1,
+            sum(d * (t.v_ns - v) + v * (t.d_ns - d)) AS E2
+        FROM dv x JOIN tx t USING (block, idx) GROUP BY rid ORDER BY rid"""
+    ).df()
+    for t in ["C1", "C2", "D1", "D2", "E1", "E2"]:
+        terms[t][by_row["rid"].to_numpy()] = by_row[t].to_numpy()
+    # Sum_i Sum_r V_ir^2, less B.
+    terms["D1"] -= terms["B"]
+
+    txs_df = con.execute(
+        """SELECT block, idx AS "index", t_ns, gas, t_ns - ? * gas AS e_ns, d_ns, v_ns FROM tx ORDER BY block, idx""",
+        [k],
+    ).df()
+    E = txs_df["e_ns"].to_numpy()
     rows_df = pd.DataFrame(
         {
-            "name": rows.names,
-            "gas": rows.gas,
+            "name": names,
+            "gas": np.array(gas_int, dtype=np.int64),
             "count": N.astype(np.int64),
-            "txs": tot["txs"].astype(np.int64),
+            "txs": rows["txs"].to_numpy(dtype=np.int64),
             "mean_ns": mean,
             "delta_ns": delta,
             "variance_ns2": var,
@@ -284,10 +313,20 @@ def analyze(path, k=0.0, chunk_lines=5_000_000):
         "txs": len(txs_df),
         "time": time,
         "gas": total_gas,
-        "sumsq": sumsq,
+        "sumsq": float(np.dot(E, E)),
         **{t: float(terms[t].sum()) for t in TERMS},
     }
     return totals, rows_df, txs_df
+
+
+def weighted_median(values, weights):
+    """The median of values, each repeated its weight times: the smallest
+    value with at least half the total weight at or below it."""
+    if not len(values):
+        raise ValueError("no gas recorded")
+    order = np.argsort(values, kind="stable")
+    cum = np.cumsum(weights[order])
+    return float(values[order][np.searchsorted(cum, cum[-1] / 2)])
 
 
 def tail_share(values, fractions):
@@ -386,21 +425,35 @@ def report(out, totals, rows_df, txs_df, top):
     )
 
 
+def write_csv(df, path):
+    """Writes df to a CSV file at path, every float in as few digits as tell
+    it apart, on every core."""
+    con = duckdb.connect()
+    con.register("df", df)
+    con.execute(f"COPY df TO {sql_str(path)} (HEADER, DELIMITER ',')")
+    con.close()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("file")
-    p.add_argument("--k", type=float, default=0.0, help="nanoseconds per gas to measure misalignment against; 0 for the overall ratio of time to gas")
+    p.add_argument("file", help="the CSV file, or a Parquet file made from one")
+    p.add_argument(
+        "--k",
+        type=float,
+        default=0.0,
+        help="nanoseconds per gas to measure misalignment against; 0 for the median ns per gas of a sample, over rows that cost gas and are not errors, weighted by count",
+    )
     p.add_argument("--top", type=int, default=30, help="rows, and transactions, to list")
+    p.add_argument("--parquet", help="where to convert a CSV file to Parquet; by default its path with the extension .parquet")
     p.add_argument("--rows-csv", help="if set, write every row's statistics and its part of each term (ns²) to this CSV file")
     p.add_argument("--txs-csv", help="if set, write every transaction's misalignment to this CSV file")
-    p.add_argument("--chunk-lines", type=int, default=5_000_000, help="lines to read at a time")
     a = p.parse_args(argv)
-    totals, rows_df, txs_df = analyze(a.file, a.k, a.chunk_lines)
+    totals, rows_df, txs_df = analyze(a.file, a.k, a.parquet)
     report(sys.stdout, totals, rows_df, txs_df, a.top)
     if a.rows_csv:
-        rows_df.to_csv(a.rows_csv, index=False, float_format="%.17g")
+        write_csv(rows_df, a.rows_csv)
     if a.txs_csv:
-        txs_df.to_csv(a.txs_csv, index=False, float_format="%.17g")
+        write_csv(txs_df, a.txs_csv)
 
 
 if __name__ == "__main__":

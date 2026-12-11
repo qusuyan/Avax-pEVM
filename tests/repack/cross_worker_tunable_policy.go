@@ -196,15 +196,26 @@ type CrossWorkerTunableConfig struct {
 const DefaultStrandedGasTolerance uint64 = 500_000
 
 // DefaultBackfillDeferredRatio is the stranded-gap guard's
-// CrossWorkerTunableConfig.BackfillDeferredRatio when that is zero: 0.32 gas
+// CrossWorkerTunableConfig.BackfillDeferredRatio when that is zero: 0.91 gas
 // deferred for each gas on the clock.
 //
-// It is an estimate. The transactions of mainnet blocks 67,000,001-67,010,000
-// average 0.26 with only SSTORE gas deferred (a capture's txlog.csv:
-// sum(deferred_gas) / sum(sched_gas - deferred_gas)). Deferring LOG gas as
-// well adds about 17% to the deferred gas, going by per-opcode counts from a
-// mainnet replay, which makes it 0.32. Recompute it from the next capture.
-const DefaultBackfillDeferredRatio = 0.32
+// It is an estimate, from the per-instruction latency profile of 62.1 million
+// mainnet transactions (repacked blocks 67,000,001-67,031,873; the profile's
+// op-latency-breakdown-rows.csv: each row's count times its gas). Split the way
+// the deterministic executors split it, the gas the transactions pay puts
+// 1.97e12 on the execute tasks' clock and defers 1.80e12: intrinsic gas beyond
+// parallel.IntrinsicClockGas (60% of the deferred gas), SSTORE beyond three
+// SLOADs (31%), LOG beyond its clock gas (7%) and code deposits beyond 0.6%
+// (2%). Validate tasks' clock gas is left out, as transactions do not pay it.
+// Predicate gas, which the profile does not time, would add 0.01.
+//
+// The default was 0.32 while only SSTORE gas beyond one SLOAD and LOG gas were
+// deferred: a capture's transactions averaged 0.26 with SSTORE alone (its
+// txlog.csv: sum(deferred_gas) / sum(sched_gas - deferred_gas)), and LOG was
+// estimated to add 17%. The same rows put that rule at 0.25. They count gas
+// before refunds, so they put more gas on the clock than a capture does, and
+// a capture may well come out above 0.91. Recompute it from the next capture.
+const DefaultBackfillDeferredRatio = 0.91
 
 // backfillRatioClockGas is the clock gas that the configured ratio is turned
 // into an amount of deferred gas for (see deferredRatio).
@@ -331,11 +342,11 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	for k := range candidate.Metadata.ReadSet {
 		// R-vs-W (RAW): a reader depends on the latest writer of the key, whether
 		// that write was absolute or a commutative delta.
-		if v, ok := p.priorWriteV[k]; ok && v+2 > execFloor {
-			execFloor = v + 2
+		if v, ok := p.priorWriteV[k]; ok && afterValidation(v) > execFloor {
+			execFloor = afterValidation(v)
 		}
-		if v, ok := p.priorCommWriteV[k]; ok && v+2 > execFloor {
-			execFloor = v + 2
+		if v, ok := p.priorCommWriteV[k]; ok && afterValidation(v) > execFloor {
+			execFloor = afterValidation(v)
 		}
 		if d := p.priorWriteDepth[k]; d+1 > depth {
 			depth = d + 1
@@ -354,14 +365,14 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	// Non-commutative writes (W-vs-W / W-vs-R): conflict with prior writes of any
 	// kind and with prior reads.
 	for k := range candidate.Metadata.WriteSet {
-		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
-			validateFloor = v + 2
+		if v, ok := p.priorWriteV[k]; ok && afterValidation(v) > validateFloor {
+			validateFloor = afterValidation(v)
 		}
-		if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
-			validateFloor = v + 2
+		if v, ok := p.priorCommWriteV[k]; ok && afterValidation(v) > validateFloor {
+			validateFloor = afterValidation(v)
 		}
-		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
-			validateFloor = v + 2
+		if v, ok := p.priorReadV[k]; ok && afterValidation(v) > validateFloor {
+			validateFloor = afterValidation(v)
 		}
 	}
 	// Commutative balance-delta writes: conflict with prior absolute writes
@@ -369,15 +380,15 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	// commutative deltas to the same balance — those commute, so no WAW. This is
 	// what frees every tx from the spurious coinbase-reward WAW chain.
 	for k := range candidate.Metadata.CommWriteSet {
-		if v, ok := p.priorWriteV[k]; ok && v+2 > validateFloor {
-			validateFloor = v + 2
+		if v, ok := p.priorWriteV[k]; ok && afterValidation(v) > validateFloor {
+			validateFloor = afterValidation(v)
 		}
-		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
-			validateFloor = v + 2
+		if v, ok := p.priorReadV[k]; ok && afterValidation(v) > validateFloor {
+			validateFloor = afterValidation(v)
 		}
 		if p.config.FoldCommutative {
-			if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
-				validateFloor = v + 2
+			if v, ok := p.priorCommWriteV[k]; ok && afterValidation(v) > validateFloor {
+				validateFloor = afterValidation(v)
 			}
 		}
 	}

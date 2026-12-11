@@ -15,7 +15,7 @@ import (
 // blocks with the policy's emitted schedules, then verifies the prebuilt-schedule
 // deterministic executor runs them with receipts identical to the algorithmic
 // deterministic executor and with zero re-executions — the no-re-execution
-// contract the policy's 1-gas validation budget depends on.
+// contract the policy's fixed validation budget depends on.
 func TestConflictAwarePolicySchedulesRunOnPrebuiltExecutor(t *testing.T) {
 	c := newConflictAwareCase(
 		t,

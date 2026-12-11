@@ -243,7 +243,9 @@ func TestDetBlockSTMExecutorPoolStarvationBackstop(t *testing.T) {
 			block.applyWithRemaining = func(txIndex, attempt int, txState parallel.TxnState, remainingGas uint64) (uint64, error, bool) {
 				need := uint64(25_000)
 				if txIndex == 1 {
-					need = 28_500 // above tx1's pool of 70_000 - 42_001
+					// Above tx1's pool: the budget less tx0's execution
+					// pre-charge and commit bump, and tx1's own pre-charge.
+					need = block.blockGasLimit - (2*parallel.IntrinsicBaseClockGas + 1) + 500
 				}
 				if remainingGas < need {
 					return 0, starveFn(remainingGas, need), false

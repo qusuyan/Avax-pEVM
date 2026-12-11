@@ -48,8 +48,15 @@ func encodeUint64BigEndian(v uint64) []byte {
 
 // ScheduleEncodingVersion is the leading byte of every persisted schedule
 // payload, so future additive changes can ride on the same key space without
-// a database migration.
-const ScheduleEncodingVersion byte = 0x01
+// a database migration. Version 2 carries the schedule's ValidationGas;
+// payloads of version 1 (scheduleEncodingVersionSingleGasValidation) are still
+// read.
+const ScheduleEncodingVersion byte = 0x02
+
+// scheduleEncodingVersionSingleGasValidation is the version of payloads
+// written before schedules carried their ValidationGas, when every validate
+// task took 1 gas: the body is the RLP-encoded []txPlacementRLP alone.
+const scheduleEncodingVersionSingleGasValidation byte = 0x01
 
 // ScheduleWorkerIDLimit bounds the worker IDs that can appear in a persisted
 // schedule. The deterministic executor packs (gas, workerID) into a uint64
@@ -72,9 +79,16 @@ type txPlacementRLP struct {
 	Validate taskSlotRLP
 }
 
+// scheduleRLP is the RLP-encodable mirror of blockexecutor.Schedule: the body
+// of a payload of ScheduleEncodingVersion.
+type scheduleRLP struct {
+	ValidationGas uint64
+	Txs           []txPlacementRLP
+}
+
 // EncodeSchedule serializes a blockexecutor.Schedule to bytes suitable for
 // storage at ScheduleKey(height). The on-disk format is a leading version
-// byte (ScheduleEncodingVersion) followed by RLP-encoded []txPlacementRLP.
+// byte (ScheduleEncodingVersion) followed by RLP-encoded scheduleRLP.
 // Returns an error if any WorkerID is negative — the executor's TaskSlot
 // uses signed int, but no valid placement should have workerID < 0.
 func EncodeSchedule(schedule *blockexecutor.Schedule) ([]byte, error) {
@@ -91,7 +105,7 @@ func EncodeSchedule(schedule *blockexecutor.Schedule) ([]byte, error) {
 			Validate: taskSlotRLP{Gas: p.Validate.Gas, WorkerID: uint32(p.Validate.WorkerID)},
 		}
 	}
-	body, err := rlp.EncodeToBytes(encoded)
+	body, err := rlp.EncodeToBytes(scheduleRLP{ValidationGas: schedule.ValidationGas, Txs: encoded})
 	if err != nil {
 		return nil, err
 	}
@@ -104,20 +118,29 @@ func EncodeSchedule(schedule *blockexecutor.Schedule) ([]byte, error) {
 // DecodeSchedule reverses EncodeSchedule. It returns an error if the version
 // byte is unknown so future format changes can be detected by readers, and
 // rejects any WorkerID at or above ScheduleWorkerIDLimit since the executor
-// cannot pack such an ID into a worker position.
+// cannot pack such an ID into a worker position. A payload of version 1 was
+// laid out for validate tasks of 1 gas, which its schedule's ValidationGas
+// says.
 func DecodeSchedule(raw []byte) (*blockexecutor.Schedule, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("empty schedule payload")
 	}
-	if raw[0] != ScheduleEncodingVersion {
+	var encoded scheduleRLP
+	switch raw[0] {
+	case ScheduleEncodingVersion:
+		if err := rlp.DecodeBytes(raw[1:], &encoded); err != nil {
+			return nil, fmt.Errorf("decode schedule: %w", err)
+		}
+	case scheduleEncodingVersionSingleGasValidation:
+		if err := rlp.DecodeBytes(raw[1:], &encoded.Txs); err != nil {
+			return nil, fmt.Errorf("decode schedule: %w", err)
+		}
+		encoded.ValidationGas = 1
+	default:
 		return nil, fmt.Errorf("unsupported schedule encoding version 0x%02x", raw[0])
 	}
-	var encoded []txPlacementRLP
-	if err := rlp.DecodeBytes(raw[1:], &encoded); err != nil {
-		return nil, fmt.Errorf("decode schedule: %w", err)
-	}
-	txs := make([]blockexecutor.TxPlacement, len(encoded))
-	for i, p := range encoded {
+	txs := make([]blockexecutor.TxPlacement, len(encoded.Txs))
+	for i, p := range encoded.Txs {
 		if p.Execute.WorkerID >= ScheduleWorkerIDLimit || p.Validate.WorkerID >= ScheduleWorkerIDLimit {
 			return nil, fmt.Errorf("tx %d: worker ID exceeds packed-position limit %d: execute=%d validate=%d", i, ScheduleWorkerIDLimit, p.Execute.WorkerID, p.Validate.WorkerID)
 		}
@@ -126,5 +149,5 @@ func DecodeSchedule(raw []byte) (*blockexecutor.Schedule, error) {
 			Validate: blockexecutor.TaskSlot{Gas: p.Validate.Gas, WorkerID: int(p.Validate.WorkerID)},
 		}
 	}
-	return &blockexecutor.Schedule{Txs: txs}, nil
+	return &blockexecutor.Schedule{Txs: txs, ValidationGas: encoded.ValidationGas}, nil
 }

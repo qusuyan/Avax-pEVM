@@ -473,7 +473,13 @@ func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	}
 	st.gasRemaining -= gas
 	st.intrinsicGas = gas
-	st.evm.ConsumeTopLevelGas(gas - ethparams.TxGas) // the minimum intrinsic gas (ethparams.TxGas) has been charged upfront in `runtime_state.go`
+	if st.evm.SplitsGasCost() {
+		if err := st.consumeSplitIntrinsicGas(gas, rules, contractCreation); err != nil {
+			return nil, err
+		}
+	} else {
+		st.evm.ConsumeTopLevelGas(gas - ethparams.TxGas) // the minimum intrinsic gas (ethparams.TxGas) has been charged upfront in `runtime_state.go`
+	}
 
 	// Check clause 6
 	value, overflow := uint256.FromBig(msg.Value)

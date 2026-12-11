@@ -10,6 +10,11 @@ clock; they still replay (see
 [Prebuilt-schedule executor](#prebuilt-schedule-executor)) but have to be
 rebuilt to benefit.
 
+The same mechanism later took in `LOG0`-`LOG4`, code deposits and intrinsic
+gas (see [Other deferred gas](#other-deferred-gas)), and the prebuilt
+executor's validate tasks came to take more than 1 gas on the clock (see
+[Validate tasks](#validate-tasks)).
+
 Two items are left open: the least-gas worker is no longer the worker with
 the most budget, and the gas-weighted parallelism metrics are not on the
 deferring clock. See [TODO](#todo).
@@ -62,8 +67,9 @@ worker's budget without counting on its clock.
 
 ## Non-Goals
 
-- Changing how any opcode other than `SSTORE` is accounted. (`LOG0`-`LOG4`
-  were later split the same way; see [libevm mechanism](#libevm-mechanism).)
+- Changing how any opcode other than `SSTORE` is accounted. (`LOG0`-`LOG4`,
+  code deposits and intrinsic gas were later split the same way; see
+  [Other deferred gas](#other-deferred-gas).)
 - Changing consensus gas in any way.
 - Accounting for trie hashing or commit work on the worker clock.
 
@@ -72,32 +78,37 @@ worker's budget without counting on its clock.
 ### How an SSTORE is split
 
 Every `SSTORE` is charged in full to the executing contract, as before. The
-clock, however, advances only as it would for an `SLOAD` of the same slot:
+clock, however, advances only by three times what an `SLOAD` of the same slot
+costs, and never by more than the `SSTORE` charges:
 
-- **Cold slot** (EIP-2929: the transaction has not touched it yet): by what
-  the `SSTORE` is charged for the cold access, 2100 gas, which is the price
-  of a cold `SLOAD`. Pricing an `SSTORE` reads the slot, and reading a slot
-  for the first time is work done during execution.
-- **Warm slot**: by 100 gas, the price of a warm `SLOAD`
+- **Cold slot** (EIP-2929: the transaction has not touched it yet): by 6300
+  gas, three times the 2100 of a cold `SLOAD`. Pricing an `SSTORE` reads the
+  slot, and reading a slot for the first time is work done during execution.
+- **Warm slot**: by 300 gas, three times the 100 of a warm `SLOAD`
   (`WarmStorageReadCostEIP2929`).
 
-In neither case does the clock advance by more than the `SSTORE` charges.
 What remains of the price is *deferred*: it does not advance the clock.
 
 | `SSTORE` | Price | Clock | Deferred |
 | --- | --- | --- | --- |
-| cold slot, empty to non-zero | 22100 | 2100 | 20000 |
-| warm slot, empty to non-zero | 20000 | 100 | 19900 |
-| warm slot, non-zero to non-zero | 2900 | 100 | 2800 |
-| cold slot, value unchanged | 2200 | 2100 | 100 |
+| cold slot, empty to non-zero | 22100 | 6300 | 15800 |
+| cold slot, non-zero to non-zero | 5000 | 5000 | 0 |
+| cold slot, value unchanged | 2200 | 2200 | 0 |
+| warm slot, empty to non-zero | 20000 | 300 | 19700 |
+| warm slot, non-zero to non-zero | 2900 | 300 | 2600 |
 | warm slot, value unchanged | 100 | 100 | 0 |
 
 The clock and the deferred amount always add up to the full price.
 
-A cold `SSTORE` does not advance the clock by the cold access charge plus the
-warm amount. A cold `SLOAD` costs 2100 in place of the warm 100, not on top of
-it, and the `SSTORE` follows the same rule so that the two opcodes agree on
-what touching a slot costs in time.
+Why three: per-instruction latencies measured on a mainnet replay put an
+`SSTORE` at 1.8 to 3.6 times an `SLOAD` of the same slot (cold: 1.77, 2.24
+and 3.62 at the three cold prices; warm: 2.56, 3.10 and 3.22). On that replay
+an `SSTORE` that advanced the clock by one `SLOAD` price took about 13 ns per
+gas of clock, against about 4.8 for an `SLOAD`; at three it takes about 5.7.
+
+A cold `SSTORE` does not advance the clock by the cold amount plus the warm
+one. A cold `SLOAD` costs 2100 in place of the warm 100, not on top of it,
+and the `SSTORE` follows the same rule.
 
 ### libevm mechanism
 
@@ -105,7 +116,8 @@ The split is made in the interpreter and is opt-in per EVM, so that it
 cannot affect an executor that does not ask for it.
 
 - `EVM.SplitGasCost()` enables it for the EVM's lifetime. It takes no
-  amounts: for `SSTORE` both clock advances are the `SLOAD` prices above.
+  amounts: the clock gas of each split price is fixed in libevm
+  (`core/vm/clock_gas.libevm.go`).
 - `EVM.DeferredTopLevelGas()` returns the cumulative deferred gas. Like
   `TopLevelGasConsumed` it never decreases and survives `Reset`. Unlike it,
   it is only read by the goroutine that owns the EVM, between runs.
@@ -113,13 +125,23 @@ cannot affect an executor that does not ask for it.
   clock gas on the EVM (`reportClockGas`), the way the call gas functions
   report the gas they forward. The interpreter clears the report before every
   dynamic gas function, keeps a reported amount on the clock, and defers the
-  rest. The `SSTORE` gas function reports the `SLOAD` price, as it already
-  decides whether the slot is cold when it prices the opcode.
+  rest, never keeping more than the price on the clock. The `SSTORE` gas
+  function reports three times the `SLOAD` price, as it already decides
+  whether the slot is cold when it prices the opcode.
 - `LOG0`-`LOG4` report clock gas too: their memory expansion plus
   `57 + 3·topics + 1 per 32-byte word of data`, calibrated from per-opcode
   latencies measured on a mainnet replay (see `core/vm/clock_gas.libevm.go`
   in libevm). The rest of a `LOG`'s price, which pays for receipt data, is
   deferred like the rest of an `SSTORE`'s.
+- The code deposit that ends a successful `CREATE` or `CREATE2`, 200 gas per
+  byte of code, keeps 0.6% of its price on the clock, 1.2 gas per byte
+  rounded up (`codeDepositClockGas`), and defers the rest, which pays for
+  storing the code. Writing the code into the state object took about
+  0.04 ns per gas of the price on the replay.
+- `EVM.ConsumeSplitTopLevelGas(gas, clock)` splits gas that the caller of
+  the EVM charges outside the interpreter: `clock` of it advances the clock
+  and the rest is deferred. coreth charges intrinsic gas with it (next
+  section).
 
 Gas is deferred whenever an `SSTORE` is charged for, whether or not its write
 takes effect: it stays deferred if the frame later reverts, and an `SSTORE`
@@ -132,6 +154,38 @@ access list. It is deterministic and already computed. It is not the same as
 "not yet loaded from disk": a slot named in a transaction's access list is
 warm without having been read, and a cold slot may be served from the
 block-wide reader cache if another transaction loaded it.
+
+### Other deferred gas
+
+**Intrinsic gas.** Most of a transaction's intrinsic gas pays for work done
+outside its execution: gossiping and storing the transaction and its data,
+and verifying its predicates before the block executes. On the replay,
+outside of its instructions a transaction took about 20 µs to execute, one
+that runs code a few µs more, and the time grew by under 1 ns per gas of
+intrinsic gas above 21,000, where the deferring clock runs at about 4.5 ns
+per gas. Its clock gas (`parallel.IntrinsicClockGas`) is therefore:
+
+- 4,500 for every transaction (`IntrinsicBaseClockGas`),
+- 1,000 more if it runs code, at the address it calls or as the init code of
+  a contract it creates (`IntrinsicCodeClockGas`); a call to a precompile
+  runs none,
+- all of the gas for the accounts and slots of its access list, which pays
+  for reads of state during the execution, and
+- 15% of the rest above 21,000, which pays for data and for creating a
+  contract, except for predicate gas, which is deferred in full,
+
+and never more than the intrinsic gas. The rest is deferred. A plain
+transfer keeps 4,500 of its 21,000 on the clock, a call without data 5,500.
+
+The executor charges the 4,500 on the worker's clock as an execution starts,
+before the EVM runs, where it charged 21,000 before. coreth's state
+transition charges the rest of the clock gas once it knows the intrinsic gas
+and whether the transaction runs code, and defers the rest
+(`StateTransition.consumeSplitIntrinsicGas`). Whether a call runs code is
+decided by the reads the call makes itself: whether the address exists and,
+if so, its code. Consensus intrinsic gas is unchanged. An EVM that does not
+split gas cost is charged 21,000 up front and the rest on the clock, as
+before.
 
 ### Charging deferred gas to the worker
 
@@ -266,6 +320,32 @@ executor's admission more lenient than the policy's own accounting. Once no
 old-clock schedules need replaying, absorption can be removed and the
 executor's accounting for this executor becomes the plain rule above.
 
+### Validate tasks
+
+A validate task used to advance its worker's clock by 1 gas, the bump after
+`commitTx`. Validating a transaction's reads and committing its writes took
+about 10.6 µs on average on the replay, over 2,000 gas at the deferring
+clock's pace. The prebuilt executor therefore charges each validate task
+`Schedule.ValidationGas`: all but the last gas as the task starts, before it
+validates, and the last gas with the bump after the commit. The
+transaction's writes become visible to tasks that start at the validate
+task's start plus `ValidationGas`, on any worker. Schedules from
+`tests/repack` are laid out for `blockexecutor.ValidationClockGas`, 700, and
+say so; a schedule that leaves `ValidationGas` zero, as those laid out
+before did, runs with 1.
+
+700 and not 2,000: a block's validate tasks run one after another, so their
+clock gas adds up along the block. At the full price the chain of them
+outgrows a full block's span on any one worker, and the commits that
+dependent transactions wait for fall behind. Simulating the executor on
+replayed mainnet blocks, a full block took least time at about 700 per
+validate task. The algorithmic deterministic executors place validate tasks
+themselves and still charge 1 gas.
+
+Schedules are stored with their `ValidationGas` (schedule encoding version
+2, `tests/reexecute/schedule.go`). Payloads of version 1 decode as laid out
+for 1-gas validate tasks.
+
 ### Block building
 
 The packing policies that emit a schedule (`CrossWorkerTunablePolicy` and
@@ -275,7 +355,7 @@ the executor does. The gas limit itself is the policy's own: the per-worker
 gas limit it is configured with, where the executor gives each worker the
 whole header gas limit (see [Known Limitations](#known-limitations)).
 
-**Metadata.** The builder's EVM defers `SSTORE` and `LOG` gas as a worker EVM does, so
+**Metadata.** The builder's EVM defers gas as a worker EVM does, so
 observing a candidate also measures how much of its gas is deferred:
 
 - `TxMetadata.GasUsed` is unchanged: receipt gas plus worst-case call stipend
@@ -284,17 +364,19 @@ observing a candidate also measures how much of its gas is deferred:
 - `TxMetadata.DeferredGas` is the part of `GasUsed` that is deferred.
 - `TxMetadata.ClockGas` is the rest: how far the execution task advances its
   worker's clock. It is never zero: an execution always advances the clock,
-  by the intrinsic gas at least, and the policies place execution tasks as
-  non-empty intervals. Metadata that claims all of a transaction's gas is
-  deferred is read as leaving one gas on the clock.
+  by the clock gas of its intrinsic gas at least, and the policies place
+  execution tasks as non-empty intervals. Metadata that claims all of a
+  transaction's gas is deferred is read as leaving one gas on the clock.
 
 The capture stream records `DeferredGas`, so offline replays lay blocks out
 the same way. Captures made before this change decode with zero deferred gas
-and replay as before. Captures made after `SSTORE` gas was deferred but before
-`LOG` gas was carry `SSTORE`-only `DeferredGas`; the stream does not record
-which opcodes deferred, so they replay with that, and the stranded-gap guard's
-default ratio (0.32) assumes more deferral than they contain. Pass
-`BackfillDeferredRatio` 0.26 when replaying them, or recapture.
+and replay as before. Other captures carry the `DeferredGas` of the rules
+they were made under; the stream does not record which gas deferred, so they
+replay with that. The stranded-gap guard's default ratio (0.91) assumes the
+current rules, and captures made before intrinsic gas and code deposits were
+deferred contain far less deferral. Pass `BackfillDeferredRatio` 0.32 when
+replaying those made with `SSTORE` and `LOG` gas deferred, 0.26 for those
+made with `SSTORE` gas alone, or recapture.
 
 **Placement.** A transaction's gas is split in two for placement: its
 *clock gas*, which an execution task takes up on its worker's clock, and its
@@ -335,8 +417,12 @@ of the block it is placed in. The tasks already placed in such a block are
 held to the widened limit; each new candidate is still placed against its
 own.
 
-Validation tasks defer nothing and reserve nothing; they only have to stay
-below the worker's limit less the gas deferred on it.
+Validation tasks defer nothing and reserve nothing; each takes
+`ValidationClockGas` on its worker's clock, and they only have to stay below
+the worker's limit less the gas deferred on it. A task that depends on a
+transaction starts past the end of its validate task (`afterValidation`),
+and no two validate tasks overlap where Rule 3 would fail
+(`resolveValCollisions`).
 
 **Stranded gaps.** Rule 3 ties a gap on a worker's clock to what is above
 it: a gap can be backfilled only while every execution task above it has room
@@ -365,17 +451,20 @@ where the idle gas is the clock gas below the worker's last task that no task
 takes up, and `clock gas / deferred gas` is the inverse of
 `BackfillDeferredRatio`: how much gas the transactions that would backfill a
 gap are taken to defer for each gas they put on the clock. The slack pays for
-that much gap. The ratio is configured, 0.32 unless set: the transactions
-of mainnet blocks 67,000,001-67,010,000 average 0.26 with only `SSTORE` gas
-deferred, and deferring `LOG` gas as well is estimated to raise that to 0.32
-(to be recomputed from the next capture). It is a property of the workload
-and not read off the block. A placement is declined
-if it raises the estimate by more than `StrandedGasTolerance`, 500,000 gas
-unless configured. The search then tries the next position up on the same
-worker. A candidate left without a placement is deferred to a later block, as
-one that fits nowhere is, and the block stays open. With the guard on,
-`ExecLazyOpen` also breaks ties among lanes that offer the same start by the
-smallest gap the placement opens. `AllowStranding` turns both off.
+that much gap. The ratio is configured, 0.91 unless set: split by the
+current rules, the gas of the 62.1 million mainnet transactions of a
+per-instruction latency profile (repacked blocks 67,000,001-67,031,873)
+puts 1.97e12 on the execute tasks' clock and defers 1.80e12. It is to be
+recomputed from the next capture, which counts gas after refunds and may come
+out higher; the same profile puts the earlier rules at 0.25, where a capture
+gave 0.32. It is a property of the workload and not read off the block. A
+placement is declined if it raises the estimate by more than
+`StrandedGasTolerance`, 500,000 gas unless configured. The search then tries
+the next position up on the same worker. A candidate left without a placement
+is deferred to a later block, as one that fits nowhere is, and the block stays
+open. With the guard on, `ExecLazyOpen` also breaks ties among lanes that
+offer the same start by the smallest gap the placement opens.
+`AllowStranding` turns both off.
 
 The slack is the room that rule 3 leaves, not the room at the top of the
 worker. Rule 3 holds each task's whole gas limit, and where gas limits are
@@ -392,7 +481,8 @@ for every cross-worker configuration. `ConflictAwarePolicy` appends to its
 queues and opens no gaps.
 
 What it buys and what it costs, from offline replays with `cw_lazyopen75` and
-20M gas per worker:
+20M gas per worker, before intrinsic gas and code deposits were deferred and
+with the ratio at 0.32:
 
 | | Guard off | Guard on |
 | --- | --- | --- |
@@ -445,7 +535,8 @@ comparable across this change.
 
 ## Invariants
 
-- For every `SSTORE`, clock advance plus deferred gas equals its price.
+- For every split price (`SSTORE`, `LOG`, code deposit, intrinsic gas), clock
+  advance plus deferred gas equals the price.
 - With the alignment knob off, a worker's clock plus its deferred gas is
   what its clock alone would have been without deferral.
 - Deferred gas is charged exactly once per execution attempt, to the worker
@@ -464,7 +555,10 @@ unaffected with the alignment knob on and off; pre-Berlin forks (Istanbul and
 Petersburg) splitting at the warm read price. `LOG0`-`LOG4`
 (`core/vm/deferred_log_gas.libevm_test.go`): the split across topic counts
 and payload sizes, memory already expanded, static calls, out-of-gas, and
-`SSTORE`s and `LOG`s in one frame.
+`SSTORE`s and `LOG`s in one frame. Code deposits
+(`core/vm/deferred_code_deposit_gas.libevm_test.go`): the deposit's clock gas,
+the split across code sizes, a deposit the contract cannot afford, and
+`ConsumeSplitTopLevelGas`.
 
 Block building (`tests/repack/deferred_gas_test.go`): the gap search's
 four rules; a randomized check, over all policy configurations and
@@ -481,11 +575,20 @@ on, with the tolerance one gas either side and under several ratios; the
 guard declining in a block that defers nothing; and, with the guard as strict
 as it goes, every configuration still emitting valid blocks and packing every
 transaction.
-`tests/microbench` checks on real contract transactions that deferred gas is
-measured for storage writes and not for reads, that the clock gas a
+Validate tasks of more than 1 gas (`tests/repack/schedule_common_test.go`):
+`resolveValCollisions` at widths from 1 to 700 against the pairwise Rule 3
+check, and unchanged at 1 gas; the floor for dependent tasks; and a block laid
+out at 700. Most of that package's tests lay blocks out by hand for 1-gas
+validate tasks and run at that width (`TestMain`). Schedule encoding
+(`tests/reexecute/schedule_test.go`): `ValidationGas` round trip, and
+version 1 payloads.
+`tests/microbench` checks on real contract transactions that a read defers
+exactly its intrinsic gas's share and a storage write can defer more, that
+the clock gas a
 transaction is placed with is exactly how far a deterministic executor's
-worker clock advances when it runs it, and that the schedules replay on the
-prebuilt executor without re-execution.
+worker clock advances when it runs it, and that the schedules, laid out for
+700-gas validate tasks, replay on the prebuilt executor without
+re-execution.
 
 What these do not cover is the executor refusing a block that the policy
 considers within its gas limit: every replay runs with a header gas limit
@@ -500,26 +603,34 @@ defers only `LOG` gas; identical receipts across
 all executor types, with deferral only in the deterministic ones; the charge
 surviving re-execution; the budget being enforced at the start of an
 execution and not rechecked at commit; the shared pool still checking at
-commit; and the prebuilt executor's absorption for idle spans that are
-exact, longer, shorter and carried over, and after a re-execution.
+commit; the prebuilt executor's absorption for idle spans that are
+exact, longer, shorter and carried over, and after a re-execution; and its
+validate tasks advancing the clock by `ValidationGas`, publishing their
+writes at their end and not a gas earlier, refusing a schedule that places a
+task inside one, and running a `ValidationGas` of zero as 1.
 
 ## Known Limitations
 
-- **Per-worker admission is stricter than the block rule by 21,000 gas.**
-  `executeTx` advances the worker's clock by the minimum intrinsic gas
-  before it samples the worker's remaining gas, and the transaction's gas
-  limit, which includes that intrinsic gas, must then still fit. In the
-  example above `deterministic` with one worker now needs 207,220 where
-  `sequential` needs 186,218: the 21,000, and 2 gas by which the worker's
-  clock is bumped after earlier tasks. This predates this design.
+- **Per-worker admission is stricter than the block rule by the execution
+  pre-charge.** `executeTx` advances the worker's clock by it before it
+  samples the worker's remaining gas, and the transaction's gas limit, which
+  includes it, must then still fit. The pre-charge is 4,500 gas on an EVM
+  that splits gas cost and 21,000 otherwise. In the example above
+  `deterministic` with one worker now needs 190,720 where `sequential` needs
+  186,218: the 4,500, and 2 gas by which the worker's clock is bumped after
+  earlier tasks (207,220 with the 21,000). This predates this design.
 - **Cold is the access-list notion**, as described above. It over-counts a
   slot that is cold for gas but already in the block-wide reader cache, and
   under-counts a slot that a transaction's access list pre-warmed.
-- **Only `SSTORE` and `LOG0`-`LOG4` are split.** `CREATE`, `CREATE2` and
-  `SELFDESTRUCT` also price later trie work and still advance the clock in
-  full.
+- **Only `SSTORE`, `LOG0`-`LOG4`, code deposits and intrinsic gas are
+  split.** `CREATE`, `CREATE2` and `SELFDESTRUCT` also price later trie work
+  and still advance the clock in full.
+- **The splits are calibrated on one replay.** The multiples, percentages
+  and flat amounts come from the latencies of one mainnet range on one
+  machine, and every transaction's validate task takes the same 700 gas
+  whatever it read and wrote.
 - **The packing policies do not reserve the execution pre-charge.** Rule 1
-  of their placement is the executor's check without the 21,000 gas of the
+  of their placement is the executor's check without the 4,500 gas of the
   limitation above. The executor's per-worker budget is the whole header gas
   limit, which comes from the chain's rules and is far above a worker's share
   of a block, so this does not bind in practice. It also predates this

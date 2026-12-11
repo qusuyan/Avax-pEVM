@@ -50,7 +50,29 @@ type TxPlacement struct {
 // / wrong-count / unknown-kind cases are impossible by construction.
 type Schedule struct {
 	Txs []TxPlacement
+	// ValidationGas is how far each validate task advances its worker's
+	// clock: the gas the schedule leaves it before whatever it places next on
+	// the worker, and before the next validate task. The executor charges all
+	// but the last gas of it as the task starts, before validating, and the
+	// last gas once the transaction's writes are committed, so that the writes
+	// become visible at the task's start plus ValidationGas. Zero is taken as
+	// 1, for schedules laid out before validate tasks were charged more than
+	// the last gas; a schedule laid out for ValidationClockGas says so here.
+	ValidationGas uint64
 }
+
+// ValidationClockGas is the ValidationGas that schedules are laid out with:
+// how far a validate task advances its worker's clock.
+//
+// Validating a transaction's reads and committing its writes took about 10.6µs
+// on average when replaying mainnet blocks, over 2,000 gas at the pace of a
+// clock that defers gas (see executorCore.splitGasCost). But a block's
+// validate tasks run one after another, so their clock gas adds up along the
+// block: at that price the chain of them is longer than a full block's span on
+// any one worker, and the commits that the block's dependent transactions wait
+// for fall behind. Simulating this executor on replayed mainnet blocks, a full
+// block took least time at about 700 gas per validate task.
+const ValidationClockGas uint64 = 700
 
 // scheduledTask is the internal per-worker queue entry. WorkerID is implicit
 // in the queue index, so it is not stored here.
@@ -131,10 +153,13 @@ type PrebuiltScheduleExecutor struct {
 	txExecData   []slotData
 	workerQueues [][]scheduledTask
 
-	// unabsorbedDeferredGas[w] is the SSTORE and LOG gas that worker w's executions
-	// deferred and that no idle span of its schedule has absorbed yet; see
+	// unabsorbedDeferredGas[w] is the gas that worker w's executions deferred
+	// and that no idle span of its schedule has absorbed yet; see
 	// absorbDeferredGas. Each entry is only touched by its own worker.
 	unabsorbedDeferredGas []uint64
+
+	// validationGas is the schedule's ValidationGas, at least 1.
+	validationGas uint64
 }
 
 func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Schedule) (*PrebuiltScheduleExecutor, error) {
@@ -164,6 +189,7 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 		txExecData:            make([]slotData, core.txCount()),
 		workerQueues:          queues,
 		unabsorbedDeferredGas: make([]uint64, workers),
+		validationGas:         max(schedule.ValidationGas, 1),
 	}, nil
 }
 
@@ -432,7 +458,7 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 //     difference. The advance is a scheduler-clock adjustment (not a
 //     consensus charge), in the same spirit as the algorithmic executor's
 //     existing AddTopLevelGas boundary bumps. The idle span it skips absorbs
-//     the worker's deferred SSTORE and LOG gas; see absorbDeferredGas.
+//     the worker's deferred gas; see absorbDeferredGas.
 //   - task.Gas < current: the worker's previous task already consumed more
 //     gas than the schedule predicted (for instance, a validation triggered
 //     re-execution). The worker has already published commit/exec boundaries
@@ -471,16 +497,17 @@ func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task sc
 }
 
 // absorbDeferredGas lets an idle span of the worker's schedule, idleGas long,
-// that the worker is about to skip stand in for SSTORE and LOG gas that the
-// worker's executions deferred.
+// that the worker is about to skip stand in for gas that the worker's
+// executions deferred.
 //
 // An execution's deferred gas lowers the worker's gas limit (see
 // perWorkerGasAdmission), and skipping an idle span advances the worker's
 // clock, which counts against that limit as well. Charging both would count
 // the same gas twice whenever the idle span exists only because the schedule
 // reserved room for the gas that was then deferred. That is the case for
-// every schedule laid out with gas that counts SSTORE or LOG in full (as
-// schedules laid out before LOG gas was deferred count LOG): it places the
+// every schedule laid out with gas that counts in full what is now deferred (as
+// schedules laid out before LOG gas was deferred count LOG, and those laid out
+// before intrinsic gas was deferred count all of it): it places the
 // next task on a worker after all of the gas the previous one consumes, so
 // the worker reaches that task's start short by at least what it deferred. The
 // span is therefore refunded up to the worker's unabsorbed deferred gas. For
@@ -730,6 +757,18 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	data := e.txExecData[txIndex].data.Load()
 	if data == nil {
 		return &TxIndexedError{Index: txIndex, Err: fmt.Errorf("tx %d ready without execution data", txIndex)}
+	}
+	// Charge the task's validation gas up front, all but the gas that commitTx
+	// charges once the writes are committed, so that the commit version, and
+	// with it the writes' visibility, lands at the task's start plus
+	// validationGas (see Schedule.ValidationGas).
+	if upFront := e.validationGas - 1; upFront > 0 {
+		if err := e.core.AddTopLevelGas(workerID, upFront); err != nil {
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		if workerGas, err = e.core.workerGasConsumed(workerID); err != nil {
+			return &TxIndexedError{Index: txIndex, Err: err}
+		}
 	}
 	validateVersion := commitVersionForWorkerGas(workerGas, txIndex)
 	validateStart := time.Now()

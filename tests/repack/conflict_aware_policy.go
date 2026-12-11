@@ -29,9 +29,9 @@ import (
 //     execution-completion position).
 //
 // The only cross-worker adjustment is resolveValCollisions: when an emitted V
-// would share a gas slot with another worker's V (or sit one gas away with an
-// inverted worker ID), the executor's Rule 3 commit-completion check would fail,
-// so V is bumped to the next safe slot. This is required for *any* valid
+// would overlap another worker's V (or start where it ends, with an inverted
+// worker ID), the executor's Rule 3 commit-completion check would fail, so V
+// is bumped to the next safe slot. This is required for *any* valid
 // multi-worker schedule and is independent of the placement strategy.
 type ConflictAwarePolicy struct {
 	constraints Constraints
@@ -189,7 +189,8 @@ func (p *ConflictAwarePolicy) PushCandidate(candidate Candidate) (PushResult, er
 	}
 	p.insertPlaced(packed)
 	// Advance the watermark past V plus a 1-gas gap, so a conflicting successor
-	// appended here starts at V.startGas + 2 and clears this tx's commit version.
+	// appended here starts at afterValidation(V.startGas) and clears this tx's
+	// commit version.
 	q.gasUsed = vEnd + 1
 	q.deferredGas += deferredGas
 	q.writeSet.AddAll(candidate.Metadata.WriteSet)

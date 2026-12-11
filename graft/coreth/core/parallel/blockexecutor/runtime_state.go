@@ -35,12 +35,13 @@ type txExecutionData struct {
 	// commitTx can refund the inflation into perWorkerGasAdmission once
 	// the receipt has been built.
 	stipendCount uint64
-	// deferredGas is the SSTORE and LOG gas this execution consumed without advancing
-	// the worker EVM's TopLevelGasConsumed. executeTx has already charged it to
-	// the gas admission; it is recorded here for executors that need to know
-	// how much of a worker's budget an execution used beyond its clock (the
-	// prebuilt-schedule executor does). Always zero unless the executor defers
-	// SSTORE and LOG gas (see executorCore.splitGasCost).
+	// deferredGas is the gas this execution consumed without advancing the
+	// worker EVM's TopLevelGasConsumed: part of its intrinsic gas and of the
+	// gas of its SSTOREs, LOGs and code deposits. executeTx has already charged
+	// it to the gas admission; it is recorded here for executors that need to
+	// know how much of a worker's budget an execution used beyond its clock
+	// (the prebuilt-schedule executor does). Always zero unless the executor
+	// splits gas cost (see executorCore.splitGasCost).
 	deferredGas uint64
 }
 
@@ -355,17 +356,24 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
-	if vm.AlignSchedulerGasWithExecutionTime {
-		evm.ConsumeTopLevelGas(2500)
-	} else {
-		// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
-		// (plus, in executors that defer SSTORE gas, the gas the execution
-		// deferred) matches the receipt's gasUsed; the remaining (gas - TxGas)
-		// is added in state_transition.go once the full intrinsic cost is known.
-		evm.ConsumeTopLevelGas(ethparams.TxGas)
-	}
 	if err != nil {
 		return nil, err
+	}
+	switch {
+	case evm.SplitsGasCost():
+		// Pre-charge the clock gas that every transaction's intrinsic gas has.
+		// state_transition.go charges the rest of its clock gas, and defers the
+		// rest of the intrinsic gas, once the full intrinsic cost is known (see
+		// parallel.IntrinsicClockGas), so that the per-tx scheduler delta plus
+		// the gas the execution deferred matches the receipt's gasUsed.
+		evm.ConsumeTopLevelGas(parallel.IntrinsicBaseClockGas)
+	case vm.AlignSchedulerGasWithExecutionTime:
+		evm.ConsumeTopLevelGas(2500)
+	default:
+		// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
+		// matches the receipt's gasUsed; the remaining (gas - TxGas) is added
+		// in state_transition.go once the full intrinsic cost is known.
+		evm.ConsumeTopLevelGas(ethparams.TxGas)
 	}
 	tx := c.txs[txIndex]
 	txState := c.acquireTxnState()
@@ -480,27 +488,33 @@ func (c *executorCore) initWorkerEVMs() error {
 	return nil
 }
 
-// splitGasCost opts every worker EVM into splitting the gas cost of SSTORE and
-// LOG0-LOG4 between clock gas and deferred gas (see vm.EVM.SplitGasCost).
-// Consensus gas is unaffected.
+// splitGasCost opts every worker EVM into splitting the gas cost of SSTORE,
+// LOG0-LOG4, code deposits and transactions' intrinsic gas between clock gas
+// and deferred gas (see vm.EVM.SplitGasCost). Consensus gas is unaffected.
 //
 // The executors that call this schedule by the worker gas clock, so the clock
 // should track the time a worker spends executing. The consensus prices of
-// SSTORE and LOG do not. Executing an SSTORE is an in-memory write that takes
-// about as long as a storage read, while most of its gas pays for trie work
+// these do not. Executing an SSTORE is an in-memory write that takes a few
+// times as long as a storage read, while most of its gas pays for trie work
 // done after the block has executed; with the split an SSTORE advances the
-// worker's clock as an SLOAD of the same slot would: by the price of a warm
-// read for a slot the transaction has already touched, and by the price of a
-// cold one for a slot it has not, which the SSTORE has to read from state.
-// Executing a LOG builds an in-memory log record, while most of its gas pays
-// for topics and data kept in receipts; it advances the clock by its memory
-// expansion plus a calibrated estimate of that build. executeTx charges the
-// rest of either opcode's price against the worker's budget when the execution
-// ends, through gasAdmission.DeferGas.
+// worker's clock as three SLOADs of the same slot would, or by its price if
+// that is less: by three times the price of a warm read for a slot the
+// transaction has already touched, and of a cold one for a slot it has not,
+// which the SSTORE has to read from state. Executing a LOG builds an
+// in-memory log record, while most of its gas pays for topics and data kept in
+// receipts; it advances the clock by its memory expansion plus a calibrated
+// estimate of that build. Depositing a created contract's code hands it to the
+// state, while most of its gas pays for writing it to the database; it
+// advances the clock by 0.6% of its price. Of a transaction's intrinsic gas,
+// which mostly pays for handling the transaction outside the block's
+// execution, executeTx and the state transition charge the clock with
+// parallel.IntrinsicClockGas. executeTx charges the rest of each price
+// against the worker's budget when the execution ends, through
+// gasAdmission.DeferGas.
 //
 // Only executors that schedule by the worker gas clock call this, right after
 // constructing the core and before any worker runs. For every other executor
-// the worker EVMs keep counting SSTORE and LOG gas in full and never defer any.
+// the worker EVMs keep counting all of it in full and never defer any.
 func (c *executorCore) splitGasCost() {
 	for _, evm := range c.evmByWorker {
 		if evm != nil {

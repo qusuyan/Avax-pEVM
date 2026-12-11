@@ -59,10 +59,23 @@ var (
 
 const (
 	sstoreTestTxGasLimit = uint64(100_000)
-	// What a worker must have left to start executing a transaction: room for
-	// the transaction's whole gas limit, after the execution pre-charge that
-	// executeTx puts on the worker's clock first.
-	sstoreTestAdmissionGas = ethparams.TxGas + sstoreTestTxGasLimit
+	// What a worker must have left to start executing a transaction, in the
+	// executors that split gas cost: room for the transaction's whole gas
+	// limit, after the execution pre-charge that executeTx puts on the
+	// worker's clock first.
+	sstoreTestAdmissionGas = parallel.IntrinsicBaseClockGas + sstoreTestTxGasLimit
+
+	// How a transaction's intrinsic gas, which is ethparams.TxGas for every
+	// transaction here, splits when gas cost is split. Every transaction here
+	// calls a contract, and so runs code (see parallel.IntrinsicClockGas).
+	sstoreTestIntrinsicClockGas    = parallel.IntrinsicBaseClockGas + parallel.IntrinsicCodeClockGas
+	sstoreTestIntrinsicDeferredGas = ethparams.TxGas - sstoreTestIntrinsicClockGas
+
+	// How far an SSTORE advances the clock when gas cost is split, unless its
+	// price is less: as far as three SLOADs of its slot would, cold or warm as
+	// the slot is.
+	sstoreTestColdSStoreClockGas = 3 * ethparams.ColdSloadCostEIP2929
+	sstoreTestWarmSStoreClockGas = 3 * ethparams.WarmStorageReadCostEIP2929
 
 	// Costs of one transaction to sstoreTestSetContract. Each cheap opcode costs
 	// 3 gas. Setting a cold, empty slot costs 22100: 2100 for accessing it and
@@ -71,31 +84,32 @@ const (
 	sstoreTestSetSStoreGas = ethparams.ColdSloadCostEIP2929 + ethparams.SstoreSetGasEIP2200
 	// What the transaction costs its sender, and so what its receipt reports.
 	sstoreTestSetGasUsed = ethparams.TxGas + sstoreTestSetOpcodeGas + sstoreTestSetSStoreGas
-	// How that splits under deferred SSTORE gas accounting: the slot is cold,
-	// so the SSTORE advances the clock by its cold access charge, as a cold
-	// SLOAD would, and the rest of its price is deferred.
-	sstoreTestSetClockGas    = ethparams.TxGas + sstoreTestSetOpcodeGas + ethparams.ColdSloadCostEIP2929
-	sstoreTestSetDeferredGas = sstoreTestSetSStoreGas - ethparams.ColdSloadCostEIP2929
+	// How that splits when gas cost is split: the slot is cold, so the SSTORE
+	// advances the clock by three cold SLOADs, and the rest of its price is
+	// deferred, as is most of the intrinsic gas.
+	sstoreTestSetSStoreDeferredGas = sstoreTestSetSStoreGas - sstoreTestColdSStoreClockGas
+	sstoreTestSetClockGas          = sstoreTestIntrinsicClockGas + sstoreTestSetOpcodeGas + sstoreTestColdSStoreClockGas
+	sstoreTestSetDeferredGas       = sstoreTestIntrinsicDeferredGas + sstoreTestSetSStoreDeferredGas
 
 	// The same for one transaction to sstoreTestDoubleSetContract, which has
 	// seven cheap opcodes and two such SSTOREs.
 	sstoreTestDoubleSetGasUsed     = ethparams.TxGas + 7*3 + 2*sstoreTestSetSStoreGas
-	sstoreTestDoubleSetClockGas    = ethparams.TxGas + 7*3 + 2*ethparams.ColdSloadCostEIP2929
-	sstoreTestDoubleSetDeferredGas = 2 * sstoreTestSetDeferredGas
+	sstoreTestDoubleSetClockGas    = sstoreTestIntrinsicClockGas + 7*3 + 2*sstoreTestColdSStoreClockGas
+	sstoreTestDoubleSetDeferredGas = sstoreTestIntrinsicDeferredGas + 2*sstoreTestSetSStoreDeferredGas
 
 	// Costs of a transaction to sstoreTestCounterContract: four cheap opcodes, a
 	// cold SLOAD, and an SSTORE to the slot that the SLOAD made warm. An
 	// execution that reads the counter as 0 sets an empty slot; one that reads
 	// anything else overwrites a non-zero value, which is cheaper. Either
-	// SSTORE advances the clock by the price of a warm read and defers the rest.
+	// SSTORE advances the clock by three warm reads and defers the rest.
 	sstoreTestCounterOpcodeGas   = uint64(4*3) + ethparams.ColdSloadCostEIP2929
 	sstoreTestCounterFirstSStore = ethparams.SstoreSetGasEIP2200
 	sstoreTestCounterLaterSStore = ethparams.SstoreResetGasEIP2200 - ethparams.ColdSloadCostEIP2929
 
 	sstoreTestCounterFirstGasUsed     = ethparams.TxGas + sstoreTestCounterOpcodeGas + sstoreTestCounterFirstSStore
 	sstoreTestCounterLaterGasUsed     = ethparams.TxGas + sstoreTestCounterOpcodeGas + sstoreTestCounterLaterSStore
-	sstoreTestCounterFirstDeferredGas = sstoreTestCounterFirstSStore - ethparams.WarmStorageReadCostEIP2929
-	sstoreTestCounterLaterDeferredGas = sstoreTestCounterLaterSStore - ethparams.WarmStorageReadCostEIP2929
+	sstoreTestCounterFirstDeferredGas = sstoreTestIntrinsicDeferredGas + sstoreTestCounterFirstSStore - sstoreTestWarmSStoreClockGas
+	sstoreTestCounterLaterDeferredGas = sstoreTestIntrinsicDeferredGas + sstoreTestCounterLaterSStore - sstoreTestWarmSStoreClockGas
 
 	// Costs of a transaction to logTestContract: three PUSH1s and a LOG1 of one
 	// word, which expands memory by that word (3 gas).
@@ -106,11 +120,25 @@ const (
 	// libevm's calibrated clock gas for building a log (57 per LOG, 3 per topic,
 	// 1 per 32-byte word of data) stay on the clock, and the rest is deferred.
 	logTestLogClockGas = logTestMemoryGas + 57 + 3 + 1
-	logTestClockGas    = ethparams.TxGas + 3*3 + logTestLogClockGas
-	logTestDeferredGas = logTestLogGas - logTestLogClockGas
+	logTestClockGas    = sstoreTestIntrinsicClockGas + 3*3 + logTestLogClockGas
+	logTestDeferredGas = sstoreTestIntrinsicDeferredGas + logTestLogGas - logTestLogClockGas
 )
 
 var errSStoreTestGasLimitReached = errors.New("gas limit reached")
+
+// chargeTestIntrinsicGas charges evm, as the state transition does, for the
+// intrinsic gas of a transaction that executeTx has not charged up front. A
+// test runtime that calls it gives every transaction an intrinsic gas of
+// ethparams.TxGas. Unless evm splits gas cost, executeTx has charged all of
+// it; otherwise the rest of its clock gas advances the clock and the remainder
+// is deferred.
+func chargeTestIntrinsicGas(evm *vm.EVM, runsCode bool) {
+	if !evm.SplitsGasCost() {
+		return
+	}
+	clock := parallel.IntrinsicClockGas(ethparams.TxGas, 0, 0, runsCode)
+	evm.ConsumeSplitTopLevelGas(ethparams.TxGas-parallel.IntrinsicBaseClockGas, clock-parallel.IntrinsicBaseClockGas)
+}
 
 // sstoreTestBlock is a block of transactions that all call the same contract.
 type sstoreTestBlock struct {
@@ -155,7 +183,8 @@ func (b *sstoreTestBlock) txHashes() []common.Hash {
 // runtime returns a Runtime over the given block state whose ExecuteTx runs
 // the transaction's contract call on the worker EVM, as the production
 // runtime does, including its gas pool check against the worker's remaining
-// gas.
+// gas and the state transition's charge for the intrinsic gas that executeTx
+// has not charged.
 func (b *sstoreTestBlock) runtime(blockState parallel.BlockState, blockGasLimit uint64) *Runtime {
 	rules := coreparams.TestChainConfig.Rules(big.NewInt(0), false, 0)
 	return &Runtime{
@@ -176,6 +205,7 @@ func (b *sstoreTestBlock) runtime(blockState parallel.BlockState, blockGasLimit 
 				return &ExecutionResult{Err: errSStoreTestGasLimitReached}, nil
 			}
 			evm.Reset(vm.TxContext{}, txState)
+			chargeTestIntrinsicGas(evm, true)
 			txState.Prepare(rules, sstoreTestCaller, common.Address{}, &b.contract, nil, nil)
 			// Each transaction names its own slot; the counter contract ignores it.
 			slot := common.BigToHash(big.NewInt(int64(txIndex + 1)))
@@ -317,7 +347,7 @@ func TestExecuteTxChargesDeferredSStoreGasToAdmission(t *testing.T) {
 		data, clock, remaining := run(t, true)
 		require.Equal(t, sstoreTestSetGasUsed, data.exec.GasUsed, "deferral must not change what the transaction costs")
 		require.Equal(t, sstoreTestSetDeferredGas, data.deferredGas)
-		require.Equal(t, sstoreTestSetClockGas, clock, "the SSTORE, to a cold slot, advances the clock by its cold access charge only")
+		require.Equal(t, sstoreTestSetClockGas, clock, "the SSTORE, to a cold slot, advances the clock by three cold SLOADs only, and the intrinsic gas by its clock gas")
 		require.Equal(t, limit-sstoreTestSetGasUsed, remaining, "the deferred gas must still count against the worker's limit")
 	})
 }
@@ -500,7 +530,7 @@ func TestDeferredSStoreGasByExecutor(t *testing.T) {
 			requireSStoreTestReceipts(t, res.Receipts, wantReceipts...)
 
 			clock, deferred := sstoreTestWorkerGas(ex.core)
-			require.Equal(t, uint64(txCount)*sstoreTestSetDeferredGas, deferred, "each SSTORE must defer all of its price but its cold access charge")
+			require.Equal(t, uint64(txCount)*sstoreTestSetDeferredGas, deferred, "each SSTORE must defer all of its price but three cold SLOADs, and each transaction most of its intrinsic gas")
 			// The prebuilt executor's clock is moved to wherever the schedule
 			// says, so how far it ends up says nothing about the SSTOREs.
 			if name != ExecutorTypeDeterministicPrebuilt {
@@ -594,16 +624,16 @@ func TestDeferredSStoreGasCountsTowardsWorkerBudget(t *testing.T) {
 		// One worker, so every transaction draws on the same budget. Each one
 		// costs the worker sstoreTestSetGasUsed, about 43k, and the worker
 		// needs sstoreTestAdmissionGas left to start one, so three need about
-		// 207k.
+		// 191k.
 		enough = uint64(250_000)
-		// The worker's clock advances by only about 23k per transaction, though.
+		// The worker's clock advances by only about 12k per transaction, though.
 		// Were that all that counted, this would be plenty.
-		tooLittle = uint64(200_000)
+		tooLittle = uint64(180_000)
 	)
 	// What the clock alone could need: three executions, at most two extra gas
 	// of bookkeeping for each, and headroom for a transaction's gas limit plus
 	// the execution pre-charge.
-	clockOnlyNeed := txCount*(sstoreTestSetClockGas+2) + sstoreTestTxGasLimit + ethparams.TxGas
+	clockOnlyNeed := txCount*(sstoreTestSetClockGas+2) + sstoreTestAdmissionGas
 	require.Greater(t, tooLittle, clockOnlyNeed, "the limit must only be too little because of deferred gas")
 
 	for _, name := range []string{ExecutorTypeDeterministic, ExecutorTypeDeterministicBlockSTM} {
@@ -740,7 +770,7 @@ func TestPrebuiltScheduleIdleSpansAbsorbDeferredSStoreGas(t *testing.T) {
 		// the long span after that one.
 		const (
 			shortSpan = uint64(1_000)
-			longSpan  = uint64(50_000)
+			longSpan  = uint64(80_000)
 			leftOver  = sstoreTestSetDeferredGas - shortSpan
 			validate0 = sstoreTestSetClockGas + shortSpan
 			execute1  = validate0 + 1

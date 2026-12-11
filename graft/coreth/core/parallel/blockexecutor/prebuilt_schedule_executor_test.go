@@ -7,7 +7,16 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 )
+
+// ptPre is how far executeTx advances a worker's clock before it runs a
+// transaction: the execution pre-charge, which is
+// parallel.IntrinsicBaseClockGas because the prebuilt executor's worker EVMs
+// split gas cost. The default test runtime's execution of tx i then advances
+// the clock by 1000*(i+1), so E(i) ends ptPre + 1000*(i+1) above its start.
+const ptPre = parallel.IntrinsicBaseClockGas
 
 // ---------- Parsing tests ----------
 //
@@ -29,7 +38,7 @@ func TestPrebuiltScheduleRejectsNilSchedule(t *testing.T) {
 
 func TestPrebuiltScheduleRejectsWrongTxCount(t *testing.T) {
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
 	}}
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
 	requireParseError(t, err, "schedule has 1 tx placements, expected 2")
@@ -37,7 +46,7 @@ func TestPrebuiltScheduleRejectsWrongTxCount(t *testing.T) {
 
 func TestPrebuiltScheduleRejectsOutOfRangeWorker(t *testing.T) {
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 2}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 2}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
 	}}
 	_, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
 	requireParseError(t, err, "worker ID 2 out of range")
@@ -92,7 +101,7 @@ func TestPrebuiltScheduleRule1AtScheduledGas(t *testing.T) {
 }
 
 // TestPrebuiltScheduleRule1ForwardFastForwards: V(0) is scheduled at gas
-// 30_000 (above E(0)'s natural end at 22_000). Rule 1 fast-forwards the
+// 30_000 (above E(0)'s natural end at ptPre + 1_000). Rule 1 fast-forwards the
 // worker's gas, and downstream version sampling reflects the post-advance gas.
 func TestPrebuiltScheduleRule1ForwardFastForwards(t *testing.T) {
 	recorder := newRuntimeRecorder(nil)
@@ -116,11 +125,11 @@ func TestPrebuiltScheduleRule1ForwardFastForwards(t *testing.T) {
 }
 
 // TestPrebuiltScheduleRule1BackwardsReturnsError: V(0) is scheduled at gas
-// 21_500, but E(0) finishes at gas 22_000. The worker has already passed the
+// ptPre + 500, but E(0) finishes at gas ptPre + 1_000. The worker has already passed the
 // scheduled start; the schedule can't be honored.
 func TestPrebuiltScheduleRule1BackwardsReturnsError(t *testing.T) {
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 21_500, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 500, WorkerID: 0}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(1, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -186,12 +195,12 @@ func TestPrebuiltScheduleIsLeastGasWorkerBreaksTiesByWorkerID(t *testing.T) {
 func TestPrebuiltScheduleMultiWorkerSmoke(t *testing.T) {
 	recorder := newRuntimeRecorder(nil)
 	// Each worker's tasks line up with its own natural progression. Worker 0
-	// runs tx 0: E at 0, V at 22_000. Worker 1 runs tx 1: E at 0 (worker 1's
-	// natural start), V at 23_000 (E(1)'s end gas, since tx 1's exec bump is
-	// 2000).
+	// runs tx 0: E at 0, V at ptPre + 1_000. Worker 1 runs tx 1: E at 0
+	// (worker 1's natural start), V at ptPre + 2_000 (E(1)'s end gas, since tx
+	// 1's exec bump is 2000).
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
-		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: ptPre + 2_000, WorkerID: 1}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, recorder), sched)
 	if err != nil {
@@ -211,8 +220,8 @@ func TestPrebuiltScheduleMultiWorkerSmoke(t *testing.T) {
 func TestPrebuiltScheduleRecordsWorkerRunAndSpinWaitMetrics(t *testing.T) {
 	recorder := newRuntimeRecorder(nil)
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
-		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: ptPre + 2_000, WorkerID: 1}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, recorder), sched)
 	if err != nil {
@@ -240,7 +249,7 @@ func TestPrebuiltScheduleRecordsWorkerRunAndSpinWaitMetrics(t *testing.T) {
 func TestPrebuiltScheduleRule3RuntimePredecessorFinishedLate(t *testing.T) {
 	// V(0) on worker 1 at gas 0 — worker 1 starts at gas 0, runs V(0)
 	// immediately at live gas 0 (myPos = position(0, 1)). E(0) on worker 0
-	// finishes at packed position (22_000, 0), far above myPos. Rule 3
+	// finishes at packed position (ptPre + 1_000, 0), far above myPos. Rule 3
 	// runtime check fires for E(0).
 	sched := &Schedule{Txs: []TxPlacement{
 		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 0, WorkerID: 1}},
@@ -260,12 +269,13 @@ func TestPrebuiltScheduleRule3RuntimePredecessorFinishedLate(t *testing.T) {
 }
 
 func TestPrebuiltScheduleRule3RuntimePriorValidateLate(t *testing.T) {
-	// Schedule V(1) on worker 0 at gas 22_001 (worker 0's natural gas after
-	// V(0)'s commit). E(1) on worker 1 finishes at packed position (23_000, 1),
-	// which is above V(1)'s myPos (22_001, 0). Rule 3 fires for E(1).
+	// Schedule V(1) on worker 0 at gas ptPre + 1_001 (worker 0's natural gas
+	// after V(0)'s commit). E(1) on worker 1 finishes at packed position
+	// (ptPre + 2_000, 1), which is above V(1)'s myPos (ptPre + 1_001, 0). Rule
+	// 3 fires for E(1).
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
-		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 22_001, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: ptPre + 1_001, WorkerID: 0}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -290,6 +300,126 @@ func TestPrebuiltScheduleRule3HappyPath(t *testing.T) {
 	}
 	if len(res.Receipts) != 3 {
 		t.Fatalf("expected 3 receipts, got %d", len(res.Receipts))
+	}
+}
+
+// ---------- Validation gas tests ----------
+
+// TestPrebuiltScheduleValidationGasAdvancesClock: with ValidationGas set, each
+// validate task charges all but the last gas of it as it starts, so it
+// validates and commits at its start plus ValidationGas - 1, and commitTx's
+// last gas leaves the worker at its start plus ValidationGas, where the
+// schedule places the worker's next task.
+func TestPrebuiltScheduleValidationGasAdvancesClock(t *testing.T) {
+	recorder := newRuntimeRecorder(nil)
+	sched := singleWorkerScheduleWithValidationGas(3, ValidationClockGas)
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(3, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	if _, err := ex.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for i, p := range sched.Txs {
+		want := p.Validate.Gas + ValidationClockGas - 1
+		for _, got := range []struct {
+			name     string
+			versions []parallel.ObjectVersion
+		}{
+			{"validation", recorder.validationSnapshots[i]},
+			{"commit", recorder.commitVersions[i]},
+		} {
+			if len(got.versions) != 1 || versionGas(got.versions[0]) != want {
+				gas := make([]uint64, len(got.versions))
+				for j, v := range got.versions {
+					gas[j] = versionGas(v)
+				}
+				t.Fatalf("tx %d %s at gas %v, want once at %d (V(%d).Gas %d + %d - 1)", i, got.name, gas, want, i, p.Validate.Gas, ValidationClockGas)
+			}
+		}
+	}
+}
+
+// TestPrebuiltScheduleValidationGasRejectsTaskInsideValidation: a schedule
+// that places the next task on a validate task's worker before the validate
+// task's start plus ValidationGas cannot be honored: the worker is past it.
+func TestPrebuiltScheduleValidationGasRejectsTaskInsideValidation(t *testing.T) {
+	sched := singleWorkerScheduleWithValidationGas(2, ValidationClockGas)
+	sched.Txs[1].Execute.Gas--
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, newRuntimeRecorder(nil)), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	_, runErr := ex.Run(context.Background())
+	var se *ScheduleInvalidError
+	if !errors.As(runErr, &se) || se.Stage != "runtime" {
+		t.Fatalf("expected runtime ScheduleInvalidError, got %v", runErr)
+	}
+	if !strings.Contains(se.Reason, "lower gas") {
+		t.Fatalf("error reason did not mention lower gas: %v", se.Reason)
+	}
+}
+
+// TestPrebuiltScheduleValidationGasPublishesWritesAtItsEnd: V(0)'s writes are
+// visible to tasks that start at V(0).Gas + ValidationGas, on any worker, and
+// not to those that start one gas earlier.
+func TestPrebuiltScheduleValidationGasPublishesWritesAtItsEnd(t *testing.T) {
+	validate0 := ptPre + 1_000
+	for _, tc := range []struct {
+		name    string
+		exec1   uint64
+		visible bool
+	}{
+		{"at the end", validate0 + ValidationClockGas, true},
+		{"one gas earlier", validate0 + ValidationClockGas - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := newRuntimeRecorder(nil)
+			sched := &Schedule{
+				Txs: []TxPlacement{
+					{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: validate0, WorkerID: 0}},
+					{Execute: TaskSlot{Gas: tc.exec1, WorkerID: 1}, Validate: TaskSlot{Gas: tc.exec1 + ptPre + 2_000, WorkerID: 1}},
+				},
+				ValidationGas: ValidationClockGas,
+			}
+			ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(2, recorder), sched)
+			if err != nil {
+				t.Fatalf("new executor: %v", err)
+			}
+			if _, err := ex.Run(context.Background()); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			commit0, exec1 := recorder.commitVersions[0], recorder.executionSnapshots[1]
+			if len(commit0) != 1 || len(exec1) != 1 {
+				t.Fatalf("commit versions of tx 0 %v, execution snapshots of tx 1 %v: want one each", commit0, exec1)
+			}
+			if visible := commit0[0] < exec1[0]; visible != tc.visible {
+				t.Fatalf("tx 0 committed at gas %d, tx 1 executed from gas %d: writes visible %t, want %t", versionGas(commit0[0]), versionGas(exec1[0]), visible, tc.visible)
+			}
+		})
+	}
+}
+
+// TestPrebuiltScheduleZeroValidationGasIsOne: a schedule laid out before
+// validate tasks were charged more than commitTx's last gas leaves
+// ValidationGas 0, which the executor takes as 1: V(i) commits at its start.
+func TestPrebuiltScheduleZeroValidationGasIsOne(t *testing.T) {
+	recorder := newRuntimeRecorder(nil)
+	sched := singleWorkerStandardSchedule(2)
+	if sched.ValidationGas != 0 {
+		t.Fatalf("standard schedule has ValidationGas %d, want 0", sched.ValidationGas)
+	}
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, newTestRuntime(2, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	if _, err := ex.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for i, p := range sched.Txs {
+		if got := recorder.commitVersions[i]; len(got) != 1 || versionGas(got[0]) != p.Validate.Gas {
+			t.Fatalf("tx %d commit versions %v, want one at V(%d).Gas %d", i, got, i, p.Validate.Gas)
+		}
 	}
 }
 
@@ -440,20 +570,20 @@ func TestPrebuiltScheduleLivenessManySameWorkerWaits(t *testing.T) {
 //
 // Schedule (worker assignments alternate, gas matches natural progression):
 //
-//	tx 0: E@(0,W0), V@(22_000,W0)         worker 0 advances to gas 22_001
-//	tx 1: E@(0,W1), V@(23_000,W1)         worker 1 advances to gas 23_001
-//	tx 2: E@(22_001,W0), V@(46_001,W0)    worker 0 advances to gas 46_002
-//	tx 3: E@(23_001,W1), V@(48_001,W1)    worker 1 advances to gas 48_002
+//	tx 0: E@(0,W0), V@(ptPre+1_000,W0)               worker 0 advances to gas ptPre+1_001
+//	tx 1: E@(0,W1), V@(ptPre+2_000,W1)               worker 1 advances to gas ptPre+2_001
+//	tx 2: E@(ptPre+1_001,W0), V@(2*ptPre+4_001,W0)   worker 0 advances to gas 2*ptPre+4_002
+//	tx 3: E@(ptPre+2_001,W1), V@(2*ptPre+6_001,W1)   worker 1 advances to gas 2*ptPre+6_002
 //
 // Every V(i) waits on V(i-1) which is on a different worker; the chain only
 // terminates because each successive predecessor's worker actually completes
 // its task body.
 func TestPrebuiltScheduleLivenessChainedMultiWorker(t *testing.T) {
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
-		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
-		{Execute: TaskSlot{Gas: 22_001, WorkerID: 0}, Validate: TaskSlot{Gas: 46_001, WorkerID: 0}},
-		{Execute: TaskSlot{Gas: 23_001, WorkerID: 1}, Validate: TaskSlot{Gas: 48_001, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: ptPre + 2_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: ptPre + 1_001, WorkerID: 0}, Validate: TaskSlot{Gas: 2*ptPre + 4_001, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: ptPre + 2_001, WorkerID: 1}, Validate: TaskSlot{Gas: 2*ptPre + 6_001, WorkerID: 1}},
 	}}
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(4, newRuntimeRecorder(nil)), sched)
 	if err != nil {
@@ -479,15 +609,15 @@ func TestPrebuiltScheduleLivenessChainedMultiWorker(t *testing.T) {
 // worker's wait, so the run terminates rather than livelocking.
 func TestPrebuiltScheduleStopBreaksWaits(t *testing.T) {
 	// 2 workers. Tx 0 on worker 0: V(0) fails once → reexecution → worker 0's
-	// gas overshoots V(0).Gas + 1 = 22_001. The next task on worker 0 is
-	// E(2)@(22_001), so Rule 1 backwards fires immediately.
+	// gas overshoots V(0).Gas + 1 = ptPre + 1_001. The next task on worker 0
+	// is E(2)@(ptPre + 1_001), so Rule 1 backwards fires immediately.
 	//
 	// Tx 1 is entirely on worker 1; without the stop signal, worker 1 would
 	// proceed to V(1) and wait forever on V(0) (whose worker has aborted).
 	sched := &Schedule{Txs: []TxPlacement{
-		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
-		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 23_000, WorkerID: 1}},
-		{Execute: TaskSlot{Gas: 22_001, WorkerID: 0}, Validate: TaskSlot{Gas: 46_001, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: ptPre + 1_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: ptPre + 2_000, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: ptPre + 1_001, WorkerID: 0}, Validate: TaskSlot{Gas: 2*ptPre + 4_001, WorkerID: 0}},
 	}}
 	recorder := newRuntimeRecorder(map[int]bool{0: true}) // V(0) fails once
 	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 2}, newTestRuntime(3, recorder), sched)
@@ -517,28 +647,36 @@ func TestPrebuiltScheduleStopBreaksWaits(t *testing.T) {
 
 // singleWorkerStandardSchedule returns a 1-worker schedule whose every gas
 // value matches the worker's natural live gas progression under the default
-// test runtime (TxGas 21_000 pre-charge, exec bump 1000*(i+1), commit
-// estimate 0, commit progress bump 1):
+// test runtime (ptPre pre-charge, exec bump 1000*(i+1), commit estimate 0,
+// commit progress bump 1):
 //
 //	tx i:
 //	  E(i).Gas = curGas
-//	  V(i).Gas = curGas + 21_000 + 1000*(i+1)  (== E(i)'s end gas)
+//	  V(i).Gas = curGas + ptPre + 1000*(i+1)  (== E(i)'s end gas)
 //	  next curGas = V(i).Gas + 1               (commit progress bump)
 //
 // Every task pops at the worker's current gas — no advance, no error.
 func singleWorkerStandardSchedule(n int) *Schedule {
+	return singleWorkerScheduleWithValidationGas(n, 0)
+}
+
+// singleWorkerScheduleWithValidationGas is singleWorkerStandardSchedule for a
+// schedule whose validate tasks each advance the worker's clock by
+// validationGas (0 taken as 1), so that tx i+1 starts at V(i).Gas +
+// validationGas.
+func singleWorkerScheduleWithValidationGas(n int, validationGas uint64) *Schedule {
 	txs := make([]TxPlacement, 0, n)
 	curGas := uint64(0)
 	for i := 0; i < n; i++ {
 		execStart := curGas
-		validateStart := execStart + 21_000 + uint64(1000*(i+1))
+		validateStart := execStart + ptPre + uint64(1000*(i+1))
 		txs = append(txs, TxPlacement{
 			Execute:  TaskSlot{Gas: execStart, WorkerID: 0},
 			Validate: TaskSlot{Gas: validateStart, WorkerID: 0},
 		})
-		curGas = validateStart + 1
+		curGas = validateStart + max(validationGas, 1)
 	}
-	return &Schedule{Txs: txs}
+	return &Schedule{Txs: txs, ValidationGas: validationGas}
 }
 
 func requireParseError(t *testing.T, err error, substr string) {

@@ -30,7 +30,7 @@ func newTunableCase(t *testing.T, policyName string, numContracts, txnsPerBlock,
 // TestCrossWorkerTunableSchedulesRunOnPrebuiltExecutor confirms each tunable
 // V-placement variant produces schedules the prebuilt deterministic executor
 // accepts, with receipts matching the algorithmic executor and zero
-// re-executions (the per-tx 1-gas validation budget invariant).
+// re-executions (the per-tx fixed validation budget invariant).
 func TestCrossWorkerTunableSchedulesRunOnPrebuiltExecutor(t *testing.T) {
 	variants := []string{"cw_baseline", "cw_vlocal", "cw_vlocalpref", "cw_bestfit", "cw_worstfit", "cw_c1_20", "cw_c2", "cw_fill21k", "cw_fill100k", "cw_fillsender", "cross_worker"}
 	for _, name := range variants {

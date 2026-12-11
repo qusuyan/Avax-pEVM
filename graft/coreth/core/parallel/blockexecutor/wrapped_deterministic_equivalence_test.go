@@ -167,6 +167,8 @@ func (w wrapEqWorkload) runtime(blockState parallel.BlockState, perturb *wrapEqP
 		ParseTx: func(txIndex int, tx *types.Transaction) (any, error) { return txIndex, nil },
 		ExecuteTx: func(ctx context.Context, workerID int, txIndex int, parsed any, txState parallel.TxnState, evm *vm.EVM, remainingGas uint64) (*ExecutionResult, error) {
 			perturb.sleep()
+			// Each receipt counts ethparams.TxGas of intrinsic gas.
+			chargeTestIntrinsicGas(evm, true)
 			gasUsed, clock, failed := w.apply(txIndex, txState)
 			if clock > 0 {
 				bumpTopLevelGasConsumed(evm, clock)

@@ -73,11 +73,13 @@ func (e *Executor) ObserveCandidate(
 	// stipend gas is later refunded into perWorkerGasAdmission at commit.
 	stipendCount := evm.ValueTransferCallStipendCount() - preStipendCount
 	schedulerGas := receipt.GasUsed + ethparams.CallStipend*stipendCount
-	// Of that, the SSTORE and LOG gas that the deterministic executors defer
-	// does not advance a worker's clock; it counts against the worker's limit
-	// instead. The EVM measures it only if it splits gas cost itself (see
-	// packedBlockBuilder.beginBlock); otherwise this is zero and the schedule
-	// is laid out as for a clock that counts SSTORE and LOG in full.
+	// Of that, the gas that the deterministic executors defer (the intrinsic,
+	// SSTORE, LOG and code deposit gas beyond what they put on the clock; see
+	// vm.EVM.SplitGasCost) does not advance a worker's clock; it counts
+	// against the worker's limit instead. The EVM measures it only if it
+	// splits gas cost itself (see packedBlockBuilder.beginBlock); otherwise
+	// this is zero and the schedule is laid out as for a clock that counts all
+	// gas in full.
 	deferredGas := evm.DeferredTopLevelGas() - preDeferredGas
 	writes, commWrites := accessSetsFromWriteSet(txState.WriteSet())
 	return Candidate{

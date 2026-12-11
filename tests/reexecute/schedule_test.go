@@ -7,10 +7,12 @@ import (
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
+	"github.com/ava-labs/libevm/rlp"
 )
 
 func TestScheduleRoundTrip(t *testing.T) {
 	want := &blockexecutor.Schedule{
+		ValidationGas: blockexecutor.ValidationClockGas,
 		Txs: []blockexecutor.TxPlacement{
 			{
 				Execute:  blockexecutor.TaskSlot{Gas: 0, WorkerID: 0},
@@ -37,6 +39,14 @@ func TestScheduleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
+	requireSameSchedule(t, got, want)
+}
+
+func requireSameSchedule(t *testing.T, got, want *blockexecutor.Schedule) {
+	t.Helper()
+	if got.ValidationGas != want.ValidationGas {
+		t.Fatalf("validation gas mismatch: want %d got %d", want.ValidationGas, got.ValidationGas)
+	}
 	if len(got.Txs) != len(want.Txs) {
 		t.Fatalf("tx count mismatch: want %d got %d", len(want.Txs), len(got.Txs))
 	}
@@ -45,6 +55,29 @@ func TestScheduleRoundTrip(t *testing.T) {
 			t.Fatalf("tx %d mismatch: want %+v got %+v", i, want.Txs[i], got.Txs[i])
 		}
 	}
+}
+
+// A payload written before schedules carried their ValidationGas, version 1,
+// still decodes, as a schedule laid out for 1-gas validate tasks.
+func TestScheduleDecodesSingleGasValidationVersion(t *testing.T) {
+	body, err := rlp.EncodeToBytes([]txPlacementRLP{
+		{Execute: taskSlotRLP{Gas: 0, WorkerID: 0}, Validate: taskSlotRLP{Gas: 21, WorkerID: 0}},
+		{Execute: taskSlotRLP{Gas: 22, WorkerID: 1}, Validate: taskSlotRLP{Gas: 43, WorkerID: 1}},
+	})
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	got, err := DecodeSchedule(append([]byte{0x01}, body...))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	requireSameSchedule(t, got, &blockexecutor.Schedule{
+		ValidationGas: 1,
+		Txs: []blockexecutor.TxPlacement{
+			{Execute: blockexecutor.TaskSlot{Gas: 0, WorkerID: 0}, Validate: blockexecutor.TaskSlot{Gas: 21, WorkerID: 0}},
+			{Execute: blockexecutor.TaskSlot{Gas: 22, WorkerID: 1}, Validate: blockexecutor.TaskSlot{Gas: 43, WorkerID: 1}},
+		},
+	})
 }
 
 func TestScheduleDecodeRejectsUnknownVersion(t *testing.T) {

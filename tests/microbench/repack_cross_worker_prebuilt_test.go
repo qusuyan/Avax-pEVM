@@ -38,7 +38,7 @@ import (
 //   - per-block receipts produced by the prebuilt executor match those produced
 //     by the algorithmic deterministic executor (semantic equivalence)
 //   - no re-executions are reported by the prebuilt executor, which is the
-//     no-re-execution contract the policy's 1-gas validation budget depends on
+//     no-re-execution contract the policy's fixed validation budget depends on
 type crossWorkerCase struct {
 	gspec    *core.Genesis
 	deploy   []*types.Block
@@ -354,7 +354,7 @@ func TestCrossWorkerPolicySchedulesRunOnPrebuiltExecutor(t *testing.T) {
 	}
 	// Reset the global tx-reexecution counter; the policy's correctness
 	// contract requires zero re-executions under its emitted schedules
-	// (the per-tx 1-gas validation budget assumes no re-exec). Read it back
+	// (the per-tx fixed validation budget assumes no re-exec). Read it back
 	// after the run and assert no re-execution occurred.
 	core.ClearStats()
 	prebuiltReceipts := runChainWithVMConfig(t, c, prebuiltVMCfg,
@@ -451,8 +451,9 @@ func reexecutionCount() int64 {
 }
 
 // TestRepackSchedulesAreLaidOutOnDeferringClock checks, on real contract
-// transactions, that the metadata the builder captures reports the SSTORE gas
-// the deterministic executors defer, and that the schedule-emitting policies
+// transactions, that the metadata the builder captures reports the gas the
+// deterministic executors defer (intrinsic gas beyond what it puts on the
+// clock, and SSTORE gas beyond that of three SLOADs), and that the schedule-emitting policies
 // lay the block out accordingly: an execution task takes only the room on its
 // worker's clock that advances the clock, and the deferred gas counts against
 // the worker's gas limit instead. TestRepackClockGasMatchesWorkerClock checks
@@ -483,7 +484,22 @@ func TestRepackSchedulesAreLaidOutOnDeferringClock(t *testing.T) {
 				if len(c.packed) != len(c.bench) {
 					t.Fatalf("%d packed blocks for %d benchmark blocks", len(c.packed), len(c.bench))
 				}
+				// An SSTORE defers gas only where it costs more than three
+				// SLOADs: where it sets a slot that was zero, or changes a warm
+				// one. A cold one that changes a slot that was not zero, at
+				// 5,000 gas, defers nothing.
+				var sstoreDeferringTxs int
 				for i, block := range c.packed {
+					// Validate tasks take the gas the executor charges them.
+					if got := c.schedule[i].ValidationGas; got != blockexecutor.ValidationClockGas {
+						t.Fatalf("block %d: schedule's validation gas %d, want %d", i, got, blockexecutor.ValidationClockGas)
+					}
+					for _, tx := range block.Txs {
+						if got := tx.Validate.EndGas - tx.Validate.StartGas; got != blockexecutor.ValidationClockGas {
+							t.Fatalf("block %d: a validate task spans %d on the clock, want %d", i, got, blockexecutor.ValidationClockGas)
+						}
+					}
+					rules := c.gspec.Config.Rules(c.bench[i].Number(), cparams.IsMergeTODO, c.bench[i].Time())
 					var usedGas, deferredGas uint64
 					for _, tx := range block.Txs {
 						meta, gasLimit := tx.Candidate.Metadata, tx.Candidate.Tx.Gas()
@@ -492,11 +508,25 @@ func TestRepackSchedulesAreLaidOutOnDeferringClock(t *testing.T) {
 						if meta.DeferredGas > meta.GasUsed {
 							t.Fatalf("block %d: tx defers %d of the %d gas it uses", i, meta.DeferredGas, meta.GasUsed)
 						}
-						if op.writes && meta.DeferredGas == 0 {
-							t.Fatalf("block %d: a transaction that writes storage defers no gas", i)
+						// Every transaction defers its intrinsic gas beyond what it
+						// puts on the clock. These have no access list and call
+						// contracts, so they run code.
+						if n := len(tx.Candidate.Tx.AccessList()); n != 0 {
+							t.Fatalf("block %d: a transaction has an access list of %d tuples", i, n)
 						}
-						if !op.writes && meta.DeferredGas != 0 {
-							t.Fatalf("block %d: a transaction that only reads storage defers %d gas", i, meta.DeferredGas)
+						intrinsicGas, err := core.IntrinsicGas(tx.Candidate.Tx.Data(), nil, tx.Candidate.Tx.To() == nil, rules)
+						if err != nil {
+							t.Fatalf("block %d: intrinsic gas: %v", i, err)
+						}
+						intrinsicDeferredGas := intrinsicGas - parallel.IntrinsicClockGas(intrinsicGas, 0, 0, true)
+						switch {
+						case meta.DeferredGas < intrinsicDeferredGas:
+							t.Fatalf("block %d: a transaction defers %d gas, less than the %d of its intrinsic gas", i, meta.DeferredGas, intrinsicDeferredGas)
+						case meta.DeferredGas == intrinsicDeferredGas:
+						case op.writes:
+							sstoreDeferringTxs++
+						default:
+							t.Fatalf("block %d: a transaction that only reads storage defers %d gas, want the %d of its intrinsic gas", i, meta.DeferredGas, intrinsicDeferredGas)
 						}
 						if got, want := tx.Execute.EndGas-tx.Execute.StartGas, meta.GasUsed-meta.DeferredGas; got != want {
 							t.Fatalf("block %d: execution task spans %d on the clock, want gas used %d less deferred %d = %d",
@@ -526,6 +556,9 @@ func TestRepackSchedulesAreLaidOutOnDeferringClock(t *testing.T) {
 					if got := c.bench[i].GasUsed(); got > scheduledGas {
 						t.Fatalf("block %d: gas used %d is over the %d the schedule holds on its workers", i, got, scheduledGas)
 					}
+				}
+				if op.writes && sstoreDeferringTxs == 0 {
+					t.Fatalf("no transaction that writes storage defers SSTORE gas")
 				}
 			})
 		}

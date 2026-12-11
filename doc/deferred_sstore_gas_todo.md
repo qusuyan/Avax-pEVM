@@ -41,7 +41,7 @@ where nothing was re-executed. What remains:
 - Every worker's budget is the whole block gas limit, and a worker's use is
   at most the gas of the transactions before the one it is starting, so
   lopsided load alone does not make a block that fits its limit fail (up to
-  the 21,000 gas noted under Known Limitations in the design doc).
+  the execution pre-charge noted under Known Limitations in the design doc).
 - But the gas of rejected executions stays charged, and it now lands on a
   worker that may have almost no room left. Before, each worker had about
   `(1 - 1/W)` of the limit as slack for that. A nearly full block with

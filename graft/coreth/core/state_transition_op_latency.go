@@ -14,7 +14,9 @@ import (
 // applyMessageWithOpLatency is [ApplyMessage] while per-instruction latency
 // profiling is enabled. It also records the time the message spends outside
 // the interpreter loop against the intrinsic gas it was charged, less any for
-// verifying its predicates; see [vm.OpLatencyTx].
+// verifying its predicates; see [vm.OpLatencyTx]. On an EVM that splits gas
+// cost, it records it against the clock gas of the intrinsic gas instead,
+// which leaves out predicate gas too, as it does the rest that is deferred.
 func applyMessageWithOpLatency(evm *vm.EVM, msg *Message, gp *GasPool) (*ExecutionResult, error) {
 	// Everything from here on is cut out of the task of a parallel executor
 	// that applies the message, if any.
@@ -36,7 +38,11 @@ func applyMessageWithOpLatency(evm *vm.EVM, msg *Message, gp *GasPool) (*Executi
 		tx.Discard()
 		return res, err
 	}
-	tx.End(st.intrinsicGas, predicateGas)
+	untimedGas := predicateGas
+	if evm.SplitsGasCost() {
+		untimedGas = st.intrinsicGas - st.intrinsicClockGas
+	}
+	tx.End(st.intrinsicGas, untimedGas)
 	return res, err
 }
 

@@ -106,6 +106,48 @@ func TestPrebuiltScheduleOpLatencyTasks(t *testing.T) {
 	}
 }
 
+// TestPrebuiltScheduleOpLatencyValidationGas checks that a validate task is
+// recorded against the gas it charges to its worker's clock, the schedule's
+// validation gas, and an execute task against its nominal opLatencyTaskGas.
+func TestPrebuiltScheduleOpLatencyValidationGas(t *testing.T) {
+	vm.ResetOpLatencyTxRows()
+	vm.SetOpLatencyProfiling(true)
+	t.Cleanup(func() {
+		vm.SetOpLatencyProfiling(false)
+		vm.ResetOpLatencyTxRows()
+	})
+
+	rt := newTestRuntime(1, newRuntimeRecorder(nil))
+	inner := rt.ExecuteTx
+	rt.ExecuteTx = func(ctx context.Context, workerID, txIndex int, parsed any, txState parallel.TxnState, evm *vm.EVM, remainingGas uint64) (*ExecutionResult, error) {
+		tx := evm.BeginOpLatencyTx()
+		res, err := inner(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
+		tx.End(21_000, 0)
+		if res != nil {
+			res.OpLatencyRows = evm.TakeOpLatencyTxRows()
+		}
+		return res, err
+	}
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, rt, singleWorkerScheduleWithValidationGas(1, ValidationClockGas))
+	require.NoError(t, err)
+	_, err = ex.Run(context.Background())
+	require.NoError(t, err)
+
+	collected := vm.TakeCollectedOpLatencyTxRows()
+	require.Len(t, collected, 1)
+	var tasks []vm.OpLatencyRow
+	for _, s := range collected[0].Rows.Samples {
+		if s.Row.Kind == vm.OpLatencyTaskRow {
+			tasks = append(tasks, s.Row)
+		}
+	}
+	require.Equal(t, []vm.OpLatencyRow{
+		{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyExecuteTask, Gas: opLatencyTaskGas},
+		{Kind: vm.OpLatencyTaskRow, Task: vm.OpLatencyValidateTask, Gas: ValidationClockGas},
+	}, tasks)
+	collected[0].Rows.Release()
+}
+
 // TestPrebuiltScheduleOpLatencyTxIndex checks that a transaction's rows are
 // collected under its own index when it is validated on a worker other than
 // the one with its index.

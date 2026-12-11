@@ -676,16 +676,16 @@ func (e *PrebuiltScheduleExecutor) commitCompletionIfDone(txIndex int) (bool, ui
 	return true, e.txMeta[txIndex].commitCompletionPos.Load()
 }
 
-// opLatencyTaskGas is the nominal gas price of a task's own work, which
-// per-instruction latency profiling records the tasks' time against; see
-// [vm.OpLatencyTask]. Only a validate task charges it to the worker's gas
-// clock, as commitTx ends, matching the 1 gas that the packer gives every
-// validate task. An execute task charges no gas of its own, and the packer
-// only starts its validate task at least 1 gas after it ends, which some
-// policies leave as a 1-gas gap and others fill. All else that the tasks
-// charge is the gas of the transactions they apply, which is profiled with
-// them. Gaps between tasks are fast-forwarded before the next task starts,
-// outside any task.
+// opLatencyTaskGas is the nominal gas price of an execute task's own work,
+// which per-instruction latency profiling records the task's time against;
+// see [vm.OpLatencyTask]. An execute task charges no gas of its own, and the
+// packer only starts its validate task at least 1 gas after it ends, which
+// some policies leave as a 1-gas gap and others fill. A validate task's time
+// is recorded against the gas it charges to the worker's clock, the
+// schedule's validation gas (see Schedule.ValidationGas). All else that the
+// tasks charge is the gas of the transactions they apply, which is profiled
+// with them. Gaps between tasks are fast-forwarded before the next task
+// starts, outside any task.
 //
 // This holds only while vm.AlignSchedulerGasWithExecutionTime is false, as it
 // is unless a test sets it: otherwise the tasks also charge gas for the state
@@ -857,7 +857,7 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	e.txMeta[txIndex].commitCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txMeta[txIndex].state.Store(slotCommitted)
 	receipts[txIndex] = result.Receipt
-	task.End(vm.OpLatencyValidateTask, opLatencyTaskGas, opLatencyRows)
+	task.End(vm.OpLatencyValidateTask, e.validationGas, opLatencyRows)
 	e.core.collectOpLatencyTxRows(workerID, txIndex, opLatencyRows)
 	// Read only once every task has ended.
 	durations[txIndex].writeSetCommitRatio = runtimeGasRatio(workerGas-writeSetCommitStartGas, writeSetCommitDuration)

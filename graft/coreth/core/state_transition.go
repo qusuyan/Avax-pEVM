@@ -280,6 +280,10 @@ type StateTransition struct {
 	intrinsicGas uint64 // set by TransitionDb when the message pays it, before its remaining checks
 	state        vm.StateDB
 	evm          *vm.EVM
+
+	// intrinsicClockGas is the part of intrinsicGas that an EVM that splits gas
+	// cost advances its scheduler clock by; see consumeSplitIntrinsicGas.
+	intrinsicClockGas uint64
 }
 
 // NewStateTransition initialises and returns a new state transition object.

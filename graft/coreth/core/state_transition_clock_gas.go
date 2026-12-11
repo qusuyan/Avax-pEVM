@@ -24,6 +24,7 @@ func (st *StateTransition) consumeSplitIntrinsicGas(gas uint64, rules params.Rul
 		predicates = total - accessList
 	}
 	clock := parallel.IntrinsicClockGas(gas, accessList, predicates, st.runsCode(contractCreation))
+	st.intrinsicClockGas = clock
 	// Neither subtraction wraps: gas is at least params.TxGas, and so is clock
 	// at least parallel.IntrinsicBaseClockGas.
 	st.evm.ConsumeSplitTopLevelGas(gas-parallel.IntrinsicBaseClockGas, clock-parallel.IntrinsicBaseClockGas)

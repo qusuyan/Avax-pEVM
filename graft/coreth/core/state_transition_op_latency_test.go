@@ -144,6 +144,55 @@ func TestApplyMessageOpLatency(t *testing.T) {
 	require.Nil(t, rows, "messages that fail a consensus check are not applied")
 }
 
+// On an EVM that splits gas cost, a transaction's row is keyed by the clock gas
+// of its intrinsic gas, and the rest of the intrinsic gas is untimed.
+func TestApplyMessageOpLatencySplitGasCost(t *testing.T) {
+	var (
+		eoa      = common.Address{'e', 'o', 'a'}
+		contract = common.Address{'c', 'o', 'd', 'e'}
+	)
+	evm, statedb, rules := newOpLatencyTestEVM(t, params.TestChainConfig, types.GenesisAlloc{
+		contract: {Code: []byte{byte(vm.PUSH1), 1, byte(vm.POP), byte(vm.STOP)}},
+	})
+	evm.SplitGasCost()
+	opLatencyTestProfiling(t)
+
+	data := []byte{1, 2, 3, 0}
+	callGas, err := IntrinsicGas(data, nil, false, rules)
+	require.NoError(t, err)
+	for i, tc := range []struct {
+		name     string
+		to       common.Address
+		data     []byte
+		ranCode  bool
+		gas      uint64
+		clockGas uint64
+	}{
+		{"plain transfer", eoa, nil, false, ethparams.TxGas, parallel.IntrinsicBaseClockGas},
+		{"contract call", contract, data, true, callGas, parallel.IntrinsicClockGas(callGas, 0, 0, true)},
+	} {
+		msg := &Message{
+			To:        &tc.to,
+			From:      testAddr,
+			Nonce:     uint64(i),
+			Value:     common.Big0,
+			GasLimit:  100_000,
+			GasPrice:  common.Big0,
+			GasFeeCap: common.Big0,
+			GasTipCap: common.Big0,
+			Data:      tc.data,
+		}
+		evm.Reset(NewEVMTxContext(msg), statedb)
+		_, err := ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit))
+		require.NoErrorf(t, err, "%s", tc.name)
+		rows := evm.TakeOpLatencyTxRows()
+		_, ok := opLatencyTestRow(rows, vm.OpLatencyRow{Kind: vm.OpLatencyTxRow, Flag: tc.ranCode, Gas: tc.clockGas})
+		require.Truef(t, ok, "%s: no transaction row at the clock gas %d of its intrinsic gas %d", tc.name, tc.clockGas, tc.gas)
+		require.Equalf(t, tc.gas-tc.clockGas, rows.UntimedGas, "%s: untimed gas", tc.name)
+		rows.Release()
+	}
+}
+
 // opLatencyTestPredicater charges a fixed gas per predicate, or fails if the
 // gas is zero.
 type opLatencyTestPredicater uint64

@@ -16,8 +16,8 @@ TEST_CONFIGS=(
 )
 WORKERS=("16")
 BATCH_SIZES=("1000")
-EMISSION="lookahead" # emission mode the blocks were repacked with (repack.sh -e); names the block subdirectory
-OUTPUT_DIR="output/performance/"
+EMISSION="maxage" # emission mode the blocks were repacked with (repack.sh -e); names the block subdirectory
+OUTPUT_DIR="output/filler/"
 
 # FILLER_PS (-l/--filler-p, a space-separated list) and FILLER_CONTROL
 # (-m/--filler-control, "ratio" or "count") select the repack.sh filler sweeps
@@ -27,7 +27,7 @@ OUTPUT_DIR="output/performance/"
 # $OUTPUT_DIR/filler-<control>-<p>/ with unchanged file names (the analysis
 # scripts parse them). An empty list (-l "") replays the blocks without fillers
 # directly under $BLOCK_DIR. The defaults match repack.sh.
-FILLER_PS=("0.2" "0.4" "0.6" "0.8" "1.0" "1.2" "1.4" "1.6" "1.8" "2.0")
+FILLER_PS=("0.2" "0.4" "0.8" "1.2" "1.6" "2.0")
 FILLER_CONTROL="ratio"
 
 # block_subdir_for_config selects the repacked-block subdirectory for a config

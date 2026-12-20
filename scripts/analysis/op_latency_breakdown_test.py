@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 
+import duckdb
 import numpy as np
 import pandas as pd
 
@@ -157,7 +158,7 @@ class BreakdownTest(unittest.TestCase):
             write(self.path, txs)
             for k in [0.0, 3.25]:
                 with self.subTest(seed=seed, k=k):
-                    self.check(made_up_gas_free(txs), ob.analyze(self.path, k=k), brute(made_up_gas_free(txs), k))
+                    self.check(made_up_gas_free(txs), ob.analyze(self.path, k=k, k_method="median"), brute(made_up_gas_free(txs), k))
 
     def test_cut_short(self):
         for seed in [10, 14, 15]:
@@ -175,7 +176,7 @@ class BreakdownTest(unittest.TestCase):
                 block, index = map(int, lines[-drop - 1].split(",")[:2])
                 kept = made_up_gas_free([tx for tx in txs if (tx[0], tx[1]) < (block, index)])
                 with self.subTest(seed=seed, drop=drop):
-                    self.check(kept, ob.analyze(self.path), brute(kept))
+                    self.check(kept, ob.analyze(self.path, k_method="median"), brute(kept))
             # Cut at a line ending, within the last transaction: that cannot be
             # told from a whole file, so its lines so far are taken as all of it.
             with open(self.path, "w") as f:
@@ -225,7 +226,7 @@ class BreakdownTest(unittest.TestCase):
             (1, 1, {("MUL", 5): [10.0, 10.0], ("CALL_OOG", 50): [1.0] * 9}),
         ]
         write(self.path, txs)
-        totals, rows, _ = ob.analyze(self.path)
+        totals, rows, _ = ob.analyze(self.path, k_method="median")
         self.assertEqual(totals["k"], 2.0)
         self.assertEqual(totals["gas"], 2 * 3 + 3 * 100 + 2 * 5 + 9 * 50)
         self.assertEqual(rows.set_index("name").loc["VALIDATE_TASK", "gas"], 0)
@@ -261,7 +262,7 @@ class BreakdownTest(unittest.TestCase):
         txs.append((txs[-1][0] + 1, 0, {("TX_CODE", 21000): [1.0], ("DELEGATECALL_OOG", 3_000_000): [5.0]}))
         write(self.path, txs)
         want = brute(made_up_gas_free(txs))
-        totals, rows, errs = ob.analyze(self.path)
+        totals, rows, errs = ob.analyze(self.path, k_method="median")
         S = want["sumsq"]
         head, terms, kinds, names, tail, worst = ob.report_tables(totals, rows, errs, top=3)
 
@@ -359,20 +360,221 @@ class BreakdownTest(unittest.TestCase):
         _, _, _, names, _, _ = ob.report_tables(totals, rows, txs, top=2)
         self.assertEqual(list(names.index), ["SLOAD", "ADD"])
 
-    def test_main_csvs(self):
+    def test_main_outputs(self):
         txs = random_txs(random.Random(13), 15)
         write(self.path, txs)
-        rows_csv, txs_csv = os.path.join(self.dir.name, "rows.csv"), os.path.join(self.dir.name, "txs.csv")
-        out = io.StringIO()
-        stdout, sys.stdout = sys.stdout, out
-        try:
-            ob.main([self.path, "--rows-csv", rows_csv, "--txs-csv", txs_csv])
-        finally:
-            sys.stdout = stdout
-
         _, rows, errs = ob.analyze(self.path)
-        pd.testing.assert_frame_equal(pd.read_csv(rows_csv), rows, check_dtype=False)
-        pd.testing.assert_frame_equal(pd.read_csv(txs_csv), errs, check_dtype=False)
+        for ext, read in [(".csv", pd.read_csv), (".parquet", read_parquet)]:
+            rows_out, txs_out = (os.path.join(self.dir.name, name + ext) for name in ["rows", "txs"])
+            out = io.StringIO()
+            stdout, sys.stdout = sys.stdout, out
+            try:
+                ob.main([self.path, "--rows-out", rows_out, "--txs-out", txs_out])
+            finally:
+                sys.stdout = stdout
+            with self.subTest(ext):
+                pd.testing.assert_frame_equal(read(rows_out), rows, check_dtype=False)
+                pd.testing.assert_frame_equal(read(txs_out), errs, check_dtype=False)
+
+    def test_k_methods(self):
+        # Rows: ADD (3 gas) at 6 and 6 ns, 2 ns/gas; SLOAD (2100) at 4200,
+        # 2 ns/gas; MUL (5) at 50, 10 ns/gas; CALL (100) at 1000, 10 ns/gas,
+        # not compute; CALL_OOG and EXECUTE_TASK left out of every row rate.
+        txs = [
+            (1, 0, {("ADD", 3): [6.0, 6.0], ("SLOAD", 2100): [4200.0], ("EXECUTE_TASK", 1): [7.0]}),
+            (1, 1, {("MUL", 5): [50.0], ("CALL", 100): [1000.0], ("CALL_OOG", 50): [9.0]}),
+        ]
+        write(self.path, txs)
+        T = np.array([4219.0, 1059.0])
+        G = np.array([2106.0, 155.0])
+        want = {
+            # Samples at 2, 2, 2, 10 and 10 ns/gas, by count; by gas, SLOAD's 2100 of 2211.
+            "median": 2.0,
+            "gas-median": 2.0,
+            "rate": (12 + 4200 + 50 + 1000) / (6 + 2100 + 5 + 100),
+            "compute-rate": (12 + 50) / (6 + 5),
+            "ls": float(T @ G / (G @ G)),
+            # T/G of 2.0033 and 6.8323, weighted 2106 and 155.
+            "l1": 4219 / 2106,
+        }
+        # The default is compute-rate.
+        self.assertAlmostEqual(ob.analyze(self.path)[0]["k"], want["compute-rate"], delta=1e-12)
+        tables = {}
+        for method, k in want.items():
+            with self.subTest(method):
+                totals, _, errs = ob.analyze(self.path, k_method=method)
+                self.assertAlmostEqual(totals["k"], k, delta=1e-12 * k)
+                self.assertEqual(totals["k_method"], method)
+                tables[method] = totals["k_table"]
+        kt = tables["median"]
+        for method, k in want.items():
+            E = T - k * G
+            self.assertAlmostEqual(kt.loc[method, "k"], k, delta=1e-12 * k)
+            self.assertAlmostEqual(kt.loc[method, "sum_e2"], float(E @ E), delta=1e-9 * float(E @ E))
+            self.assertAlmostEqual(kt.loc[method, "sum_abs_e"], float(np.abs(E).sum()), delta=1e-9)
+        # ls and l1 are the least of their sums, over every k.
+        for k in np.linspace(0.5, 8, 200):
+            E = T - k * G
+            self.assertLessEqual(kt.loc["ls", "sum_e2"], float(E @ E) * (1 + 1e-12))
+            self.assertLessEqual(kt.loc["l1", "sum_abs_e"], float(np.abs(E).sum()) + 1e-9)
+        # The k-dependent share is ΣE² less Σ V_i², which no k changes.
+        totals, rows, errs = ob.analyze(self.path, k_method="ls")
+        V2 = float((errs["v_ns"] ** 2).sum())
+        self.assertAlmostEqual(totals["k_table"].loc["ls", "k_share"], 1 - V2 / totals["sumsq"], delta=1e-12)
+        self.assertAlmostEqual(totals["B"] + totals["D1"] + totals["D2"], V2, delta=1e-9 * totals["sumsq"])
+        # A given k is listed with the methods.
+        totals, _, _ = ob.analyze(self.path, k=3.0)
+        self.assertEqual(totals["k_method"], "given")
+        self.assertEqual(totals["k_table"].loc["given", "k"], 3.0)
+        self.assertTrue(ob.is_compute_row("KECCAK256"))
+        for name in ["SLOAD", "LOG3", "STATICCALL", "TX_CODE", "PRECOMPILE_0x01", "CALL_OOG", "EXECUTE_TASK"]:
+            self.assertFalse(ob.is_compute_row(name), name)
+
+
+def read_parquet(path):
+    """The Parquet file at path, as a DataFrame (without pyarrow)."""
+    return duckdb.sql(f"SELECT * FROM read_parquet({ob.sql_str(path)})").df()
+
+
+def runs_of(txs, rng, n):
+    """n runs of txs: the same rows and counts, every sample's latency
+    redrawn about it."""
+    return [
+        [(b, i, {row: [x * rng.uniform(0.5, 1.5) + rng.uniform(-3, 3) for x in xs] for row, xs in samples.items()}) for b, i, samples in txs]
+        for _ in range(n)
+    ]
+
+
+def write_mean(path, runs):
+    """Writes the lines of runs averaged over them, as the merge should."""
+    R = len(runs)
+    with open(path, "w") as f:
+        f.write("block,index,row,gas,count,nanos,sumsq\n")
+        for txs in zip(*runs):
+            block, index = txs[0][0], txs[0][1]
+            for row in txs[0][2]:
+                xs = [t[2][row] for t in txs]
+                nanos = sum(sum(x) for x in xs) / R
+                sumsq = sum(sum(v * v for v in x) for x in xs) / R
+                f.write(f"{block},{index},{row[0]},{row[1]},{len(xs[0])},{nanos!r},{sumsq!r}\n")
+
+
+def var_samp(values):
+    m = sum(values) / len(values)
+    return sum((v - m) ** 2 for v in values) / (len(values) - 1)
+
+
+class MergeTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def paths(self, runs, stem="op-latency-log"):
+        out = []
+        for j, txs in enumerate(runs):
+            out.append(os.path.join(self.dir.name, f"{stem}-{j + 1}.csv"))
+            write(out[-1], txs)
+        return out
+
+    def test_mean_and_variance(self):
+        for seed, R, chunk in [(20, 3, 50_000_000), (21, 2, 50_000_000), (22, 3, 7)]:
+            rng = random.Random(seed)
+            runs = runs_of(random_txs(rng, 50), rng, R)
+            paths = self.paths(runs)
+            mean = os.path.join(self.dir.name, "want.csv")
+            write_mean(mean, runs)
+            with self.subTest(seed=seed, R=R, chunk=chunk):
+                merged = os.path.join(self.dir.name, f"merged-{seed}.parquet")
+                # Small chunks: blocks are merged a few at a time.
+                orig = ob.merge.__defaults__
+                ob.merge.__defaults__ = (chunk,)
+                try:
+                    got = ob.analyze(paths, merged=merged)
+                finally:
+                    ob.merge.__defaults__ = orig
+                want = ob.analyze(mean)
+                self.assertEqual(got[0]["runs"], R)
+                for key in ["k", "txs", "time", "gas", "sumsq", *ob.TERMS]:
+                    self.assertAlmostEqual(got[0][key], want[0][key], delta=1e-9 * abs(want[0][key]) + 1e-9, msg=key)
+                # Terms near 0 differ by rounding, on the scale of ΣE².
+                S = want[0]["sumsq"]
+                pd.testing.assert_frame_equal(got[1].drop(columns="run_variance_ns2"), want[1], rtol=1e-9, atol=1e-12 * S)
+                pd.testing.assert_frame_equal(got[2].drop(columns="t_var_ns2"), want[2], rtol=1e-9, atol=1e-6)
+                # The lines keep the first run's order.
+                first = pd.read_csv(paths[0])
+                lines = read_parquet(merged)
+                self.assertEqual(list(lines["row"]), list(first["row"]))
+                self.assertEqual(list(lines["gas"]), list(first["gas"]))
+                # Variances, from the definitions.
+                row_var, tx_var = {}, []
+                for txs in zip(*runs):
+                    tx_var.append(var_samp([sum(sum(x) for x in t[2].values()) for t in txs]))
+                    for row in txs[0][2]:
+                        v = var_samp([sum(t[2][row]) for t in txs])
+                        key = (row[0], 0 if row[0] in ob.NO_GAS_ROWS else row[1])
+                        row_var[key] = row_var.get(key, 0.0) + v
+                for r in got[1].itertuples():
+                    self.assertAlmostEqual(r.run_variance_ns2, row_var[(r.name, r.gas)], delta=1e-9 * row_var[(r.name, r.gas)] + 1e-6)
+                np.testing.assert_allclose(got[2]["t_var_ns2"], tx_var, rtol=1e-9, atol=1e-6)
+                # The report prints the variance, and so does the averaged file given again.
+                for res in [got, ob.analyze(merged)]:
+                    out = io.StringIO()
+                    ob.report(out, *res, top=3)
+                    self.assertIn(f"run-to-run variance, over {R} runs", out.getvalue())
+                head, by_name = ob.noise_tables(*got, top=50)
+                self.assertAlmostEqual(head["tx_var"], sum(tx_var), delta=1e-9 * sum(tx_var))
+                self.assertAlmostEqual(head["line_var"], sum(row_var.values()), delta=1e-9 * sum(tx_var))
+                self.assertAlmostEqual(by_name["share"].sum(), 1.0, delta=1e-9)
+
+    def test_default_path_and_reuse(self):
+        rng = random.Random(23)
+        paths = self.paths(runs_of(random_txs(rng, 20), rng, 3))
+        ob.analyze(paths)
+        merged = os.path.join(self.dir.name, "op-latency-log-mean.parquet")
+        noise = os.path.join(self.dir.name, "op-latency-log-mean-txvar.parquet")
+        self.assertTrue(os.path.exists(merged) and os.path.exists(noise))
+        mtimes = [os.stat(f).st_mtime_ns for f in [merged, noise]]
+        ob.analyze(paths)
+        self.assertEqual([os.stat(f).st_mtime_ns for f in [merged, noise]], mtimes)
+        # A changed run is merged again.
+        rng2 = random.Random(24)
+        write(paths[1], runs_of(random_txs(random.Random(23), 20), rng2, 1)[0])
+        ob.analyze(paths)
+        self.assertNotEqual(os.stat(merged).st_mtime_ns, mtimes[0])
+
+    def test_mismatch(self):
+        rng = random.Random(25)
+        runs = runs_of(random_txs(rng, 20), rng, 3)
+        b, i, samples = runs[1][5]
+        row = next(iter(samples))
+        for name, change in [
+            ("other gas", lambda s: {**{r: x for r, x in s.items() if r != row}, (row[0], row[1] + 1): s[row]}),
+            ("other count", lambda s: {**s, row: s[row] + [1.0]}),
+            ("missing row", lambda s: {r: x for r, x in s.items() if r != row} or {("ADD", 3): [1.0]}),
+        ]:
+            with self.subTest(name):
+                bad = [list(r) for r in runs]
+                bad[1][5] = (b, i, change(samples))
+                with self.assertRaisesRegex(ValueError, "the runs must record the same rows"):
+                    ob.analyze(self.paths(bad, stem=name.replace(" ", "")))
+
+    def test_cut_short(self):
+        rng = random.Random(26)
+        txs = random_txs(rng, 30)
+        runs = runs_of(txs, rng, 3)
+        paths = self.paths(runs)
+        # Run 2 stops partway through a line: its last whole transaction goes too.
+        with open(paths[1]) as f:
+            lines = f.read().splitlines()
+        with open(paths[1], "w") as f:
+            f.write("\n".join(lines[:-3]) + "\n" + lines[-3][:4])
+        block, index = map(int, lines[-4].split(",")[:2])
+        keep = sum(1 for t in txs if (t[0], t[1]) < (block, index))
+        totals, _, errs = ob.analyze(paths)
+        self.assertEqual(totals["txs"], keep)
+        self.assertLess((errs["block"].iloc[-1], errs["index"].iloc[-1]), (block, index))
 
 
 if __name__ == "__main__":

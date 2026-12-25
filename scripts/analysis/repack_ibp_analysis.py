@@ -19,10 +19,13 @@ present):
   * ``cw-fill21k``      -- per-worker gas limit packing (a.k.a. cw_fillsender).
   * ``sequential-fill`` -- block-level gas limit packing (a.k.a. seqfill).
 
-Produces three figures (PDF by default; --format png for raster), each from its own
+Produces four figures (PDF by default; --format png for raster), each from its own
 self-contained function so it can be tuned independently:
   1. ibp-gas-vs-workers      -- mean ibp_gas over all blocks, vs worker count, with
                                 one line per packing policy.
+  1b. gas-per-block-vs-workers -- mean total_gas per block, in units of the per-worker
+                                gas limit, vs worker count, with one line per packing
+                                policy (same layout as 1, so the two sit side by side).
   2. ibp-gas-over-blocks     -- ibp_gas vs block index for a single (policy, worker) over
                                 a fixed block-index window (see OVER_BLOCKS_* constants).
   3. ibp-gas-distribution    -- CDF of ibp_gas across all blocks, one panel per policy and
@@ -48,6 +51,7 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+from matplotlib.ticker import MultipleLocator
 
 # Figure style aligned with scripts/analysis/repack_overhead_analysis.py (and
 # reexec_repack_analysis.py): compact, frameless legend, thin ticks. Saved at SAVE_DPI.
@@ -75,6 +79,12 @@ plt.rcParams['axes.spines.right'] = False
 IBP_COLUMN = "ibp_gas"
 # Per-block columns summed for the --voluntary-only left-out report: (column, label).
 LEFT_OUT_COLUMNS = (("tx_count", "txns"), ("total_gas", "gas"))
+# Per-block gas column, and the per-worker gas limit the blocks were repacked with
+# (-gas-limit in tests/repack/repack.sh). The block-level policy's limit is this
+# times the worker count, so a block's gas divided by it is the number of workers'
+# budgets the block fills: directly comparable with the worker count and with IBP.
+GAS_COLUMN = "total_gas"
+PER_WORKER_GAS_LIMIT = 20_000_000
 
 # ``<policy>-<workers>-ibp``. The policy may itself contain digits/hyphens (e.g.
 # ``cw-fill21k``); the trailing ``-<workers>-ibp`` is matched non-greedily off the end.
@@ -370,6 +380,40 @@ def fig_mean_ibp_vs_workers(
     _save(fig, out_dir, "ibp-gas-vs-workers", fmt)
 
 
+def fig_mean_gas_vs_workers(
+    by_policy: dict[str, dict[int, pd.DataFrame]],
+    out_dir: Path,
+    fmt: str,
+) -> None:
+    """Mean gas per block, in units of the per-worker gas limit
+    (PER_WORKER_GAS_LIMIT), vs worker count, one line per packing policy. The
+    dashed y = x reference is the block's gas budget: one per-worker limit per
+    worker, which is also the block-level policy's limit. Same layout, ticks and
+    reference line as fig_mean_ibp_vs_workers so the two panels sit side by side
+    under the shared policy legend (whose dashed entry reads 'Workers')."""
+    fig, ax = plt.subplots(figsize=(1.875, 1.0))
+    all_workers = sorted({w for wk in by_policy.values() for w in wk})
+
+    for i, policy in enumerate(by_policy):
+        by_workers = by_policy[policy]
+        workers = sorted(by_workers)
+        means = [
+            float(by_workers[w][GAS_COLUMN].mean()) / PER_WORKER_GAS_LIMIT
+            for w in workers
+        ]
+        color, marker = policy_style(policy, i)
+        ax.plot(workers, means, color=color, marker=marker, label=policy_label(policy))
+
+    ax.plot(all_workers, all_workers, color="#888888", linestyle="--", label="# workers")
+    ax.set_xticks([1, 4, 8, 12, 16])
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel("Gas ($\\times\\Gamma$)", labelpad=0)
+    ax.set_ylim(bottom=0)
+    ax.yaxis.set_major_locator(MultipleLocator(5))
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
+    _save(fig, out_dir, "gas-per-block-vs-workers", fmt)
+
+
 def fig_ibp_over_blocks(
     by_policy: dict[str, dict[int, pd.DataFrame]],
     out_dir: Path,
@@ -459,6 +503,7 @@ def make_plots(
     out_dir.mkdir(parents=True, exist_ok=True)
     fig_policy_legend(by_policy, out_dir, fmt)
     fig_mean_ibp_vs_workers(by_policy, out_dir, fmt)
+    fig_mean_gas_vs_workers(by_policy, out_dir, fmt)
     fig_ibp_over_blocks(by_policy, out_dir, fmt)
     fig_ibp_distribution(by_policy, out_dir, fmt, only_workers=only_workers)
 
@@ -502,7 +547,7 @@ def main() -> int:
                 )
                 print(f"  {policy} ({policy_label(policy)}): {fracs}")
 
-    print(f"Wrote 3 IBP plots to {output_dir}")
+    print(f"Wrote 4 IBP plots to {output_dir}")
     print("Mean IBP per policy per worker count:")
     for policy in by_policy:
         print(f"  {policy} ({policy_label(policy)}):")
@@ -511,6 +556,17 @@ def main() -> int:
             print(
                 f"    {w}w: mean={frame[IBP_COLUMN].mean():.4f}  "
                 f"(blocks={len(frame)})"
+            )
+    # Mean gas per block over every block (forced ones included), and the share of
+    # the block's gas budget (workers x PER_WORKER_GAS_LIMIT) it fills.
+    print("Mean gas per block per policy per worker count (all blocks):")
+    for policy in by_policy:
+        print(f"  {policy} ({policy_label(policy)}):")
+        for w in sorted(by_policy[policy]):
+            mean_gas = float(by_policy[policy][w][GAS_COLUMN].mean())
+            print(
+                f"    {w}w: mean={mean_gas / 1e6:.1f}M  "
+                f"({mean_gas / (w * PER_WORKER_GAS_LIMIT):.1%} of budget)"
             )
     return 0
 

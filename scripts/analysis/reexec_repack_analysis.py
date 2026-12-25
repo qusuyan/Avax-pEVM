@@ -187,6 +187,9 @@ WORKER_COLOR_CYCLE = [
 
 DEFAULT_WARMUP_ROWS = 100
 
+# Quantile of per-block latency plotted as "the tail" by fig_tail_latency_vs_workers.
+TAIL_QUANTILE = 0.999
+
 # Blocks are repacked in 1000-block batches; when a batch runs out of
 # transactions the final block of the batch is small. For deterministic-prebuilt
 # these tail blocks skew the per-block latency/throughput aggregates, so we drop
@@ -769,6 +772,88 @@ def fig_block_latency_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str)
     _save(fig, out_dir, name, fmt)
 
 
+def fig_block_latency_ccdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """Single-panel cross-executor complementary CDF of per-block latency at each
+    executor's max worker count: the share of blocks, in percent, at least as slow
+    as x. Both axes are logarithmic so the tail, not the bulk, is legible; each
+    curve ends at its slowest block (y = 100/blocks). Same panel size and margins as
+    the vs-workers figures, and no in-plot legend (the shared executor legend strip
+    identifies the colors)."""
+    metric, name = "block_latency_ms", "block-latency-ccdf-cross-executor"
+    parallel = all_runs.loc[all_runs["executor"] != "serial"]
+    if parallel.empty:
+        return
+    fig, ax = plt.subplots(figsize=(1.875, 1.0))
+    floor = 1.0
+    for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
+        subset = parallel.loc[parallel["executor"] == executor]
+        mw = int(subset["workers"].max())
+        xs, cdf = _cdf(subset.loc[subset["workers"] == mw, metric])
+        if len(xs) == 0:
+            continue
+        # Fraction of blocks with latency >= xs[i]: (n - i) / n, i.e. 1 - cdf + 1/n.
+        ccdf = 1.0 - cdf + 1.0 / len(xs)
+        floor = min(floor, 1.0 / len(xs))
+        ax.plot(xs / 1000.0, 100.0 * ccdf, color=EXECUTOR_COLORS.get(executor, "#888888"),
+                label=f"{EXECUTOR_LABELS.get(executor, executor)} ({mw}w)")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(left=0.1, right=6)
+    ax.set_xticks([0.1, 0.3, 1, 3])
+    ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.xaxis.set_minor_locator(ticker.NullLocator())
+    # Percent with plain tick labels ("0.01", "1", "100") rather than powers of
+    # ten, which need a much wider left margin. The top limit leaves room for
+    # the "100" label inside the figure.
+    ax.set_ylim(bottom=100.0 * floor / 2, top=200)
+    ax.set_yticks([0.01, 1, 100])
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.yaxis.set_minor_locator(ticker.NullLocator())
+    ax.set_xlabel("Block time (s)", labelpad=0)
+    ax.set_ylabel("CCDF (%)", labelpad=0)
+    # Left margin a touch wider than the vs-workers figures (0.165): "0.01" is
+    # one character wider than their tick labels.
+    plt.subplots_adjust(left=0.19, right=0.99, top=0.99, bottom=0.27)
+    _save(fig, out_dir, name, fmt)
+
+
+def fig_tail_latency_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
+    """One line per parallel engine: the TAIL_QUANTILE (P99.9) of per-block latency
+    vs worker count; serial as a horizontal dashed reference. Same layout as
+    fig_throughput_vs_workers. A quantile rather than the maximum, because a single
+    oversized block (some block-level runs carry a few) sets the maximum."""
+    parallel = all_runs.loc[all_runs["executor"] != "serial"]
+    if parallel.empty:
+        return
+    fig, ax = plt.subplots(figsize=(1.875, 1))
+    for executor in [e for e in EXECUTOR_ORDER if e in set(parallel["executor"].unique())]:
+        subset = parallel.loc[parallel["executor"] == executor]
+        xs, ys = [], []
+        for wv, group in subset.groupby("workers", sort=True):
+            tail = group["block_latency_ms"].quantile(TAIL_QUANTILE)
+            if np.isfinite(tail):
+                xs.append(int(wv))
+                ys.append(float(tail) / 1000.0)
+        if xs:
+            ax.plot(xs, ys, color=EXECUTOR_COLORS.get(executor, "#888888"),
+                    marker=EXECUTOR_MARKERS.get(executor, "o"),
+                    label=EXECUTOR_LABELS.get(executor, executor))
+    serial = all_runs.loc[all_runs["executor"] == "serial"]
+    if not serial.empty:
+        ax.axhline(float(serial["block_latency_ms"].quantile(TAIL_QUANTILE)) / 1000.0,
+                   color=EXECUTOR_COLORS["serial"], linestyle="--", label="Serial")
+    ax.set_xticks(sorted(int(w) for w in parallel["workers"].unique() if w > 0))
+    ax.set_xlabel("Workers", labelpad=0)
+    ax.set_ylabel(f"P{TAIL_QUANTILE * 100:g} (s)", labelpad=0.5)
+    ax.set_ylim(bottom=0)
+    # Whole-second ticks only, so the labels fit the margins the other
+    # vs-workers figures use.
+    ax.yaxis.set_major_locator(ticker.MultipleLocator(1))
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    plt.subplots_adjust(left=0.165, right=0.99, top=0.99, bottom=0.27)
+    _save(fig, out_dir, "tail-latency-vs-workers", fmt)
+
+
 def fig_block_throughput_cdf_cross(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     """Single-panel cross-executor CDF of per-block throughput at each executor's max
     worker count; serial overlaid as the baseline."""
@@ -814,9 +899,22 @@ def fig_executor_legend(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None
         handles.append(Line2D([], [], color=EXECUTOR_COLORS["serial"], linestyle="--",
                               label="Serial"))
     fig = plt.figure(figsize=(4.2, 0.11))
-    fig.legend(handles=handles,  loc="lower center", bbox_to_anchor=(0.50, -0.38), ncol=len(handles), 
+    fig.legend(handles=handles,  loc="lower center", bbox_to_anchor=(0.50, -0.38), ncol=len(handles),
                handletextpad=0.2, handlelength=0.9, columnspacing=0.3, borderaxespad=0)
     _save(fig, out_dir, "executor-legend", fmt)
+
+    # Two-row variant for single-column figures, where the one-row strip would
+    # have to shrink below a readable size. Matplotlib fills legend columns top
+    # to bottom, so reorder the handles to keep the strip's reading order (left
+    # to right, then the second row).
+    nrows = 2
+    ncol = -(-len(handles) // nrows)
+    by_column = [handles[r * ncol + c] for c in range(ncol) for r in range(nrows)
+                 if r * ncol + c < len(handles)]
+    fig = plt.figure(figsize=(3.6, 0.26))
+    fig.legend(handles=by_column, loc="center", ncol=ncol, handletextpad=0.2,
+               handlelength=0.9, columnspacing=1.0, labelspacing=0.15, borderaxespad=0)
+    _save(fig, out_dir, "executor-legend-compact", fmt)
 
 
 def fig_throughput_vs_workers(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
@@ -1080,6 +1178,8 @@ def make_plots(all_runs: pd.DataFrame, out_dir: Path, fmt: str) -> None:
     # fig_block_throughput_cdf(all_runs, out_dir, fmt)
     # fig_block_latency_cdf_cross(all_runs, out_dir, fmt)
     # fig_block_throughput_cdf_cross(all_runs, out_dir, fmt)
+    fig_block_latency_ccdf_cross(all_runs, out_dir, fmt)
+    fig_tail_latency_vs_workers(all_runs, out_dir, fmt)
     fig_executor_legend(all_runs, out_dir, fmt)
     fig_throughput_vs_workers(all_runs, out_dir, fmt)
     fig_gas_throughput_vs_workers(all_runs, out_dir, fmt)

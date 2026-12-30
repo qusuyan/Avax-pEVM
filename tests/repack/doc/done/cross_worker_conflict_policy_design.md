@@ -13,9 +13,9 @@ prebuilt-schedule deterministic executor
 ## Goal
 
 When a candidate transaction conflicts with one or more transactions already
-placed in the current block, the existing `ConflictAwarePolicy` has only one
-option: append the candidate to the conflicting queue. If that queue is full
-the block emits.
+placed in the current block, the queue-based conflict-aware policy this design
+started from (since removed) has only one option: append the candidate to the
+conflicting queue. If that queue is full the block emits.
 
 The new policy takes a different approach. For every candidate, it computes
 two floors against the per-transaction record of previously placed
@@ -35,7 +35,7 @@ between E.endGas and V.startGas as a silent fast-forward.
 There is no same-queue conflict-append fallback: a candidate that does not fit
 anywhere is deferred to the pending queue.
 
-The motivation is throughput: the conflict-aware baseline pays a hard
+The motivation is throughput: the queue-based policy pays a hard
 serialization cost whenever two transactions touch overlapping state, even
 when the deterministic MVCC executor would happily run them on different
 workers as long as the second one starts after the first one commits.
@@ -101,7 +101,7 @@ to the relevant neighborhood.
 For a new candidate with read set `R` and write set `W`, the policy walks
 every previously placed tx `p` and accumulates:
 
-- `execFloor`: for any `p` with `Overlaps(R, p.WriteSet)` (R-vs-W),
+- `execFloor`: for any `p` where `R` overlaps `p.WriteSet` (R-vs-W),
   `execFloor = max(execFloor, p.V.startGas + 2)`. The `+2` produces
   `p.V.endGas + 1` under 1-gas validation: strictly greater than
   `p.V.endGas` in the gas field, which clears the predecessor's commit
@@ -109,8 +109,8 @@ every previously placed tx `p` and accumulates:
   See `statedb_mvcc_block_state.go`'s strict `newestBefore` and
   `commitVersionForWorkerGas`'s `txIndex+1` low bits.
 
-- `validateFloor`: for any `p` with `Overlaps(W, p.WriteSet)` (W-vs-W) or
-  `Overlaps(W, p.ReadSet)` (W-vs-R), `validateFloor = max(validateFloor,
+- `validateFloor`: for any `p` where `W` overlaps `p.WriteSet` (W-vs-W) or
+  `p.ReadSet` (W-vs-R), `validateFloor = max(validateFloor,
    p.V.startGas + 2)`. Same +2 lift, applied to the V placement instead of
   the E placement. Conceptually: the candidate's V must come strictly after
   the predecessor's V in the packed total order.
@@ -159,7 +159,7 @@ Per `PushCandidate(candidate)`:
 2. queueGasLimit = max(constraints.GasLimit, txGasLimit + 1)
    (oversized singleton handling: widen the per-worker limit to fit a single
     tx with tx.Gas() > constraints.GasLimit on an empty queue. Mirrors
-    SequentialFillPolicy / ConflictAwarePolicy.)
+    SequentialFillPolicy.)
 
 3. (eWorker, eStart) = chooseExecWorker(execFloor, txGasLimit, queueGasLimit)
    If eWorker < 0: handleNoFit and return.
@@ -358,28 +358,6 @@ block keys sort lexicographically before any `sch/` key.
 - **Pending replay.** Candidates rejected by the policy go through the
   existing pending queue and replay mechanism unchanged; recomputed floors
   on every push protect against staleness.
-
-## Relationship To `ConflictAwarePolicy`
-
-The new policy is not a strict extension of `ConflictAwarePolicy`. The two
-policies make different trade-offs on conflicting candidates:
-
-- `ConflictAwarePolicy` always finds a home for a conflicting candidate by
-  appending it to a conflicting queue (or, if every queue is full, emits the
-  block and lets the candidate seed the next one). The price is forced
-  same-worker serialization.
-- The new policy may decline to place a conflicting candidate at all if no
-  worker has room for it at the gated start gas, and defers it to the
-  pending queue. The cross-worker E/V split lets a single block extract
-  parallelism the conflict-aware policy cannot.
-
-Workloads with no conflicts (or where the cross-worker gate fits trivially
-within the per-worker gas limit) will see the new policy admit at least as
-many transactions per block as `ConflictAwarePolicy`. Workloads dominated by
-tight gas budgets and large conflicts may see the new policy defer
-candidates that `ConflictAwarePolicy` would have squeezed into a conflicting
-queue. Both policies remain available; the offline `pack` driver chooses
-between them by name (`cross_worker_conflict`).
 
 ## Implementation Sketch
 

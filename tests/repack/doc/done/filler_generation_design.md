@@ -296,8 +296,8 @@ on every future source for a condition only this one has; polling is enough.)
 - **Speculative execution cost.** Every offer is an EVM execution. A fill ends
   at the first seal or at exhaustion, so over the run the source costs at most
   `p` times the stream's executions. Per fill there is no bound: under a
-  multi-lane policy whose declines mark no queue (`GapDeferFrac` declines,
-  validation no-fits on high-floor fillers, probe-config taints) a fill can
+  multi-lane policy whose declines mark no queue (validation no-fits on
+  high-floor fillers) a fill can
   walk through many candidates before one fits or the block seals, spending
   one unit of supply per candidate and one execution per candidate that is
   not a duplicate-hash skip. `cw_lazyopen75` fills end by seal once every

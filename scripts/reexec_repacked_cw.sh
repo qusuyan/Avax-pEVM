@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# This script re-executes the blocks repacked with cross-worker using different executors.
+# This script re-executes the blocks repacked with the cross-worker policy (cw_lazyopen75) using different executors.
 # It serves as a baseline for evaluating deterministic executors.  
 
 WORK_DIR="/tmp/avalanche-reexecute"

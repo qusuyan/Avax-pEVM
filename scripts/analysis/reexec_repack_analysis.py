@@ -307,7 +307,7 @@ def parse_metadata(file_stem: str) -> dict[str, object]:
 # instrument forced emission) are the run's blocks all treated as voluntarily
 # emitted, with a note.
 def ibp_layout_for_stem(file_stem: str) -> str:
-    """'cross-worker' or 'sequential-fill' -- the repacked-block layout the given
+    """'cw-lazyopen75' or 'sequential-fill' -- the repacked-block layout the given
     run replayed, matching block_subdir_for_config in reexec_repacked.sh."""
     if (
         "deterministic-prebuilt" in file_stem

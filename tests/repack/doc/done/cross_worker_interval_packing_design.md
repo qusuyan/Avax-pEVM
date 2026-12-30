@@ -28,8 +28,9 @@ in the now-stranded `[0, floor)` window.
 Symptom on real workloads: a single conflicting transaction near the end
 of a packing window can ratchet every queue past `floor + txGasUsed`,
 leaving the lower range unused. The result is fewer transactions per
-emitted block than the conflict-aware policy admits, even though the
-cross-worker policy is supposed to win on conflict density.
+emitted block than the queue-based conflict-aware policy (since removed)
+admitted, even though the cross-worker policy is supposed to win on conflict
+density.
 
 The fix is to stop treating a queue as a monotone clock and start treating
 it as a *schedule* — a sorted set of placed intervals on the worker, with

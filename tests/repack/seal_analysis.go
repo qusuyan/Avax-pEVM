@@ -43,9 +43,6 @@ type SealBlockRecord struct {
 	DeferDistinct    int // distinct sequences deferred
 	DeferNoFitExec   int
 	DeferNoFitVal    int
-	DeferOrder       int
-	DeferGap         int
-	DeferOversized   int
 	MaxDeferGasLimit uint64
 
 	// PendingAfter is the builder's pending-queue length right after this block
@@ -135,12 +132,6 @@ func ReplaySealProbe(events []CaptureEvent, policy Policy, constraints Constrain
 					rec.DeferNoFitExec++
 				case CWReasonNoFitVal:
 					rec.DeferNoFitVal++
-				case CWReasonOrder:
-					rec.DeferOrder++
-				case CWReasonGap:
-					rec.DeferGap++
-				case CWReasonOversized:
-					rec.DeferOversized++
 				}
 				if ev.TxGasLimit > rec.MaxDeferGasLimit {
 					rec.MaxDeferGasLimit = ev.TxGasLimit

@@ -54,7 +54,7 @@ echo off | sudo tee /sys/devices/system/cpu/smt/control
 sudo cpupower frequency-set -g performance
 
 # BLOCK_DIR is a parent directory holding the per-layout repacked block
-# directories (e.g. sequential-fill-<workers>/ and cross-worker-<workers>/).
+# directories (e.g. sequential-fill-<workers>/ and cw-lazyopen75-<workers>/).
 if [[ -z "$BLOCK_DIR" ]]; then
     echo "Error: Missing block directory"
     exit 1

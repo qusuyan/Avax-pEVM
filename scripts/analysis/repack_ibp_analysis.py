@@ -16,7 +16,7 @@ per policy per worker count.
 
 Two packing policies appear in the production traces (others render automatically if
 present):
-  * ``cw-fill21k``      -- per-worker gas limit packing (a.k.a. cw_fillsender).
+  * ``cw-lazyopen75``   -- per-worker gas limit packing (a.k.a. cw_lazyopen75).
   * ``sequential-fill`` -- block-level gas limit packing (a.k.a. seqfill).
 
 Produces four figures (PDF by default; --format png for raster), each from its own
@@ -87,27 +87,22 @@ GAS_COLUMN = "total_gas"
 PER_WORKER_GAS_LIMIT = 20_000_000
 
 # ``<policy>-<workers>-ibp``. The policy may itself contain digits/hyphens (e.g.
-# ``cw-fill21k``); the trailing ``-<workers>-ibp`` is matched non-greedily off the end.
+# ``cw-lazyopen75``); the trailing ``-<workers>-ibp`` is matched non-greedily off the end.
 FILE_RE = re.compile(r"^(?P<policy>.+)-(?P<workers>\d+)-ibp$")
 
 # Human-readable legend label per packing policy, named after its block-building
-# mechanism (mirrors IBP_PACKINGS in repack_sweep_analysis.py). ``cross-worker`` is the
-# layout-name alias the production-trace IBP files use for the per-worker gas-limit
-# policy (see block_subdir_for_config in reexec_repacked.sh); it labels the same as
-# ``cw-fill21k``. Unknown policies fall back to the raw policy string.
+# mechanism (mirrors IBP_PACKINGS in repack_sweep_analysis.py). Unknown policies fall
+# back to the raw policy string.
 POLICY_LABELS = {
-    "cw-fill21k": "Per-worker",
     "cw-lazyopen75": "Per-worker",
-    "cross-worker": "Per-worker",
     "sequential-fill": "Block-level",
 }
 
 # Canonical plotting/legend/panel order for the packing policies, matching IBP_PACKINGS
 # in repack_sweep_analysis.py (Block-level Gas Limit before Per-worker Gas Limit) so the
 # policies appear in the same order across every figure. Policies not listed here are
-# ordered after these, alphabetically. cw-fill21k and cross-worker are the two names for
-# the per-worker policy across datasets.
-POLICY_ORDER = ("sequential-fill", "cw-fill21k", "cross-worker", "cw-lazyopen75")
+# ordered after these, alphabetically.
+POLICY_ORDER = ("sequential-fill", "cw-lazyopen75")
 
 # Fixed (line color, marker) per packing policy, so a policy renders in ONE identity in
 # every figure regardless of how many policies are present or their sort order -- the
@@ -116,14 +111,12 @@ POLICY_ORDER = ("sequential-fill", "cw-fill21k", "cross-worker", "cw-lazyopen75"
 # o/s/^/D/v/P markers in reexec_repack_analysis.py / repack_sweep_analysis.py /
 # microbench_analysis.py) so a packing-policy line can never be mistaken for an
 # executor line: Block-level Gas Limit is teal+X, Per-worker Gas Limit is
-# magenta+pentagon (the ``cross-worker`` layout alias shares the per-worker style).
+# magenta+pentagon.
 # Kept in sync with PACKING_STYLE in repack_sweep_analysis.py so a policy reads the
 # same across the synthetic-sweep and production-trace IBP figures.
 POLICY_STYLE = {
     "sequential-fill": ("tab:cyan", "X"),  # Block-level Gas Limit
-    "cw-fill21k": ("tab:brown", "p"),       # Per-worker Gas Limit
     "cw-lazyopen75": ("tab:brown", "p"),       # Per-worker Gas Limit
-    "cross-worker": ("tab:brown", "p"),     # Per-worker Gas Limit (layout alias)
 }
 # Distinct (color, marker) pairs for any policy not named in POLICY_STYLE, assigned by
 # first-seen position. Kept clear of the fixed policy colors above AND of the executor
@@ -148,7 +141,7 @@ WORKER_COLOR_CYCLE = [
 
 # fig_ibp_over_blocks zooms into a single (policy, worker) IBP trace over a fixed
 # block-index window. Tune these to change which case / range is shown.
-OVER_BLOCKS_POLICY = "cw-fill21k"
+OVER_BLOCKS_POLICY = "cw-lazyopen75"
 OVER_BLOCKS_WORKERS = 8
 OVER_BLOCKS_BLOCK_RANGE = (1080, 1200)
 

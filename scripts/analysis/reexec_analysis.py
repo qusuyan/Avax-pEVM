@@ -115,10 +115,14 @@ IBP_WORKERS_RE = re.compile(r"-(\d+)$")
 # (forced=0) or cut under duress (forced=1, e.g. the packer ran out of
 # transactions at a batch boundary).
 def ibp_layout_for_stem(file_stem: str) -> str:
-    """'cross-worker' or 'sequential-fill' -- the repacked-block layout the given
+    """'cw-lazyopen75' or 'sequential-fill' -- the repacked-block layout the given
     run replayed, matching block_subdir_for_config in reexec_repacked.sh."""
-    if "deterministic-prebuilt" in file_stem or "deterministic-delta" in file_stem:
-        return "cross-worker"
+    if (
+        "deterministic-prebuilt" in file_stem
+        or "deterministic-delta" in file_stem
+        or "deterministic-block-stm" in file_stem
+    ):
+        return "cw-lazyopen75"
     return "sequential-fill"
 
 
@@ -198,7 +202,7 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Directory containing the IBP (in-block-parallelism) metadata CSVs "
-        "({cross-worker,sequential-fill}-{workers}-ibp.csv). Consulted by "
+        "({cw-lazyopen75,sequential-fill}-{workers}-ibp.csv). Consulted by "
         "--voluntary-only to look up each block's `forced` flag "
         "(default: <directory>/../ibp).",
     )

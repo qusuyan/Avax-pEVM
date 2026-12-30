@@ -108,9 +108,9 @@ Rules:
 
 ## Conflict-Aware Saturation Plan
 
-For `conflict_aware`, we should start emitting a block early once the current
-logical block is saturated, rather than waiting only for `EndTxnBatch()` or
-`Finish()`.
+For the queue-based conflict-aware policy (since removed), we should start
+emitting a block early once the current logical block is saturated, rather than
+waiting only for `EndTxnBatch()` or `Finish()`.
 
 The concrete plan is:
 
@@ -257,18 +257,6 @@ But we should keep:
 - sequential: oversized tx starts a larger current block
 - pending tx retry after an emitted block
 - finish/drain behavior with non-empty pending queue
-- conflict-aware: deferred tx is re-executed on fresh state before later
-  inclusion
-- conflict-aware: non-conflicting txs spread across worker queues in the same
-  block
-- conflict-aware: read-after-write conflicts force placement onto the same
-  queue / later start gas
-- conflict-aware: once every queue is gas-saturated, `PushCandidate` emits the
-  current block immediately
-- conflict-aware: if placement fails due to conflict but at least one queue is
-  not gas-saturated, the candidate is deferred without emitting
-- conflict-aware: oversized tx can still expand the block gas limit when an
-  empty queue exists, and does not falsely mark all queues full
 
 ## Current Risk Areas
 

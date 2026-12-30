@@ -7,17 +7,18 @@ import (
 	"github.com/ava-labs/avalanchego/tests/reexecute"
 )
 
-// newCrossWorkerPolicy builds the cross-worker baseline (ExecMinGap + ValMinGap)
-// via the tunable policy. The standalone CrossWorkerConflictPolicy was removed
-// once it became an exact special case of CrossWorkerTunablePolicy; this config
-// reproduces its placement, so the assertions in this file are unchanged.
+// newCrossWorkerPolicy builds the registered cross-worker policy
+// (cw_lazyopen75). Tests that pin an exact placement use at most three
+// workers, where ceil(0.75*W) = W pre-opens every lane: an execution task then
+// takes the earliest feasible start gas (ties to the lowest worker ID), and a
+// validation task stays on its execution worker when it fits there.
 func newCrossWorkerPolicy(t *testing.T, workers uint64, gasLimit uint64) *CrossWorkerTunablePolicy {
 	t.Helper()
 	policy, err := NewCrossWorkerTunablePolicy(Constraints{
 		Workers:          workers,
 		GasLimit:         gasLimit,
 		LookaheadBatches: 1,
-	}, CrossWorkerTunableConfig{PolicyName: "cw_baseline", Exec: ExecMinGap, Val: ValMinGap})
+	}, tunableConfigs["cw_lazyopen75"])
 	if err != nil {
 		t.Fatalf("new cross-worker policy: %v", err)
 	}
@@ -62,8 +63,8 @@ func TestCrossWorkerNoConflictPlacesOnLeastLoadedWorker(t *testing.T) {
 	if block.Txs[0].Execute.WorkerID == block.Txs[1].Execute.WorkerID {
 		t.Fatalf("expected independent txs on different workers, got placements %+v", block.Txs)
 	}
-	// Per-tx invariants. E and V may land on different workers under the
-	// least-wasted-gas ranking; only require that V clears E's commit
+	// Per-tx invariants. E and V may land on different workers when V does
+	// not fit on E's worker; only require that V clears E's commit
 	// position (V.startGas > E.endGas in the gas field) and that V consumes
 	// the budgeted 1 gas.
 	for i, tx := range block.Txs {
@@ -97,9 +98,9 @@ func TestCrossWorkerSingleConflictPlacesAtPredecessorValEndGasPlusOne(t *testing
 	}
 	// First tx's V.startGas = E.endGas + 1 = 41 (universal idle gap so V
 	// always clears E.execCompletionPos in packed order). V.endGas = 42.
-	// R-vs-W floor for second.E = first.V.endGas + 1 = 43. The least-wasted-
-	// gas ranking may stack second on the same worker as first; the worker
-	// assignment is not load-bearing here — only the gas floor matters.
+	// R-vs-W floor for second.E = first.V.endGas + 1 = 43. The policy may
+	// stack second on the same worker as first; the worker assignment is
+	// not load-bearing here — only the gas floor matters.
 	prevValEnd := uint64(40) + 1 + validationGasPerTx
 	wantSecondStart := prevValEnd + 1
 	if block.Txs[1].Execute.StartGas != wantSecondStart {
@@ -375,7 +376,7 @@ func TestCrossWorkerDoesNotWidenForStipendBeyondTxGasLimit(t *testing.T) {
 }
 
 func TestCrossWorkerAdmitsOversizedSingletonByWideningQueueLimit(t *testing.T) {
-	// Mirrors SequentialFillPolicy/ConflictAwarePolicy: an oversized singleton
+	// Mirrors SequentialFillPolicy: an oversized singleton
 	// (tx.Gas() > constraints.GasLimit) lands in an empty queue by widening
 	// the per-worker gas limit just for this push. Without this, the candidate
 	// would deadlock in the pending queue forever.
@@ -666,18 +667,6 @@ func findBySequence(t *testing.T, block *PackedBlock, sequence uint64) *PackedTx
 	return nil
 }
 
-// =====================================================================
-// Interval-packing-specific tests (see
-// `doc/cross_worker_interval_packing_design.md`).
-//
-// The policy's per-worker schedule is a sorted list of `[startGas, endGas)`
-// intervals. A candidate's placement runs a gap search instead of appending
-// past a watermark, so a conflict-induced floor on one tx no longer
-// strands the queue's [0, floor) range for future non-conflicting txs.
-// These tests pin the invariants that motivated the refactor and the
-// hazards that motivated each guard.
-// =====================================================================
-
 // TestCrossWorkerIntervalFillsSubFloorGapForNonConflictingCandidate proves
 // that after a high-floor conflict tx forces a placement near the gas
 // limit, a subsequent non-conflicting candidate slots into the sub-floor
@@ -722,6 +711,18 @@ func TestCrossWorkerIntervalFillsSubFloorGapForNonConflictingCandidate(t *testin
 	}
 }
 
+// =====================================================================
+// Interval-packing-specific tests (see
+// `doc/cross_worker_interval_packing_design.md`).
+//
+// The policy's per-worker schedule is a sorted list of `[startGas, endGas)`
+// intervals. A candidate's placement runs a gap search instead of appending
+// past a watermark, so a conflict-induced floor on one tx no longer
+// strands the queue's [0, floor) range for future non-conflicting txs.
+// These tests pin the invariants that motivated the refactor and the
+// hazards that motivated each guard.
+// =====================================================================
+
 // TestCrossWorkerIntervalSecondConflicterFitsBelowFirstConflicter checks
 // that two conflicters that each induce different floors don't
 // monotonically ratchet a single queue — the second can fit in a gap the
@@ -745,9 +746,9 @@ func TestCrossWorkerIntervalSecondConflicterFitsBelowFirstConflicter(t *testing.
 	pushIncluded(t, policy, c, "c-reads-a")
 
 	// d reads slot:b. Its R-vs-W floor is b.V.endGas + 1 (on worker 1).
-	// Under the interval policy, d's worker selection considers the
-	// least-wasted-gas worker; if worker 0 has been used by c above the
-	// floor, then d on worker 1 above b.V.endGas is the natural fit.
+	// Under the interval policy, d's worker selection picks the earliest
+	// feasible start; if worker 0 has been used by c above the floor, then
+	// d on worker 1 above b.V.endGas is the natural fit.
 	d := candidateWithAccess(3, 100, 30, AccessSet{"slot:b": {}}, nil)
 	pushIncluded(t, policy, d, "d-reads-b")
 
@@ -1235,18 +1236,18 @@ func TestCrossWorkerIntervalMarkFullChecksSubFloorGaps(t *testing.T) {
 func TestCrossWorkerIntervalSkipAllowsLaterCandidateBelowFloor(t *testing.T) {
 	policy := newCrossWorkerPolicy(t, 2, 100)
 
-	// Two unrelated writers fill workers 0 and 1 with [0,40)+[41,42)
-	// (E + V, the latter from the +1 V floor) each.
+	// Two unrelated writers execute at [0,40) on workers 0 and 1. a
+	// validates at 41 on worker 0; b's validation, also floored at 41, is
+	// bumped to 43 on worker 1 by the Rule 3 collision rule.
 	a := candidateWithAccess(0, 40, 40, nil, AccessSet{"slot:a": {}})
 	b := candidateWithAccess(1, 40, 40, nil, AccessSet{"slot:b": {}})
 	pushIncluded(t, policy, a, "a")
 	pushIncluded(t, policy, b, "b")
-	// Each worker now has maxEnd=42.
+	// The workers' maxEnd are now 42 and 44.
 
 	// A new candidate reads BOTH slot:a and slot:b — R-vs-W against both
-	// → execFloor = max(a.V.startGas, b.V.startGas) + 2 = 43. txGasLimit
-	// = 80 cannot fit at floor=43 (43+80 > 100), and cannot fit anywhere
-	// else either ([0,40) and [42,100) are too small at 80). Push fails.
+	// → execFloor = max(a.V.startGas, b.V.startGas) + 2 = 45. txGasLimit
+	// = 80 cannot fit at or above that floor (45+80 > 100). Push fails.
 	doubleReader := candidateWithAccess(2, 80, 20, AccessSet{"slot:a": {}, "slot:b": {}}, nil)
 	res, err := policy.PushCandidate(doubleReader)
 	if err != nil {
@@ -1256,12 +1257,12 @@ func TestCrossWorkerIntervalSkipAllowsLaterCandidateBelowFloor(t *testing.T) {
 		t.Fatalf("doubleReader should be deferred")
 	}
 	if res.EmittedBlock != nil {
-		t.Fatalf("queues should NOT be marked full (maxEnd=42 < execFloor=43): got emission")
+		t.Fatalf("queues should NOT be marked full (every maxEnd < execFloor=45): got emission")
 	}
 
 	// Now a small non-conflicting candidate. It MUST find a slot below
-	// the (skipped) floor — concretely, in the [42, 100) tail of either
-	// worker. If markFullForCandidate had marked workers full, this push
+	// the (skipped) floor — concretely, at 42 on worker 0, right after a's
+	// validation. If markFullForCandidate had marked workers full, this push
 	// would trigger emission instead.
 	small := candidateWithAccess(3, 10, 5, nil, AccessSet{"slot:c": {}})
 	smallRes := pushIncluded(t, policy, small, "small-non-conflict")
@@ -1272,10 +1273,13 @@ func TestCrossWorkerIntervalSkipAllowsLaterCandidateBelowFloor(t *testing.T) {
 		t.Fatalf("force emit: %v", err)
 	}
 	smallPlacement := findBySequence(t, block, small.Sequence)
-	// small's E.startGas must be below the (skipped) high floor of 43,
-	// proving the queue's sub-floor space was reusable.
-	if smallPlacement.Execute.StartGas >= 43 {
-		t.Fatalf("small candidate should land below the high floor=43, got E.startGas=%d", smallPlacement.Execute.StartGas)
+	// small's E.startGas must be below the doubleReader's (skipped) floor,
+	// max(a.V.startGas, b.V.startGas) + 2, proving the queue's sub-floor
+	// space was reusable.
+	floor := max(findBySequence(t, block, a.Sequence).Validate.StartGas,
+		findBySequence(t, block, b.Sequence).Validate.StartGas) + 2
+	if smallPlacement.Execute.StartGas >= floor {
+		t.Fatalf("small candidate should land below the doubleReader's floor=%d, got E.startGas=%d", floor, smallPlacement.Execute.StartGas)
 	}
 }
 

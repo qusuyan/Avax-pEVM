@@ -214,7 +214,7 @@ def _f(x):
 # --- IBP (in-block-parallelism) metadata join (used only by --voluntary-only) --
 #
 # Unlike the reexec analysis -- where each executor replays the block layout it
-# would produce in production (deterministic* -> cross-worker, others ->
+# would produce in production (deterministic* -> cw-lazyopen75, others ->
 # sequential-fill) -- the overhead experiment replays ONE common block set for
 # every executor, built with the cross-worker packing policy. So every config here
 # joins to the cross-worker IBP metadata, whose `forced` column records whether
@@ -842,7 +842,7 @@ def main():
                          "restricted to blocks the packer emitted voluntarily "
                          "(forced=0 in the IBP metadata); force-emitted blocks are excluded")
     ap.add_argument("--ibp-dir", default=None,
-                    help="dir of cross-worker IBP metadata CSVs (cross-worker-{w}-ibp.csv) "
+                    help="dir of cross-worker IBP metadata CSVs (cw-lazyopen75-{w}-ibp.csv) "
                          "consulted by --voluntary-only for each block's `forced` flag "
                          "(default: <datadir>/../../ibp)")
     args = ap.parse_args()

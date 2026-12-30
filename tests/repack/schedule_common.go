@@ -7,10 +7,9 @@ import (
 )
 
 // schedule_common.go holds the deterministic-schedule / validation primitives
-// shared by BOTH schedule-emitting policies — ConflictAwarePolicy and
-// CrossWorkerTunablePolicy — plus the builder. Anything used by only one policy
-// family lives with that policy (the cross-worker interval primitives are in
-// cross_worker_tunable_helpers.go).
+// of the schedule-emitting policy, CrossWorkerTunablePolicy; the builder also
+// uses validationGasPerTx. The cross-worker interval primitives are in
+// cross_worker_tunable_helpers.go.
 
 // validationGasPerTx is the per-tx scheduler gas charged to validation. Under
 // the no-re-execution and zero-commit-gas assumptions documented in

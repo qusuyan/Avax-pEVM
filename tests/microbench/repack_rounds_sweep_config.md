@@ -26,7 +26,7 @@ executor (see the regex below to narrow). Data file: `repack_rounds_sweep.csv`.
 - **zipf** ∈ {0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0} — contract-selection skew (= conflict rate, given NumKeys=1).
 - **packing × executor** — sweep through packing first so we don't pack txns multiple times for evaluation:
   - seqfill × {serial, sequential-validate, block-stm, deterministic}
-  - cw_fillsender × {serial, sequential-validate, block-stm, deterministic, deterministic-prebuilt}
+  - cwlazyopen (`cw_lazyopen75`) × {deterministic, deterministic-prebuilt, deterministic-block-stm}
 - **workers** ∈ {1, 2, 4, 6, 8} — number of workers for different parallel executor types 
 
 ## Columns
@@ -72,9 +72,9 @@ row per cell). Grouped by what coreth reports:
 - `-benchtime 1x` (single iteration per cell — directional; expect a few % noise).
 - Runs executed solo (no concurrent benchmarks) so execTime/throughput is uncontended.
 - Each (zipf, packing, worker count) is packed **once** and replayed under every applicable executor, so `ibp*`/`blockGasUtil*`/`drop*` are shared across the executors of a packing.
-- Filter regex (full sweep): `BenchmarkRepackEndToEndMicrobench/`. Narrow by appending `zipf_1.00/`, a packing (`seqfill`/`cwfillsender`), an executor, or `/w8$`.
+- Filter regex (full sweep): `BenchmarkRepackEndToEndMicrobench/`. Narrow by appending `zipf_1.00/`, a packing (`seqfill`/`cwlazyopen`), an executor, or `/w8$`.
 
 ## Pipeline
 1. Run: `go test ./tests/microbench/ -run '^$' -bench BenchmarkRepackEndToEndMicrobench/ -benchtime 1x -timeout 21600s > repack_zipf_sweep.raw.txt`
 2. CSV: `python3 tests/microbench/parse_repack_sweep.py repack_zipf_sweep.raw.txt repack_zipf_sweep.csv`
-3. Plots: `python3 scripts/analysis/repack_sweep_analysis.py` → 2 sweeps × 2 comparison sets × 6 metrics (24 plots; hardware-metric plots auto-skip until the CSV carries the `cpu*`/`disk*` columns). Add `--dry-run` to print the series without matplotlib.
+3. Plots: `python3 scripts/analysis/repack_sweep_analysis.py` → one plot per sweep × comparison set × metric (one comparison set; hardware-metric plots auto-skip until the CSV carries the `cpu*`/`disk*` columns). Add `--dry-run` to print the series without matplotlib.

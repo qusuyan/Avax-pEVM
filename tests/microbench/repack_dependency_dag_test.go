@@ -123,14 +123,12 @@ func requireSameDAG(t *testing.T, policy string, height uint64, want, got *block
 // through every repack policy with DAG emission on and checks, per emitted
 // block: a DAG is present and describes the block; its longest path relates
 // to the policy's LongestChain as documented (equal for the cross-worker
-// policies, which follow both write sets; never shorter for sequential_fill,
+// policy, which follows both write sets; never shorter for sequential_fill,
 // whose chain ignores delta writers); and it equals the DAG an independent
 // sequential re-execution derives.
 func TestRepackEmittedDependencyDAGsMatchOracle(t *testing.T) {
 	for _, policy := range []string{
 		packingPolicySequentialFill,
-		packingPolicyCrossWorker,
-		packingPolicyCrossWorkerFoldWAW,
 		packingPolicyLazyOpen,
 	} {
 		t.Run(policy, func(t *testing.T) {

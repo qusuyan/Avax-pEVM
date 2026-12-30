@@ -1177,10 +1177,10 @@ Landed:
 - Microbench matrix: `deterministic-block-stm_{base,delta}_w{1,2,4,6,8}`
   executor cases in `tests/microbench/benchmark_test.go`, and the
   per-packing executor map in `tests/microbench/repack_e2e_test.go`, where
-  it replays the cross-worker packings (`cross_worker_foldwaw`,
-  `cw_lazyopen75`) alongside `deterministic` and `deterministic-prebuilt` —
-  comparing re-execution counts and claim-gate spin overhead against those
-  and the `block-stm`/`sequential-validate`/serial cells.
+  it replays the cross-worker packing (`cw_lazyopen75`) alongside
+  `deterministic` and `deterministic-prebuilt` — comparing re-execution
+  counts and claim-gate spin overhead against those and the
+  `block-stm`/`sequential-validate`/serial cells.
 
 ## Open Questions
 

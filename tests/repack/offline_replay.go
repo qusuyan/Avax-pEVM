@@ -157,21 +157,6 @@ func (a *offlineAssembler) EmitCurrent(packed *PackedBlock, schedule *blockexecu
 
 func (a *offlineAssembler) Close() error { return nil }
 
-// ReplayCapture runs the given policy over a captured stream and returns the
-// packing summary. See ReplayCaptureDetailed for per-block utilizations.
-func ReplayCapture(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64) (Summary, error) {
-	summary, _, err := ReplayCaptureDetailed(events, policy, constraints, startHeight)
-	return summary, err
-}
-
-// ReplayCaptureDetailed runs the given policy over a captured stream with the
-// default ReplayOptions (FIFO pending order, max-age emission).
-// See ReplayCaptureWithOptions for the knobs.
-func ReplayCaptureDetailed(events []CaptureEvent, policy Policy, constraints Constraints, startHeight uint64) (Summary, []float64, error) {
-	summary, perBlock, _, err := ReplayCaptureWithOptions(events, policy, constraints, startHeight, ReplayOptions{})
-	return summary, perBlock, err
-}
-
 // ReplayOptions tunes the offline replay's builder behavior.
 type ReplayOptions struct {
 	PendingOrder PendingOrder

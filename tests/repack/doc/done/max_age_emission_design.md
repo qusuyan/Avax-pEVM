@@ -52,12 +52,8 @@ source height on every rebuild-path driver. What is missing is (a) the *oldest* 
 the open block, and (b) an emission strategy that looks at ages instead of counting
 boundaries.
 
-Policies (`sequential_fill`, `conflict_aware`, `cross_worker_*`) hold no
-candidate buffer other than their open block and have no batch or lookahead state. The
-cross-worker policies keep per-block probe taint sets that can refuse a re-offered tx
-until the block seals; §5.2's second case covers that: the builder force-seals the open
-block and re-offers the stale tx against the fresh one, whose taint sets are empty.
-Policies do not change.
+Policies (`sequential_fill`, `cw_lazyopen75`) hold no candidate buffer other than their
+open block and have no batch or lookahead state. Policies do not change.
 
 ### Why the barrier is the wrong shape
 
@@ -408,7 +404,7 @@ schedule per block, so nothing observes the partition.
   `NewTxnBatchBuilder` + `fakeAssembler` directly, so no hook into
   `ReplayCaptureWithOptions` is needed): a synthetic stream of a few hundred txs over
   ~40 batches using `senderBySeq` for same-sender chains and `metadataBySeq` for
-  overlapping keys, run under `sequential_fill` and `cw_baseline` with `L` in
+  overlapping keys, run under `sequential_fill` and a cross-worker policy with `L` in
   `{2, 5, 15}`. The test tracks `D`, the ID of the most recent `EndTxnBatch` that has
   returned; no assertion is made until the first one returns (do not initialize `D = 0`).
   Afterwards, for every tx in every emitted block, whenever it is emitted (`ProcessTx`,
@@ -501,17 +497,18 @@ Everything in §6 landed as written, with these deviations and additions:
   deterministic unit test: `TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock`.
 - The scripted boundary test is named `...BoundaryStalePendingPulledIntoOpenBlock` (not
   "topped off", which this package uses for the filler retry pass).
-- The end-to-end invariant test runs 36 configurations: three policies (`sequential_fill`,
-  `cw_baseline`, `cw_fill21k`) × `L` in `{2, 5, 15}` × pending order (FIFO,
-  gas-desc) × two block shapes. "wide" sizes the block to outlive `L` batches and asserts
-  every configuration saw stale boundaries and forced boundary blocks; "tight" sizes it to
-  fill in about `L/2` batches and asserts every deferring policy carried pending across a
-  boundary; every deferring policy must also have had a stale pending entry at some
-  boundary in at least one configuration, so the stale-pending replay ran against each real
-  policy. Every synthetic transaction reads and writes a per-sender key, as real
-  transactions do through nonce and balance; without it the cross-worker schedulers
-  legitimately reorder a sender's transactions within a block and the sender-order check
-  fails.
+- The end-to-end invariant test ran 36 configurations: three policies (`sequential_fill`
+  and two cross-worker configurations, since removed) × `L` in `{2, 5, 15}` × pending
+  order (FIFO, gas-desc) × two block shapes. "wide" sizes the block to outlive `L` batches
+  and asserts every configuration saw stale boundaries and forced boundary blocks; "tight"
+  sizes it to fill in about `L/2` batches and asserted every deferring policy carried
+  pending across a boundary; every deferring policy also had to have a stale pending entry
+  at some boundary in at least one configuration, so the stale-pending replay ran against
+  each real policy. The test now runs `sequential_fill` only, which never carries pending
+  across a boundary, so those deferring-policy checks are gone. Every synthetic
+  transaction reads and writes a per-sender key, as real transactions do through nonce
+  and balance; without it the cross-worker schedulers legitimately reorder a sender's
+  transactions within a block and the sender-order check fails.
 - The test flag style in `sealprobe` and `ibp_explore` is lowercase and unterminated, matching
   their sibling flags; the help text itself is "Maximum number of source blocks a
   transaction may wait before the builder seals it into a block (1 = seal every source

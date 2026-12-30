@@ -8,8 +8,8 @@ import (
 // This file holds the cross-worker tunable policy's interval-scheduling
 // primitives — the per-worker schedule (crossQueueState), the gap searches
 // (findGap / findValGapWith), and their small helpers. They are used only by
-// CrossWorkerTunablePolicy (and its tests). The primitives genuinely shared with
-// the other schedule-emitting policy (ConflictAwarePolicy) — validationGasPerTx,
+// CrossWorkerTunablePolicy (and its tests). The validation and schedule
+// primitives — validationGasPerTx (which the builder also uses),
 // resolveValCollisions, scheduleFromBlock — live in schedule_common.go.
 
 // queueEntry is one placed task footprint on a worker, a half-open interval

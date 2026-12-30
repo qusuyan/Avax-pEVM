@@ -784,21 +784,17 @@ func TestFillIsSinglePass(t *testing.T) {
 }
 
 // TestFillCrossWorkerSealsWhenFull runs the fill against the real multi-lane
-// policies. With a 50_000 per-worker limit a lane holds two 21_000-gas executions
-// plus their validation slots (the third would end past the limit), so a block
-// holds 2*W transactions. The next filler is floor-free and fits nowhere, which
-// marks every queue and seals the block during the fill.
+// policy (cw_lazyopen75). With a 50_000 per-worker limit a lane holds two
+// 21_000-gas executions plus their validation slots (the third would end past
+// the limit), so a block holds 2*W transactions. The next filler is floor-free
+// and fits nowhere, which marks every queue and seals the block during the fill.
 func TestFillCrossWorkerSealsWhenFull(t *testing.T) {
 	for _, tc := range []struct {
 		policy  string
 		workers uint64
 	}{
-		{"cross_worker", 2},
-		// ExecLazyOpen with ceil(0.75*4) = 3 warm lanes and one reserve lane.
+		// Lazy lane opening with ceil(0.75*4) = 3 warm lanes and one reserve lane.
 		{"cw_lazyopen75", 4},
-		// Watermark queues: fillers stack above the watermarks, and a
-		// non-conflicting no-fit marks every queue and seals.
-		{"conflict_aware", 2},
 	} {
 		t.Run(tc.policy, func(t *testing.T) {
 			policy, err := NewPolicyByName(tc.policy, Constraints{Workers: tc.workers, GasLimit: 50_000, LookaheadBatches: 8})

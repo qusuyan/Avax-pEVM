@@ -30,8 +30,8 @@ var coinbase = AccessSet{"object:coinbase:1": {}}
 // With pred placed first at gasUsed=40, its V.startGas = E.endGas+1 = 41, so any
 // successor the policy treats as conflicting on a shared key is gated to
 // pred.V.startGas+2 = 43. A successor that is NOT gated lands its V strictly
-// below that floor (the baseline policy's min-gap V placement drops it into the
-// gap below pred's V). So "V.startGas == 43" means gated and "V.startGas < 43"
+// below that floor (it validates on its own worker right after its execution,
+// at E.endGas+1). So "V.startGas == 43" means gated and "V.startGas < 43"
 // means free — that is the invariant these tests pin down.
 const predGatedFloor = 43
 
@@ -60,30 +60,6 @@ func TestCommutativeDeltaVsDeltaDoesNotConflict(t *testing.T) {
 	}
 	if c.Execute.WorkerID == findBySequence(t, block, pred.Sequence).Execute.WorkerID {
 		t.Fatalf("delta-vs-delta should spread across workers, both on %d", c.Execute.WorkerID)
-	}
-}
-
-// TestConflictAwareCommutativeDeltaSpreadsAcrossWorkers: the conflict_aware queue
-// model must not funnel two coinbase-only increments onto one queue.
-func TestConflictAwareCommutativeDeltaSpreadsAcrossWorkers(t *testing.T) {
-	policy, err := NewConflictAwarePolicy(Constraints{Workers: 2, GasLimit: 100, LookaheadBatches: 1})
-	if err != nil {
-		t.Fatalf("new conflict-aware policy: %v", err)
-	}
-	a := candidateComm(0, 40, 30, AccessSet{"slot:a": {}}, AccessSet{"slot:a": {}}, coinbase)
-	b := candidateComm(1, 40, 20, AccessSet{"slot:b": {}}, AccessSet{"slot:b": {}}, coinbase)
-	if r, err := policy.PushCandidate(a); err != nil || !r.CandidateIncluded {
-		t.Fatalf("push a: %v %+v", err, r)
-	}
-	if r, err := policy.PushCandidate(b); err != nil || !r.CandidateIncluded {
-		t.Fatalf("push b: %v %+v", err, r)
-	}
-	out, _, err := policy.ForceEmitCurrent()
-	if err != nil || out == nil || len(out.Txs) != 2 {
-		t.Fatalf("emit: %v %+v", err, out)
-	}
-	if out.Txs[0].Execute.WorkerID == out.Txs[1].Execute.WorkerID {
-		t.Fatalf("expected commutative-delta txs to spread across workers, got %+v", out.Txs)
 	}
 }
 

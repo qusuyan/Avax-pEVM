@@ -24,8 +24,8 @@ import (
 )
 
 // crossWorkerCase is a self-contained end-to-end setup that builds a chain of
-// repacked blocks using the CrossWorkerConflictPolicy and captures the matching
-// schedule for each emitted block. The schedules are then fed into the
+// repacked blocks using the cross-worker policy (cw_lazyopen75) and captures
+// the matching schedule for each emitted block. The schedules are then fed into the
 // prebuilt-schedule deterministic executor on a fresh chain to verify that:
 //
 //   - the schedules pass the executor's parser (well-formedness from the policy
@@ -43,31 +43,13 @@ type crossWorkerCase struct {
 
 func newCrossWorkerCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
 	t.Helper()
-	// cw_baseline is the cross-worker baseline config (the standalone
-	// CrossWorkerConflictPolicy was removed as an exact special case).
-	policy, err := repack.NewPolicyByName("cw_baseline", repack.Constraints{
+	policy, err := repack.NewPolicyByName("cw_lazyopen75", repack.Constraints{
 		Workers:          workers,
 		GasLimit:         perWorkerGas,
 		LookaheadBatches: 1,
 	})
 	if err != nil {
 		t.Fatalf("new cross-worker policy: %v", err)
-	}
-	return buildRepackCase(t, policy, numContracts, txnsPerBlock, txBlocks, op, perWorkerGas, blockGasLimit)
-}
-
-// newConflictAwareCase mirrors newCrossWorkerCase but drives the
-// ConflictAwarePolicy, whose schedules place each tx's V on the same worker as
-// its E.
-func newConflictAwareCase(t *testing.T, numContracts, txnsPerBlock, txBlocks int, op OperationType, workers uint64, perWorkerGas uint64, blockGasLimit uint64) *crossWorkerCase {
-	t.Helper()
-	policy, err := repack.NewConflictAwarePolicy(repack.Constraints{
-		Workers:          workers,
-		GasLimit:         perWorkerGas,
-		LookaheadBatches: 1,
-	})
-	if err != nil {
-		t.Fatalf("new conflict-aware policy: %v", err)
 	}
 	return buildRepackCase(t, policy, numContracts, txnsPerBlock, txBlocks, op, perWorkerGas, blockGasLimit)
 }
@@ -189,7 +171,7 @@ func buildRepackCase(t *testing.T, policy repack.Policy, numContracts, txnsPerBl
 	collect := func(emitted []*repack.EmittedBlock) {
 		for _, eb := range emitted {
 			if eb.Schedule == nil {
-				t.Fatalf("CrossWorkerConflictPolicy emitted block %d without a schedule", eb.Block.NumberU64())
+				t.Fatalf("policy %s emitted block %d without a schedule", policy.Name(), eb.Block.NumberU64())
 			}
 			benchBlocks = append(benchBlocks, eb.Block)
 			schedules = append(schedules, eb.Schedule)
@@ -282,8 +264,8 @@ func runChainWithVMConfig(t *testing.T, c *crossWorkerCase, vmCfg vm.Config, bef
 
 // sequentialScheduleForBlock builds a trivial single-worker schedule that the
 // prebuilt-schedule executor accepts for any block. Used for the test's deploy
-// blocks (which were not produced by CrossWorkerConflictPolicy and so do not
-// carry their own schedule). Every E(i) is reserved using tx.Gas() as an
+// blocks (which were not produced by the packing policy and so do not carry
+// their own schedule). Every E(i) is reserved using tx.Gas() as an
 // upper bound on actual consumption so the executor's Rule 1 advance is never
 // asked to step backwards.
 func sequentialScheduleForBlock(block *types.Block) *blockexecutor.Schedule {

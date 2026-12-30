@@ -21,13 +21,12 @@ import (
 // already-committed writers), and the final order is the policy's:
 // sequential_fill emits in inclusion order (Txs is appended per included
 // push and never sorted, so final order is commit order);
-// cross_worker and conflict_aware sort by validation position
-// (SortByValidatePosition) and place a reader's validation after every prior
-// writer's (cross_worker: execFloor from priorWriteV / priorCommWriteV;
-// conflict_aware: the busiest conflicting queue). A policy that placed a
-// reader before one of its writers would hand out a block that fails
-// re-execution on its reused receipts, and here it would silently lose that
-// edge (see blockexecutor.BuildDependencyDAG).
+// the cross-worker policy (cw_lazyopen75) sorts by validation position
+// (SortByValidatePosition) and places a reader's validation after every
+// prior writer's (execFloor from priorWriteV / priorCommWriteV). A policy
+// that placed a reader before one of its writers would hand out a block that
+// fails re-execution on its reused receipts, and here it would silently lose
+// that edge (see blockexecutor.BuildDependencyDAG).
 func BuildDependencyDAG(txs []PackedTx) (*blockexecutor.DependencyDAG, error) {
 	access := make([]blockexecutor.TxAccessSets, len(txs))
 	for i := range txs {

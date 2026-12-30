@@ -9,7 +9,7 @@ This document is intentionally separate from the deterministic parallel EVM desi
 The implemented slice lives under `tests/repack` and includes:
 
 - a common candidate and speculative metadata model
-- `sequential_fill` and `conflict_aware` policies
+- `sequential_fill` and a queue-based conflict-aware policy (since removed)
 - bounded transaction-batch lookahead handling
 - builder-owned pending replay and draining
 - speculative execution against the evolving repacked-chain state
@@ -88,7 +88,7 @@ This speculative metadata is used only for placement and packing decisions.
 
 ### Rule 1: Conflicting Transactions Must Share a Queue
 
-In the current `conflict_aware` policy, a transaction conflicts with a queue if any of the following are true:
+In the queue-based conflict-aware policy (since removed), a transaction conflicts with a queue if any of the following are true:
 
 - the transaction's read set overlaps with the queue's aggregate write set
 - the transaction's write set overlaps with the queue's aggregate read set

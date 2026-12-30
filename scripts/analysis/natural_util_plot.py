@@ -2,13 +2,13 @@
 """Plot mean utilization of voluntarily emitted (forced=0) blocks vs worker count.
 
 Reads per-run ibp.csv files from the repack output directories (e.g.
-backup/repack/cross-worker-12/ibp.csv), computes each run's mean natural-block
+backup/repack/cw-lazyopen75-12/ibp.csv), computes each run's mean natural-block
 utilization, and renders one line per policy across worker counts.
 
 Usage:
   python3 scripts/analysis/natural_util_plot.py \
       --repack-dir /users/squ27/avax/backup/repack \
-      --policies cross-worker,cw-lazyopen75 \
+      --policies cw-lazyopen75 \
       --out natural-util.pdf
 """
 
@@ -24,10 +24,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # Series colors follow the chart palette used elsewhere in the investigation
-# (categorical slots 1 and 2).
+# (categorical slot 1).
 COLORS = {
     "cw-lazyopen75": "#2a78d6",
-    "cross-worker": "#eb6834",
 }
 FALLBACK_COLORS = ["#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
 
@@ -70,7 +69,7 @@ def collect(repack_dir, policy):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repack-dir", default="/users/squ27/avax/backup/repack")
-    ap.add_argument("--policies", default="cross-worker,cw-lazyopen75")
+    ap.add_argument("--policies", default="cw-lazyopen75")
     ap.add_argument("--out", default="/users/squ27/avax/exec-data/seal-investigation/natural-util.pdf")
     args = ap.parse_args()
 

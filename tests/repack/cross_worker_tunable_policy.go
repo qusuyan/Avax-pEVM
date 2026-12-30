@@ -5,156 +5,39 @@ import (
 	"math"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel/blockexecutor"
-	"github.com/ava-labs/libevm/common"
 )
 
-// CrossWorkerTunablePolicy is the single cross-worker packing policy, exposing
-// the placement knobs catalogued in `doc/done/utilization_investigation.md` via
-// CrossWorkerTunableConfig. Its baseline configuration (ExecMinGap + ValMinGap,
-// no deferral) is the original interval-based cross-worker placement — registered
-// as "cw_baseline"; other configurations toggle one knob at a time so each lever
-// can be measured in isolation. (The standalone
-// CrossWorkerConflictPolicy this generalized was removed once it became an exact
-// special case; the shared interval primitives live in cross_worker_common.go.)
+// CrossWorkerTunablePolicy is the per-worker (cross-worker) packing policy,
+// registered as "cw_lazyopen75". It places each candidate's execution task and
+// validation task on per-worker gas-interval queues (the interval primitives
+// live in cross_worker_tunable_helpers.go and schedule_common.go) and emits each
+// PackedBlock together with its prebuilt schedule.
 //
-// The dominant finding the investigation surfaced: the baseline scatters
-// validation tasks across workers at the gas positions dictated by each E's
-// end, which fragments whichever low-ID worker absorbs them and caps
-// utilization near 50% even on a conflict-free stream. The ValSameWorker /
-// ValSameWorkerPreferred knobs keep each tx's V local to its E worker, which
-// removes that fragmentation.
+// Execution placement uses lazy lane opening: a candidate goes on an
+// already-opened (non-empty) lane whenever one fits, at the lowest feasible
+// start gas, and the next empty lane (lowest workerID) is opened only when no
+// opened lane can host it. The first ceil(LazyOpenWarmFrac*W) lanes count as
+// opened from block start; the remaining lanes stay in reserve as dedicated
+// homes for large-reservation singletons instead of being nibbled by small
+// fills (see doc/premature_seal_investigation.md).
+//
+// Validation placement tries the execution task's worker first and falls back
+// to the min-gap cross-worker search only when V does not fit there.
+// Scattering validation tasks across workers at the gas positions dictated by
+// each E's end fragments whichever low-ID worker absorbs them and caps
+// utilization near 50% even on a conflict-free stream; keeping each V local to
+// its E worker removes that fragmentation, while the fallback still lets the
+// topmost E on a worker validate elsewhere instead of forcing a premature emit.
 
-// ExecStrategy selects which worker hosts a candidate's execution task (Knob A).
-type ExecStrategy int
-
-const (
-	// ExecMinGap ranks workers by (gap, startGas, workerID) — the baseline.
-	ExecMinGap ExecStrategy = iota
-	// ExecBestFit consolidates: among workers that fit, prefer the one whose
-	// placement starts highest (tightest fit), leaving emptier workers free for
-	// future large candidates. Ranked by (gap, -startGas, workerID).
-	ExecBestFit
-	// ExecWorstFit spreads: prefer the worker that ends emptiest after
-	// placement. Ranked by (gap, maxEndAfter asc, workerID).
-	ExecWorstFit
-	// ExecLeastLoaded makes load balance the PRIMARY key: prefer the worker with
-	// the lowest current maxEnd, then smallest gap, then workerID. Spreads work
-	// across workers aggressively (the literal reading of "don't pile onto one
-	// worker"). Trades idle: a conflicting candidate forced onto an empty worker
-	// idles from 0 up to its execFloor.
-	ExecLeastLoaded
-	// ExecMinGapLoadTie keeps min-gap backfill PRIMARY (so sub-floor gaps are still
-	// reclaimed) but breaks gap ties by least-loaded worker instead of lowest
-	// startGas/workerID. Intended to spread independent work while keeping the
-	// idle-minimizing backfill behavior for conflicting work.
-	ExecMinGapLoadTie
-	// ExecLazyOpen keeps a reserve of untouched lanes: it places on an
-	// already-opened (non-empty) lane whenever one fits, choosing the lowest
-	// feasible start gas, and only "opens" the next empty lane (lowest workerID)
-	// when no opened lane can host the candidate. Still-empty lanes therefore
-	// stay available as dedicated homes for large-reservation singletons instead
-	// of being nibbled by small round-robin fills — the premature-seal
-	// investigation's lazy-lane-opening proposal. Ranked by
-	// (emptyFlag, startGas, workerID).
-	ExecLazyOpen
-)
-
-// ValStrategy selects which worker hosts a candidate's validation task (Knob B).
-type ValStrategy int
-
-const (
-	// ValMinGap ranks all workers by (gap, startGas, workerID) — the baseline.
-	ValMinGap ValStrategy = iota
-	// ValSameWorker forces V onto E's worker; if V cannot fit there the
-	// candidate is treated as not-fitting (B1, strict).
-	ValSameWorker
-	// ValSameWorkerPreferred tries E's worker first and only falls back to the
-	// baseline cross-worker search when V does not fit locally. This keeps the
-	// common case fragmentation-free while still letting the topmost E on a
-	// worker validate elsewhere instead of forcing a premature emit.
-	ValSameWorkerPreferred
-	// ValEarliest places V at the globally lowest feasible start gas across all
-	// workers (ties broken by workerID). The commit version of a transaction is
-	// its V.startGas; a writer that lands a low V raises the conflict floor of
-	// every later WAR/WAW dependent by less, so this minimizes the downstream
-	// idle a hot writer imposes. Costs the fragmentation the findings doc warned
-	// about, so it is mainly interesting for write-heavy / hot-key streams.
-	ValEarliest
-	// ValLocalElseEarliest prefers E's worker (no fragmentation) and falls back to
-	// the globally-earliest V (not the min-gap V) when local does not fit. This is
-	// the design-choice-1 heuristic: keep V local in the common case, but when it
-	// must go cross-worker, place it as early as possible to minimize the floor it
-	// imposes on later conflicting transactions rather than wherever the gap is
-	// smallest.
-	ValLocalElseEarliest
-)
-
-// ProbeTaintMode controls how the emit-trigger probe preserves correctness when
-// it defers a no-fit candidate to keep the block open.
-type ProbeTaintMode int
-
-const (
-	// ProbeTaintConflict (default) preserves full sequential semantics: once a
-	// candidate is deferred, every later candidate that conflicts with it (any
-	// shared read/write key) also defers. Correct against the original chain's
-	// receipts/state, but cascades on hot contracts.
-	ProbeTaintConflict ProbeTaintMode = iota
-	// ProbeTaintSender preserves only per-sender (nonce) order: once a
-	// candidate is deferred, only later candidates *from the same sender* defer.
-	// Cross-sender state conflicts are allowed to be reordered, so the repacked
-	// chain may diverge from the original execution — valid only when that
-	// divergence is acceptable (the chain stays internally consistent and each
-	// sender's transactions keep nonce order). Far less cascade than Conflict.
-	ProbeTaintSender
-)
-
-// CrossWorkerTunableConfig is a named knob configuration.
+// CrossWorkerTunableConfig is a named CrossWorkerTunablePolicy configuration.
 type CrossWorkerTunableConfig struct {
 	PolicyName string
-	Exec       ExecStrategy
-	Val        ValStrategy
 
-	// GapDeferFrac (Knob C1): if the chosen exec placement would idle more than
-	// this fraction of the worker's remaining range above prevEnd, defer the
-	// candidate to a later block instead of admitting it. 0 disables.
-	GapDeferFrac float64
-
-	// DeferOversizedSingleton (Knob C2b): when tx.Gas() exceeds the per-worker
-	// limit and the current block is non-empty, defer the oversized tx so it
-	// lands in its own dedicated block instead of widening (and thereby
-	// inflating the capacity denominator of) the current block.
-	DeferOversizedSingleton bool
-
-	// ProbeTaint selects which later candidates must also defer once the
-	// emit-trigger probe (MarkFullProbeGas) has deferred a candidate to keep the
-	// block open. See ProbeTaintMode.
-	ProbeTaint ProbeTaintMode
-
-	// MarkFullProbeGas changes the emit trigger. A worker is normally marked
-	// "full" (and the block emitted once all workers are full) when it cannot
-	// host the *current* candidate's worst-case reservation anywhere. A large
-	// candidate therefore emits the block even though smaller reusable gaps
-	// remain, wasting them. When MarkFullProbeGas > 0, a worker is marked full
-	// only when it cannot host a reservation of this (small) size — so a large
-	// candidate that does not fit is deferred (re-tried in a later block)
-	// instead of sealing the current one, and the block keeps filling with
-	// smaller stream candidates until even a probe-sized reservation no longer
-	// fits anywhere. This trades a little large-tx latency for much denser
-	// blocks. Set to roughly the minimum transaction gas (e.g. 21000).
-	MarkFullProbeGas uint64
-
-	// FoldCommutative reverts the delta-aware relaxation: when true, commutative
-	// balance-delta writes (CommWriteSet) are treated as ordinary conflicting
-	// writes (WAW-gated), reproducing the pre-fix "respect-WAW" schedule. Used to
-	// A/B the deterministic executor on skip-WAW vs respect-WAW blocks. Default
-	// false (skip WAW, the production behavior).
-	FoldCommutative bool
-
-	// LazyOpenWarmFrac (ExecLazyOpen only): fraction of lanes pre-opened at
-	// block start, rounded up — ceil(frac*W) lanes accept placements from the
-	// first transaction on, and only the remaining ceil((1-frac)*W) lanes are
-	// held in reserve for candidates that fit no opened lane. 0 keeps the fully
-	// lazy behavior (the first tx opens lane 0, reserve = W-1).
+	// LazyOpenWarmFrac: fraction of lanes pre-opened at block start, rounded
+	// up — ceil(frac*W) lanes accept placements from the first transaction on,
+	// and only the remaining ceil((1-frac)*W) lanes are held in reserve for
+	// candidates that fit no opened lane. 0 keeps the fully lazy behavior (the
+	// first tx opens lane 0, reserve = W-1).
 	LazyOpenWarmFrac float64
 }
 
@@ -187,23 +70,12 @@ type CrossWorkerTunablePolicy struct {
 	priorWriteTime    map[string]int64
 	blockMaxGasDepth  uint64
 	blockMaxTimeDepth int64
-	// deferredRead / deferredWrite accumulate the access sets of candidates the
-	// emit-trigger probe deferred to keep the current block open. Any later
-	// candidate conflicting with this union must also defer, so source order is
-	// never inverted between a conflicting pair (correctness — see
-	// MarkFullProbeGas). Both reset per block in resetCurrent.
-	deferredRead  AccessSet
-	deferredWrite AccessSet
-	// deferredSenders holds the senders whose transactions have been probe-
-	// deferred in the current block, used by ProbeTaintSender to keep each
-	// sender's later transactions in nonce order.
-	deferredSenders map[common.Address]struct{}
 	// debug, when non-nil, observes every deferral and natural-seal decision
 	// (see cross_worker_debug.go). Nil in production; SetDebugHook installs it.
 	debug func(CrossWorkerDebugEvent)
-	// lazyOpenWarm is the number of lanes pre-opened at block start for
-	// ExecLazyOpen (ceil(LazyOpenWarmFrac * Workers)); lanes with workerID below
-	// it count as opened even while empty. 0 = fully lazy.
+	// lazyOpenWarm is the number of lanes pre-opened at block start
+	// (ceil(LazyOpenWarmFrac * Workers)); lanes with workerID below it count as
+	// opened even while empty. 0 = fully lazy.
 	lazyOpenWarm int
 }
 
@@ -290,20 +162,6 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 		if v, ok := p.priorReadV[k]; ok && v+2 > validateFloor {
 			validateFloor = v + 2
 		}
-		if p.config.FoldCommutative {
-			if v, ok := p.priorCommWriteV[k]; ok && v+2 > validateFloor {
-				validateFloor = v + 2
-			}
-		}
-	}
-	// Emit-trigger correctness gate: if the probe has deferred an earlier
-	// candidate that this one conflicts with, this candidate must defer too —
-	// placing it now would commit it ahead of the earlier conflicting candidate
-	// and invert sequential order. Independent candidates fall through and keep
-	// filling the block.
-	if p.config.MarkFullProbeGas > 0 && p.mustDeferForOrder(candidate) {
-		p.debugDefer(candidate, CWReasonOrder, execFloor, validateFloor, p.constraints.GasLimit)
-		return p.deferred(candidate), nil
 	}
 
 	// minSingletonGas is the smallest per-worker budget that can host this
@@ -316,37 +174,16 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	// extra +1 is the eEnd->validateFloor commit-boundary bump.
 	minSingletonGas := txGasLimit + 1 + validationGasPerTx
 
-	// Knob C2: defer an oversized singleton when the current block already holds
-	// work, so it gets its own block rather than inflating this block's
-	// capacity denominator across all workers.
-	if p.config.DeferOversizedSingleton && minSingletonGas > p.constraints.GasLimit && len(p.placed) > 0 {
-		p.debugDefer(candidate, CWReasonOversized, execFloor, validateFloor, p.constraints.GasLimit)
-		return p.deferred(candidate), nil
-	}
-
 	queueGasLimit := p.constraints.GasLimit
 	if queueGasLimit < minSingletonGas {
 		queueGasLimit = minSingletonGas
 	}
 
-	eWorker, eStart, ePrevEnd := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
+	eWorker, eStart := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if eWorker < 0 {
 		return p.handleNoFit(candidate, CWReasonNoFitExec, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	eEnd := eStart + txGasUsed
-
-	// Knob C1: if admitting this candidate would idle too large a fraction of
-	// the chosen worker's remaining range, defer it. Only meaningful on a
-	// non-empty block (a fresh block has zero floors and zero gap), so deferral
-	// always has a future block to retry against.
-	if p.config.GapDeferFrac > 0 && len(p.placed) > 0 {
-		idle := eStart - ePrevEnd
-		remaining := queueGasLimit - ePrevEnd
-		if remaining > 0 && float64(idle) > p.config.GapDeferFrac*float64(remaining) {
-			p.debugDefer(candidate, CWReasonGap, execFloor, validateFloor, queueGasLimit)
-			return p.deferred(candidate), nil
-		}
-	}
 
 	if eEnd+1 > validateFloor {
 		validateFloor = eEnd + 1
@@ -372,35 +209,33 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	return PushResult{CandidateIncluded: true}, nil
 }
 
-// chooseExecWorker returns (worker, startGas, prevEnd). prevEnd is the end of
-// the task immediately preceding the chosen slot (or 0), used by Knob C1.
-func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) (int, uint64, uint64) {
+// chooseExecWorker returns (worker, startGas) for the candidate's execution
+// task: the feasible placement with the lowest execKey, or (-1, 0) if none fits.
+func (p *CrossWorkerTunablePolicy) chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) (int, uint64) {
 	best := -1
-	var bestStart, bestPrevEnd uint64
+	var bestStart uint64
 	var bestKey execRankKey
 	for i := range p.queues {
 		q := &p.queues[i]
-		startGas, gap, ok := findGap(q.tasks, execFloor, txGasLimit, txGasUsed, queueGasLimit)
+		startGas, _, ok := findGap(q.tasks, execFloor, txGasLimit, txGasUsed, queueGasLimit)
 		if !ok {
 			continue
 		}
-		key := p.execKey(gap, startGas, startGas+txGasUsed, q.maxEnd(), q.workerID)
+		key := p.execKey(startGas, q.maxEnd(), q.workerID)
 		if best == -1 || key.less(bestKey) {
 			best = i
 			bestStart = startGas
-			bestPrevEnd = startGas - gap
 			bestKey = key
 		}
 	}
 	if best == -1 {
-		return -1, 0, 0
+		return -1, 0
 	}
-	return best, bestStart, bestPrevEnd
+	return best, bestStart
 }
 
 // execRankKey is a 3-level lexicographic ranking key for exec-worker selection,
-// all levels compared ascending (descending components are stored negated). The
-// strategy decides what each level holds; see execKey.
+// all levels compared ascending; see execKey for what each level holds.
 type execRankKey struct{ a, b, c int64 }
 
 func (k execRankKey) less(o execRankKey) bool {
@@ -413,78 +248,26 @@ func (k execRankKey) less(o execRankKey) bool {
 	return k.c < o.c
 }
 
-func (p *CrossWorkerTunablePolicy) execKey(gap, startGas, endAfter, loadBefore uint64, workerID int) execRankKey {
-	switch p.config.Exec {
-	case ExecBestFit:
-		// Tightest fit: prefer the highest startGas (consolidate onto fuller
-		// workers, keep emptier workers free for large future candidates).
-		return execRankKey{int64(gap), -int64(startGas), int64(workerID)}
-	case ExecWorstFit:
-		// Spread: prefer the worker that ends emptiest after placement.
-		return execRankKey{int64(gap), int64(endAfter), int64(workerID)}
-	case ExecLeastLoaded:
-		// Balance primary: emptiest worker first, then smallest gap.
-		return execRankKey{int64(loadBefore), int64(gap), int64(workerID)}
-	case ExecMinGapLoadTie:
-		// Backfill primary (min gap), but spread on ties by least-loaded worker.
-		return execRankKey{int64(gap), int64(loadBefore), int64(workerID)}
-	case ExecLazyOpen:
-		// Opened lanes first at the earliest feasible start; a reserve lane is a
-		// last resort, so the reserve shrinks only when nothing opened fits. A
-		// lane is opened when it holds work or sits in the pre-opened warm prefix
-		// (lazyOpenWarm). Among reserve lanes startGas ties at the floor, so
-		// workerID picks the first one.
-		reserved := int64(0)
-		if loadBefore == 0 && workerID >= p.lazyOpenWarm {
-			reserved = 1
-		}
-		return execRankKey{reserved, int64(startGas), int64(workerID)}
-	default: // ExecMinGap
-		return execRankKey{int64(gap), int64(startGas), int64(workerID)}
+// execKey ranks a feasible execution placement (lazy lane opening): opened
+// lanes first at the earliest feasible start; a reserve lane is a last resort,
+// so the reserve shrinks only when nothing opened fits. A lane is opened when
+// it holds work or sits in the pre-opened warm prefix (lazyOpenWarm). Among
+// reserve lanes startGas ties at the floor, so workerID picks the first one.
+func (p *CrossWorkerTunablePolicy) execKey(startGas, loadBefore uint64, workerID int) execRankKey {
+	reserved := int64(0)
+	if loadBefore == 0 && workerID >= p.lazyOpenWarm {
+		reserved = 1
 	}
+	return execRankKey{reserved, int64(startGas), int64(workerID)}
 }
 
-// chooseValWorker selects the validation worker subject to the Val strategy.
+// chooseValWorker selects the validation worker: E's worker when V fits there,
+// otherwise the min-gap placement across all workers.
 func (p *CrossWorkerTunablePolicy) chooseValWorker(eWorker int, validateFloor, queueGasLimit uint64) (int, uint64) {
-	switch p.config.Val {
-	case ValSameWorker:
-		return p.valOnWorker(eWorker, validateFloor, queueGasLimit)
-	case ValSameWorkerPreferred:
-		if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
-			return w, start
-		}
-		return p.valMinGap(validateFloor, queueGasLimit)
-	case ValEarliest:
-		return p.valEarliest(validateFloor, queueGasLimit)
-	case ValLocalElseEarliest:
-		if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
-			return w, start
-		}
-		return p.valEarliest(validateFloor, queueGasLimit)
-	default: // ValMinGap
-		return p.valMinGap(validateFloor, queueGasLimit)
+	if w, start := p.valOnWorker(eWorker, validateFloor, queueGasLimit); w >= 0 {
+		return w, start
 	}
-}
-
-// valEarliest selects the worker whose feasible V start is the globally lowest
-// (ties by workerID): the earliest possible commit position for this tx. A low
-// commit raises later WAR/WAW dependents' floors by less. Cf. valMinGap, which
-// minimizes the idle gap rather than the absolute start.
-func (p *CrossWorkerTunablePolicy) valEarliest(validateFloor, queueGasLimit uint64) (int, uint64) {
-	best := -1
-	var bestStart uint64
-	for i := range p.queues {
-		q := &p.queues[i]
-		start, _, ok := p.findValGap(q.tasks, validateFloor, queueGasLimit, q.workerID)
-		if !ok {
-			continue
-		}
-		if best == -1 || start < bestStart || (start == bestStart && q.workerID < p.queues[best].workerID) {
-			best = i
-			bestStart = start
-		}
-	}
-	return best, bestStart
+	return p.valMinGap(validateFloor, queueGasLimit)
 }
 
 func (p *CrossWorkerTunablePolicy) valOnWorker(worker int, validateFloor, queueGasLimit uint64) (int, uint64) {
@@ -514,8 +297,9 @@ func (p *CrossWorkerTunablePolicy) valMinGap(validateFloor, queueGasLimit uint64
 	return best, bestStart
 }
 
-// findValGap runs the shared validation-gap search (cross_worker_common.go)
-// against this policy's placed slice for Rule 3 collision resolution.
+// findValGap runs the shared validation-gap search (findValGapWith in
+// cross_worker_tunable_helpers.go) against this policy's placed slice for
+// Rule 3 collision resolution.
 func (p *CrossWorkerTunablePolicy) findValGap(tasks []queueEntry, lo, queueGasLimit uint64, workerID int) (uint64, uint64, bool) {
 	return findValGapWith(p.placed, tasks, lo, queueGasLimit, workerID)
 }
@@ -620,70 +404,18 @@ func (p *CrossWorkerTunablePolicy) handleNoFit(
 			PlacedTxs:     len(p.placed),
 		})
 	}
-	return p.deferred(candidate), nil
-}
-
-// deferred returns the "not included" result for a candidate the policy is
-// deferring, recording the deferral into the probe taint sets when the
-// emit-trigger probe is active. Every deferral path (the order gate, oversized
-// and gap deferrals, and no-fit) funnels through here so that later candidates
-// which must stay behind this one — per ProbeTaint — always defer too,
-// regardless of WHY this candidate was deferred. Otherwise a deferral that
-// skipped recording could let a later conflicting/same-sender candidate commit
-// ahead of it and invert source order.
-func (p *CrossWorkerTunablePolicy) deferred(candidate Candidate) PushResult {
-	if p.config.MarkFullProbeGas > 0 {
-		p.recordDeferred(candidate)
-	}
-	return PushResult{CandidateIncluded: false}
-}
-
-// mustDeferForOrder reports whether a candidate must defer because the probe has
-// already deferred an earlier candidate it cannot be placed ahead of. Under
-// ProbeTaintConflict this is any read/write conflict (full sequential
-// semantics); under ProbeTaintSender it is only a same-sender (nonce-order)
-// dependency.
-func (p *CrossWorkerTunablePolicy) mustDeferForOrder(candidate Candidate) bool {
-	if p.config.ProbeTaint == ProbeTaintSender {
-		_, ok := p.deferredSenders[candidate.Sender]
-		return ok
-	}
-	meta := candidate.Metadata
-	return Overlaps(meta.ReadSet, p.deferredWrite) ||
-		Overlaps(meta.WriteSet, p.deferredWrite) ||
-		Overlaps(meta.WriteSet, p.deferredRead)
-}
-
-// recordDeferred remembers a probe-deferred candidate so mustDeferForOrder can
-// keep later dependent candidates behind it.
-func (p *CrossWorkerTunablePolicy) recordDeferred(candidate Candidate) {
-	if p.config.ProbeTaint == ProbeTaintSender {
-		p.deferredSenders[candidate.Sender] = struct{}{}
-		return
-	}
-	for k := range candidate.Metadata.ReadSet {
-		p.deferredRead[k] = struct{}{}
-	}
-	for k := range candidate.Metadata.WriteSet {
-		p.deferredWrite[k] = struct{}{}
-	}
+	return PushResult{CandidateIncluded: false}, nil
 }
 
 func (p *CrossWorkerTunablePolicy) markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) {
-	// By default a queue is "full" when it cannot host the current candidate's
-	// worst-case reservation. With MarkFullProbeGas set, fullness is judged
-	// against a small fixed probe instead, so a large no-fit candidate defers
-	// (the block stays open for smaller candidates) rather than forcing an emit.
-	probeLimit, probeUsed := txGasLimit, txGasUsed
-	if p.config.MarkFullProbeGas > 0 {
-		probeLimit, probeUsed = p.config.MarkFullProbeGas, p.config.MarkFullProbeGas
-	}
+	// A queue is "full" when it cannot host the current candidate's worst-case
+	// reservation at any position.
 	for i := range p.queues {
 		q := &p.queues[i]
 		if q.maxEnd() < execFloor {
 			continue
 		}
-		if _, _, ok := findGap(q.tasks, 0, probeLimit, probeUsed, queueGasLimit); !ok {
+		if _, _, ok := findGap(q.tasks, 0, txGasLimit, txGasUsed, queueGasLimit); !ok {
 			q.isFull = true
 		}
 	}
@@ -736,9 +468,6 @@ func (p *CrossWorkerTunablePolicy) resetCurrent() {
 	p.priorWriteTime = make(map[string]int64)
 	p.blockMaxGasDepth = 0
 	p.blockMaxTimeDepth = 0
-	p.deferredRead = make(AccessSet)
-	p.deferredWrite = make(AccessSet)
-	p.deferredSenders = make(map[common.Address]struct{})
 	p.currentGasLimit = p.constraints.GasLimit
 }
 

@@ -38,7 +38,7 @@ func main() {
 		emissionArg  string
 	)
 	flag.StringVar(&captureArg, "capture", "", "Path to the captured candidate stream (required).")
-	flag.StringVar(&policiesArg, "policies", "cw_baseline", "Comma-separated policy names to replay.")
+	flag.StringVar(&policiesArg, "policies", "cw_lazyopen75", "Comma-separated policy names to replay.")
 	flag.StringVar(&workersArg, "workers", "2,3,4,5,6,7,8", "Comma-separated worker counts to replay.")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 20000000, "Per-worker gas limit.")
 	flag.UintVar(&lookahead, "lookahead-batches", 1000, "Maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block).")

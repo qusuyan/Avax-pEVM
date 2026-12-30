@@ -2,7 +2,7 @@
 """Sweep-plot analysis for the repack microbenchmark CSV (repack_zipf_sweep.csv,
 produced by parse_repack_sweep.py from BenchmarkRepackEndToEndMicrobench output).
 
-It renders four sweeps x two comparison sets x the metrics below:
+It renders four sweeps x one comparison set x the metrics below:
 
 Sweeps
   workers_sweep_zipf1.0  : x = worker count {1..16}, zipf fixed at 1.0
@@ -13,11 +13,10 @@ Sweeps
 (A sweep position with no CSV row is simply skipped, so a partially populated
 grid renders with the points it has.)
 
-Comparison sets: serial / sequential-validate / block-stm are always drawn from
+Comparison set: serial / sequential-validate / block-stm are drawn from
 seqfill; the deterministic executors (deterministic, deterministic-prebuilt,
-deterministic-block-stm) are drawn from one per-worker packing per set
+deterministic-block-stm) are drawn from the per-worker packing
   setA_det_cwlazyopen : deterministic executors on cwlazyopen
-  setB_det_cwfoldwaw  : deterministic executors on cwfoldwaw
 
 Metrics (one plot each)
   txnsPerSecExec, MgasPerSecExec, cpuUtilPct,
@@ -126,8 +125,8 @@ EXECUTOR_STYLE = {
 }
 
 # Each set maps executor -> the packing policy it is drawn from. serial /
-# sequential-validate / block-stm always replay seqfill blocks; the two sets
-# differ only in which per-worker packing the deterministic executors use.
+# sequential-validate / block-stm replay seqfill blocks; the deterministic
+# executors replay the per-worker packing (cwlazyopen).
 SETS = {
     "setA_det_cwlazyopen": {
         "serial": "seqfill",
@@ -137,18 +136,9 @@ SETS = {
         "deterministic-prebuilt": "cwlazyopen",
         "deterministic-block-stm": "cwlazyopen",
     },
-    "setB_det_cwfoldwaw": {
-        "serial": "seqfill",
-        "sequential-validate": "seqfill",
-        "block-stm": "seqfill",
-        "deterministic": "cwfoldwaw",
-        "deterministic-prebuilt": "cwfoldwaw",
-        "deterministic-block-stm": "cwfoldwaw",
-    },
 }
 SET_TITLE = {
     "setA_det_cwlazyopen": "seqfill: serial/seq-val/block-stm; cwlazyopen: deterministic[-prebuilt]",
-    "setB_det_cwfoldwaw": "seqfill: serial/seq-val/block-stm; cwfoldwaw: deterministic[-prebuilt]",
 }
 
 # axis: which column varies; fix: (column, value) held constant.
@@ -219,18 +209,14 @@ METRIC_SCALE = {"txnsPerSecExec": 1e-3, "reexec": 1e-3}
 # So IBP plots show one line per *packing* used in the set, labeled by its block-building
 # mechanism. Each packing renders in its own fixed (color, marker) from PACKING_STYLE,
 # deliberately DISJOINT from EXECUTOR_STYLE so a packing-policy line can never be
-# mistaken for an executor line. A set that never uses a packing (e.g. cwfoldwaw
-# everywhere) simply omits that line rather than mislabeling another packing's data.
+# mistaken for an executor line. A set that never uses a packing simply omits that
+# line rather than mislabeling another packing's data.
 IBP_KEYS = {"ibpAvg", "ibpGasAvg", "ibpTimeAvg"}
 IBP_KEYS = {"ibpGasAvg"}
 IBP_PACKINGS = [
-    # (packing, representative executor for data lookup, legend label). The two
-    # per-worker packings share one label and style: only one of them appears in
-    # any given set, and either way the line is "the per-worker policy" of that
-    # set (the set name in the output path says which).
+    # (packing, representative executor for data lookup, legend label).
     ("seqfill", "sequential-validate", "Block-level Gas Limit"),
     ("cwlazyopen", "deterministic-prebuilt", "Per-worker Gas Limit"),
-    ("cwfoldwaw", "deterministic-prebuilt", "Per-worker Gas Limit"),
 ]
 # (line color, marker) per packing policy, kept in sync with POLICY_STYLE in
 # repack_ibp_analysis.py so a policy reads the same across the synthetic-sweep and
@@ -238,7 +224,6 @@ IBP_PACKINGS = [
 PACKING_STYLE = {
     "seqfill": ("tab:cyan", "X"),       # Block-level Gas Limit
     "cwlazyopen": ("tab:brown", "p"),   # Per-worker Gas Limit (cw-lazyopen)
-    "cwfoldwaw": ("tab:brown", "p"),    # Per-worker Gas Limit (cw-foldwaw)
 }
 # Metrics that are a property of the packed block (not the executor), so plotted as one
 # line per packing via IBP_PACKINGS. IBP_KEYS additionally get the IBP axis styling

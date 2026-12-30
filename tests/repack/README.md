@@ -6,7 +6,7 @@ It currently includes:
 
 - a common candidate and metadata model
 - a `sequential_fill` packing policy baseline
-- a `conflict_aware` packing policy implementing the queue-based greedy design
+- a `cw_lazyopen75` packing policy (`CrossWorkerTunablePolicy`) that places each transaction on per-worker lanes and emits a schedule with each block
 - a reusable `TxnBatchBuilder` with pluggable transaction-stream assemblers
 - an offline `pack` command for fair policy comparison over the same input block range
 - helpers to build valid executable blocks from packed transaction groups
@@ -18,7 +18,7 @@ The intent is to keep repacking logic independent from the production miner path
 
 The current implementation is designed for synthetic and offline workflows first:
 
-- compare `sequential_fill` vs `conflict_aware` on the same transaction stream
+- compare `sequential_fill` vs `cw_lazyopen75` on the same transaction stream
 - derive speculative gas/read/write metadata by executing transactions against a snapshot-backed chain state
 - materialize packed plans into block sequences using a chain-backed assembler
 - hand off any replay of serialized block sequences to the existing `tests/reexecute` tooling

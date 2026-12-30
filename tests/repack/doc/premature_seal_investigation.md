@@ -1,14 +1,22 @@
 # Cross-Worker Premature Seal / Low Utilization at High Worker Counts
 
-Status: **investigation done — findings below; solution design pending.**
+Status: **done.** The outcome is lazy lane opening, kept in the code as
+`cw_lazyopen75` (§4b). Every other configuration named below (`cross_worker`,
+`cw_baseline`, `cw_exec_ll`, `cw_ll_early`, `cw_val_early`, `cw_fill*`,
+`cw_bestfit`, `cw_worstfit`, `cw_lazyopen`, `cw_lazyopen80`) and the
+`conflict_aware` policy were exploration configurations that have since been
+removed; they appear here only as the measurements that led to
+`cw_lazyopen75`.
 
 ## The question
 
-`cross_worker` (ExecMinGap + ValSameWorkerPreferred) emits many low-utilization
-blocks, especially at W=12/16 (full-run `average_packed_utilization` 0.34 / 0.26
-on blocks 67,000,001–69,000,000). Under what conditions does the policy mark a
-block full? Is one large transaction sealing the block? Do other registered
-policies do better?
+`cross_worker` (min-gap execution placement, validation kept on the execution
+worker when it fits; the recommended configuration at the time) emits many
+low-utilization blocks, especially at W=12/16 (full-run
+`average_packed_utilization` 0.34 / 0.26 on blocks 67,000,001–69,000,000).
+Under what conditions does the policy mark a block full? Is one large
+transaction sealing the block? Did the other configurations registered at the
+time do better?
 
 ## TL;DR
 
@@ -35,15 +43,15 @@ policies do better?
    `handleNoFit` pass — one large tx seals the block single-handedly.
    Sticky marks from earlier no-fit candidates contribute the balance
    (mean 3.4/12 queues already marked when the sealer arrives).
-5. **Existing-policy ranking at W=12/16** (offline replay of the captured 1k
-   window; util, higher is better):
+5. **Ranking of the configurations registered at the time, at W=12/16**
+   (offline replay of the captured 1k window; util, higher is better):
 
    | policy | W=12 | W=16 | pending mean | note |
    |---|---|---|---|---|
    | `cw_exec_ll` | **0.571** | **0.489** | 69 / 399 | least-loaded exec primary |
    | `cw_ll_early` | 0.537 | 0.489 | 189 / 429 | + earliest V |
    | `cw_fillsender` | 0.435 | 0.326 | 4977 / 6050 | probe + sender taint |
-   | `cross_worker` | 0.397 | 0.311 | 956 / 3280 | current recommended |
+   | `cross_worker` | 0.397 | 0.311 | 956 / 3280 | recommended at the time |
    | `cw_val_early` | 0.397 | 0.311 | 861 / 3045 | V placement is not the lever here |
    | `cw_baseline` | 0.365 | 0.285 | 4275 / 5503 | V-scatter compounds |
    | `conflict_aware` | 0.365 | 0.298 | 999 / 1568 | watermark queues, no backfill |
@@ -51,9 +59,9 @@ policies do better?
    | `sequential_fill` (1 lane × W·20M) | 0.913 | 0.979 | 0 | serial schedule (speedup 1) |
 
    `cw_exec_ll` — a knob shelved by the earlier IBP investigation because it
-   was a no-op at W≤8 — is the **strongest existing config at W=12/16**
-   (+17pp / +18pp over `cross_worker`), because the failure mode changes at
-   high W (see §4).
+   was a no-op at W≤8 — was the **strongest configuration then registered at
+   W=12/16** (+17pp / +18pp over `cross_worker`), because the failure mode
+   changes at high W (see §4).
 
 ## 1. The seal condition, precisely
 
@@ -107,10 +115,10 @@ W×20M gas, so at W=12 a block stays open ~70 source blocks vs ~15 at W=2):
 1. **Conflict floors are per-block state.** RAW chains climb ~txGas per hop and
    reset only when a block seals. Longer-lived blocks let hot-key chains reach
    the 20M ceiling mid-block; every subsequent conflicted tx defers
-   (`nofit-exec`), and with ExecMinGap the chain *consolidates on one worker*
-   (a worker whose frontier is already above the floor offers gap 0; workers
-   below the floor offer gap > 0), so a chain gets ≈ one lane of capacity per
-   block regardless of W.
+   (`nofit-exec`), and with min-gap placement the chain *consolidates on one
+   worker* (a worker whose frontier is already above the floor offers gap 0;
+   workers below the floor offer gap > 0), so a chain gets ≈ one lane of
+   capacity per block regardless of W.
 2. **Floor placements punch holes.** A conflicted tx placed at its floor on a
    worker whose frontier is below it leaves an idle gap. Early in a block the
    independent stream backfills those holes; late in a block the remaining
@@ -136,7 +144,8 @@ doing nothing; `cw_fillsender` is the only probe variant that nets positive).
 
 ## 4b. Post-investigation experiments: `cw_bestfit`, `cw_worstfit`, `cw_lazyopen`
 
-Three follow-ups measured on the same capture (all Val=ValSameWorkerPreferred):
+Three follow-ups measured on the same capture (all keeping validation on the
+execution worker when it fits):
 
 - **`cw_worstfit` is placement-identical to `cross_worker` on this stream** —
   same blocks, same seals, same pending. Its (gap, endAfter) ranking collapses
@@ -146,10 +155,10 @@ Three follow-ups measured on the same capture (all Val=ValSameWorkerPreferred):
   and natural util rises to 0.68 — but blocks that almost never seal never
   reset conflict floors, pending balloons to 5.7k mean, 77% of blocks become
   forced drains, and overall util drops to 0.351 (W=12), below `cross_worker`.
-- **`cw_lazyopen`** (new, registered): place on an already-opened lane when one
-  fits (earliest feasible start), open the next empty lane only on a no-fit —
-  so still-empty lanes remain reserved for large singletons, while opened lanes
-  pack densely. Results:
+- **`cw_lazyopen`** (fully lazy; since removed): place on an already-opened
+  lane when one fits (earliest feasible start), open the next empty lane only
+  on a no-fit — so still-empty lanes remain reserved for large singletons,
+  while opened lanes pack densely. Results:
 
   | W | `cross_worker` | `cw_exec_ll` | `cw_lazyopen` |
   |---|---|---|---|
@@ -175,38 +184,43 @@ Three follow-ups measured on the same capture (all Val=ValSameWorkerPreferred):
   large-tx fit and natural density) while restoring frequent floor resets /
   chain drain (what `cw_exec_ll` gets by sealing early).
 
-- **`cw_lazyopen75`** (registered) resolves that tension by warm-starting the
-  lazy opening: ceil(3W/4) lanes are open from the first transaction, only the
-  remaining quarter is reserved (at W=2 nothing is reserved). Warm lanes fill
-  in parallel and saturate quickly, so blocks seal often (floors reset, chains
-  drain, pending stays bounded at 278/541 mean at W=12/16), while the reserve
-  quarter still absorbs the large singletons that used to seal blocks young.
-  Overall util: 0.794 / 0.884 / 0.856 / 0.703 / 0.527 at W=2/4/8/12/16 —
-  the best measured multi-lane numbers at every W ≥ 4. Voluntary-only util is
-  0.90 / 0.89 / 0.89 / 0.92 at W=4/8/12/16 with interior holes collapsed to
-  ~5–10% and 94.5% tx coverage at W=12 (80.8% at W=16, where only 5 natural
-  blocks emit per window — the balloon starts creeping back). Sealers are now
-  mid-size floor-constrained txs (p50 ≈ 3M, 89–100% with execFloor > 0):
-  blocks seal because they are genuinely saturated. Note at W=2 the fully lazy
-  variant (reserving 1 of 2 lanes) remains better (0.898 vs 0.794).
+- **`cw_lazyopen75`** (the configuration kept in the code) resolves that
+  tension by warm-starting the lazy opening: ceil(3W/4) lanes are open from
+  the first transaction, only the remaining quarter is reserved (at W=2
+  nothing is reserved). Warm lanes fill in parallel and saturate quickly, so
+  blocks seal often (floors reset, chains drain, pending stays bounded at
+  278/541 mean at W=12/16), while the reserve quarter still absorbs the large
+  singletons that used to seal blocks young. Overall util: 0.794 / 0.884 /
+  0.856 / 0.703 / 0.527 at W=2/4/8/12/16 — the best measured multi-lane
+  numbers at every W ≥ 4. Voluntary-only util is 0.90 / 0.89 / 0.89 / 0.92 at
+  W=4/8/12/16 with interior holes collapsed to ~5–10% and 94.5% tx coverage at
+  W=12 (80.8% at W=16, where only 5 natural blocks emit per window — the
+  balloon starts creeping back). Sealers are now mid-size floor-constrained
+  txs (p50 ≈ 3M, 89–100% with execFloor > 0): blocks seal because they are
+  genuinely saturated. Note at W=2 the fully lazy variant (reserving 1 of 2
+  lanes) measured better (0.898 vs 0.794).
 
 - **10k-corpus validation (blocks 67,000,001–67,010,000; capture
   `capture-67M-10k.gob`, 136,115 txs)** — `cw_lazyopen75` vs `cw_lazyopen80`
-  at lookahead 1000 / 10000. `cw_lazyopen75` wins or ties everywhere: W=4
-  +13.7pp / +13.9pp overall (the single reserve lane matters enormously), W=8
-  +1.8pp / +4.6pp, W=12/16 identical overall with slightly denser naturals.
-  The 1k-window W=16 advantage of the 4/5 variant did not replicate (it was
-  small-sample noise). Note the overall mean util is determined by block count
-  alone when the whole stream is packed (mean util = totalGas / (n·capacity)),
-  so ties mean "same number of blocks", and the natural/forced split is the
-  discriminating metric. Lookahead 10000 (no mid-stream force-drain) raises
-  overall util and coverage at every W (W=12: 0.627 → 0.726 overall, 88.5% →
-  95.8% coverage) but lets the in-flight backlog grow large (pending mean
-  2.9k / 7.6k, max 4.9k / 13k at W=12/16) and makes late natural blocks
-  slightly airier (natural util 0.853 → 0.810 at W=12). Recommended default:
-  `cw_lazyopen75`.
+  (a ceil(4W/5) warm start, since removed) at lookahead 1000 / 10000.
+  `cw_lazyopen75` wins or ties everywhere: W=4 +13.7pp / +13.9pp overall (the
+  single reserve lane matters enormously), W=8 +1.8pp / +4.6pp, W=12/16
+  identical overall with slightly denser naturals. The 1k-window W=16
+  advantage of the 4/5 variant did not replicate (it was small-sample noise).
+  Note the overall mean util is determined by block count alone when the whole
+  stream is packed (mean util = totalGas / (n·capacity)), so ties mean "same
+  number of blocks", and the natural/forced split is the discriminating
+  metric. Lookahead 10000 (no mid-stream force-drain) raises overall util and
+  coverage at every W (W=12: 0.627 → 0.726 overall, 88.5% → 95.8% coverage)
+  but lets the in-flight backlog grow large (pending mean 2.9k / 7.6k, max
+  4.9k / 13k at W=12/16) and makes late natural blocks slightly airier
+  (natural util 0.853 → 0.810 at W=12). Recommended default: `cw_lazyopen75`.
 
-## 5. Method / tooling (reproducible)
+## 5. Method / tooling
+
+Only `cw_lazyopen75` (and `sequential_fill`) can be re-run with the current
+code; the numbers for the other configurations come from the investigation
+runs.
 
 - Real pack of blocks 67,000,001–67,001,000 (`cross_worker`, W=12, 20M/worker,
   lookahead 1000) against the `backup-67M` snapshot with `-candidate-dump`;
@@ -233,11 +247,12 @@ Three follow-ups measured on the same capture (all Val=ValSameWorkerPreferred):
   observed natural seal was a large-limit tx (median 18.6M at W=12). But at
   W≥8 the *waste* is dominated by (a) interior floor-holes (46%) and (b) the
   forced boundary drains of the deferral balloon — fixing only the "big tx
-  seals" trigger (what `cw_fill21k` does) makes the total worse, because the
+  seals" trigger (what `cw_fill21k` did) makes the total worse, because the
   blocks' capacity problem is the frozen holes and the serialized chain drain,
   not the seal timing per se.
-- **Do other existing policies do better?** At W=12/16: `cw_exec_ll` (and
-  `cw_ll_early`) substantially; `cw_fillsender` modestly; everything else is
-  equal or worse. Single-lane `sequential_fill` fills 0.91+ of the same
-  capacity but yields a serial schedule, so it bounds packing waste, not
-  achievable speedup.
+- **Did the other configurations registered at the time do better?** At
+  W=12/16: `cw_exec_ll` (and `cw_ll_early`) substantially; `cw_fillsender`
+  modestly; everything else was equal or worse. Single-lane `sequential_fill`
+  fills 0.91+ of the same capacity but yields a serial schedule, so it bounds
+  packing waste, not achievable speedup. The follow-ups in §4b then led to
+  `cw_lazyopen75`.

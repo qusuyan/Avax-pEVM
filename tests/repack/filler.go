@@ -100,9 +100,9 @@ func (b *TxnBatchBuilder) SetFillerSource(source FillerSource) {
 // offer (nil is returned and the caller force-emits). Placed fillers are
 // consumed; declined and skipped ones go back to the source after the fill, so
 // each is offered at most once per block (within a block, floors only rise and
-// free space only shrinks, so a second offer would not be admitted, bar two rare
-// cases knowingly forgone: a GapDeferFrac decline, and a validation no-fit
-// whose execution slot another filler then takes).
+// free space only shrinks, so a second offer would not be admitted, bar one rare
+// case knowingly forgone: a validation no-fit whose execution slot another
+// filler then takes).
 //
 // It never runs on an empty block, so there are no filler-only blocks, and it
 // never touches the fresh block a seal opens: that block fills from pending and

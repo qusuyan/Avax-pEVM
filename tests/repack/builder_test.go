@@ -885,15 +885,17 @@ func TestTxnBatchBuilderReplayPendingOneBlockStopsAfterEmit(t *testing.T) {
 // stale boundaries); "tight" sizes the block to fill in about L/2 batches so
 // blocks seal naturally and no-fit deferrals put transactions in pending across
 // boundaries. maxage runs tight only, since it never ages the open block and
-// the wide guard would be vacuous. The per-policy guards after the
-// loop keep the pending paths from being vacuous too.
+// the wide guard would be vacuous.
 //
 // Every tx also reads and writes a per-sender key, as a real tx does through its
 // nonce and balance, so the schedule-emitting policies see the intra-sender
 // dependency and keep nonce order in the emitted (commit) order. Every third tx
 // is 63k gas, so no-fit deferrals happen and the PendingGasDesc pass retries in a
-// different order than FIFO. cw_fill21k is included because it defers rather than
-// seals on a no-fit candidate.
+// different order than FIFO.
+//
+// Only sequential_fill runs here. It seals on a no-fit and replays the deferred
+// tx at once, so it never carries pending across a boundary; the pending-path
+// checks fire only for a policy that defers.
 func TestTxnBatchBuilderMaxAgeInvariantEndToEnd(t *testing.T) {
 	orders := []struct {
 		name  string
@@ -909,41 +911,14 @@ func TestTxnBatchBuilderMaxAgeInvariantEndToEnd(t *testing.T) {
 		{"maxage/tight", EmissionMaxAge, false},
 	}
 
-	// Subtests run sequentially (no t.Parallel), so these shared maps are safe.
-	pendingSeen := make(map[string]bool)      // policy -> pending was non-empty at some tight boundary
-	stalePendingSeen := make(map[string]bool) // policy/mode -> a stale pending entry was present at some boundary
-	for _, pname := range []string{"sequential_fill", "cw_baseline", "cw_fill21k"} {
+	for _, pname := range []string{"sequential_fill"} {
 		for _, L := range []uint{2, 5, 15} {
 			for _, po := range orders {
 				for _, cfg := range configs {
 					t.Run(fmt.Sprintf("%s/L=%d/%s/%s", pname, L, po.name, cfg.name), func(t *testing.T) {
-						pending, stalePending := runMaxAgeInvariantStream(t, pname, L, po.order, cfg.mode, cfg.wide)
-						if pending && !cfg.wide {
-							pendingSeen[pname] = true
-						}
-						if stalePending {
-							stalePendingSeen[pname+"/"+cfg.mode.String()] = true
-						}
+						runMaxAgeInvariantStream(t, pname, L, po.order, cfg.mode, cfg.wide)
 					})
 				}
-			}
-		}
-	}
-	// sequential_fill seals on non-fit and replays the deferred tx at once, so it
-	// never carries pending across a boundary by construction; every other policy
-	// must have.
-	for _, pname := range []string{"cw_baseline", "cw_fill21k"} {
-		if !pendingSeen[pname] {
-			t.Fatalf("%s: pending was never non-empty at a boundary in any tight configuration", pname)
-		}
-	}
-	// Every deferring policy must also have kept a deferred transaction long enough
-	// for it to be stale at a boundary under each max-age mode, which is what
-	// exercises the stale-pending replay end to end.
-	for _, pname := range []string{"cw_baseline", "cw_fill21k"} {
-		for _, mode := range []EmissionMode{EmissionMaxAgeAll, EmissionMaxAge} {
-			if !stalePendingSeen[pname+"/"+mode.String()] {
-				t.Fatalf("%s: no stale pending entry was ever present at a boundary under %v", pname, mode)
 			}
 		}
 	}
@@ -963,10 +938,8 @@ const (
 	maxAgeStreamAvgGas = 35_000
 )
 
-// runMaxAgeInvariantStream runs one configuration and reports whether pending
-// was non-empty at some boundary, and whether a stale pending entry was present
-// at some boundary.
-func runMaxAgeInvariantStream(t *testing.T, pname string, L uint, order PendingOrder, mode EmissionMode, wide bool) (pending, stalePending bool) {
+// runMaxAgeInvariantStream runs one configuration.
+func runMaxAgeInvariantStream(t *testing.T, pname string, L uint, order PendingOrder, mode EmissionMode, wide bool) {
 	const workers = 2
 	blockBatches := uint64(L) + 1 // wide: a block outlives L batches
 	if !wide {
@@ -1121,7 +1094,6 @@ func runMaxAgeInvariantStream(t *testing.T, pname string, L uint, order PendingO
 		t.Fatalf("no stale boundary / boundary emission ever occurred (%d / %d); the invariant held vacuously",
 			staleBoundaries, boundaryEmitted)
 	}
-	return pendingAtBound > 0, stalePendingAtBound > 0
 }
 
 func nonces(txs types.Transactions) []uint64 {

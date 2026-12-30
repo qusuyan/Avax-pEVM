@@ -40,7 +40,7 @@ func main() {
 		orderCheck    bool
 	)
 	flag.StringVar(&captureArg, "capture", "", "path to captured candidate stream (required)")
-	flag.StringVar(&policiesArg, "policies", "sequential_fill,cross_worker,cw_fill21k", "comma-separated policy names")
+	flag.StringVar(&policiesArg, "policies", "sequential_fill,cw_lazyopen75", "comma-separated policy names")
 	flag.StringVar(&workersArg, "workers", "2,4,8", "comma-separated worker counts")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 20000000, "per-worker gas limit")
 	flag.UintVar(&lookahead, "lookahead-batches", 1000, "maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block)")

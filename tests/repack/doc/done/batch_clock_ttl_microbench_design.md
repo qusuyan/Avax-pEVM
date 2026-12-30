@@ -62,13 +62,13 @@ The executor and packing policy are paired:
 
 - **block-stm → `sequential_fill`** (block-stm's natural mode: no precomputed
   schedule needed; 1-worker source order).
-- **deterministic-prebuild → `cw_fillsender`** (needs the cross-worker schedule
-  the policy produces; W workers).
-- **block-stm → `cw_fillsender`** is run *only* as a control, to compare the
-  block-stm and deterministic executors on identical packing.
+- **deterministic-prebuild → the cross-worker policy** (needs the cross-worker
+  schedule the policy produces; W workers).
+- **block-stm → the cross-worker policy** is run *only* as a control, to compare
+  the block-stm and deterministic executors on identical packing.
 
-So the TTL/batch model must work for **both** `sequential_fill` and
-`cw_fillsender`. Packing — and therefore the emitted stream and the drop set — is
+So the TTL/batch model must work for **both** `sequential_fill` and the
+cross-worker policy. Packing — and therefore the emitted stream and the drop set — is
 policy-specific (as it already is today). Each emitted stream is then re-executed
 under its executor(s); the executor difference shows up as exec time on a common
 stream, the packing difference as the stream itself.
@@ -76,7 +76,7 @@ stream, the packing difference as the stream itself.
 ## 5. The metric is throughput; drop rate is a diagnostic
 
 What we want to show is **throughput** — txns (or gas) processed per unit
-*execution* time — not a drop rate. `cw_fillsender` wins, when it wins, by packing
+*execution* time — not a drop rate. The cross-worker policy wins, when it wins, by packing
 txns into a more parallelizable block: the same slot wall-time executes more
 independent work across the W workers. That advantage is measured in phase 2 (exec
 time per emitted block under each executor) divided into the block's txn/gas count.
@@ -87,7 +87,7 @@ total capacity is `GasLimit × (the policy's worker count)`. We do **not** equal
 total capacity:
 
 - `sequential_fill`: one source-order lane, block capacity ≈ `GasLimit`.
-- `cw_fillsender`: W scheduled lanes, block capacity ≈ `Workers × GasLimit`, which
+- the cross-worker policy: W scheduled lanes, block capacity ≈ `Workers × GasLimit`, which
   execute in parallel within one slot.
 
 The larger parallel block executing in the same lane-time *is* the throughput
@@ -95,7 +95,7 @@ advantage, so we keep it rather than shrinking cw to match seq.
 
 Drop rate is a **diagnostic**, not the benefit. Every batch offers more demand than
 a block can pack, so pending always carries a remainder that eventually expires
-(true for uniform and skewed workloads alike). `cw_fillsender` will likely drop
+(true for uniform and skewed workloads alike). The cross-worker policy will likely drop
 *more* — it sheds the txns it cannot place parallelizably — and that is expected:
 the dropped conflict tail is the *cost* of keeping blocks parallel, not the reason
 cw is faster. We report drop rate to understand what each policy is shedding; the
@@ -331,7 +331,8 @@ overload — genuinely serial cells stay gas-underfull no matter the overload.
 The cap is enforced by `perBatchEmission` + `deferToPending`, and it must hold for
 both policies:
 
-- `cw_fillsender`: the 21k fill probe holds the block open across the window
+- the cross-worker policy: in the configuration this design targeted (since
+  removed), the 21k fill probe held the block open across the window
   (§ "never emits mid-stream"), so the boundary force-emit produces the single
   block. Under extreme overload it *could* hit `allCrossQueuesFull` mid-window;
   if so, `notePolicyEmit` sets `windowEmitted` and the rest of the window's txns
@@ -489,7 +490,7 @@ rebuild path and is deferred).
   called once per sender; nothing dropped when all newer than cutoff.
 - `perBatchEmission`: exactly one block per batch under overload for both a
   mid-window-emitting policy (sequential_fill-like) and a hold-open policy
-  (cw_fillsender-like); survivors replay into the next window; pending stays
+  (cross-worker-like); survivors replay into the next window; pending stays
   bounded by `TTL × overflow`.
 - `lookaheadEmission`: byte-for-byte equivalence with pre-refactor `EndTxnBatch`/
   `Finish` on an existing fixture.
@@ -497,4 +498,4 @@ rebuild path and is deferred).
 `tests/microbench`:
 - Setup yields exactly `TargetBlocks` blocks; each inserts cleanly.
 - Each sender's emitted nonces are a contiguous prefix (no gaps) after drops.
-- `cwfillsender` emits one schedule per emitted block.
+- The cross-worker packing emits one schedule per emitted block.

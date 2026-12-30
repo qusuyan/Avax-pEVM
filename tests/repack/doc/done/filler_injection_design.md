@@ -21,9 +21,10 @@ The packer only sees transactions that reached the production chain, a small
 and biased slice of what a real block builder draws from its mempool. When the
 builder has to force-emit a block, the transactions it has on hand often cannot
 use the remaining room, mostly because they conflict with what is already in
-the block. The result is under-filled blocks: in the full `cross_worker` runs
-more than half of the blocks at W=12/16 were force-emitted, at utilization 0.14
-to 0.17 (`premature_seal_investigation.md`). Re-executing them measures the
+the block. The result is under-filled blocks: in the full runs of an earlier
+cross-worker configuration (since removed) more than half of the blocks at
+W=12/16 were force-emitted, at utilization 0.14 to 0.17
+(`premature_seal_investigation.md`). Re-executing them measures the
 executors on partly empty schedules.
 
 A filler source stands in for the rest of the mempool: before a block is
@@ -86,9 +87,7 @@ Two consequences of hooking exactly here:
   and changes nothing before that point. Real transactions keep their priority
   in the sense that already holds today: every ready pending entry was offered
   to this same block earlier, when it arrived or when the block opened, and was
-  declined. The fill does not re-offer them. (With `GapDeferFrac` configs a
-  pending entry declined earlier could have become admissible as the block
-  grew; the fill does not recover that either.)
+  declined. The fill does not re-offer them.
 - **Paths that do not force-emit do not fill.** For `PendingBeforeEmitFiller`
   policies the lookahead barrier runs `drainFillerPending`, which never
   force-emits, so such a policy gets no fillers at a barrier. Under per-batch
@@ -169,12 +168,10 @@ What the interface fixes, and what it leaves to the source:
   Fillers are told apart by `*types.Transaction` identity, so a source must
   give every filler its own object; replicas of one on-chain transaction each
   need their own decode or copy. Within a block, floors only rise and free
-  space only shrinks, so a filler declined once is not admitted later, with two
-  exceptions knowingly
-  forgone: a `GapDeferFrac` decline can become admissible after later
-  placements on the same lane, and a validation no-fit can disappear once
-  another filler takes the execution slot it was tied to (rare with the run
-  script's `ValSameWorkerPreferred`).
+  space only shrinks, so a filler declined once is not admitted later, with one
+  exception knowingly forgone: a validation no-fit can disappear once another
+  filler takes the execution slot it was tied to (rare, because the policy
+  keeps validation on the execution worker when it fits).
 - **Per-sender order** is the source's job. A filler handed out by `Next` is
   outstanding until `Placed` or `Declined` returns it, and the source must not
   hand out a sender's later filler while an earlier one is outstanding or
@@ -227,7 +224,7 @@ cannot be hosted. How each behaves under a fill:
 - **`sequential_fill`** seals when `tx.Gas()` exceeds the remaining gas, and has
   no decline path. A fill ends at the first filler that does not fit, or with
   the pool.
-- **`CrossWorkerTunablePolicy`** (all `cw_*` configs). Marks (`isFull`) are
+- **`CrossWorkerTunablePolicy`** (`cw_lazyopen75`). Marks (`isFull`) are
   written only by a no-fit and read only by the seal test; placement
   (`chooseExecWorker`, `findGap`) ignores them and scans every gap. So fillers
   still land in interior holes, top room and untouched lanes. A floor-free
@@ -237,29 +234,15 @@ cannot be hosted. How each behaves under a fill:
   whose frontier is at or above the filler's conflict floor and that cannot
   host its execution reservation anywhere (the test probes from gas zero, not
   from the floor); a validation no-fit therefore never marks the lane it chose
-  for execution. A `GapDeferFrac` decline and the probe order gate mark
-  nothing. Marks are sticky and accumulate with those left by stream
+  for execution. Marks are sticky and accumulate with those left by stream
   candidates before the fill, and the seal fires when their union covers all
   queues.
-  - *`ExecLazyOpen` (`cw_lazyopen75`, the run script's policy).* Fillers take
-    opened lanes first and open a reserve lane only when no opened lane fits;
-    after that it is an ordinary lane. An empty lane can never be marked,
-    because the execution of any offered filler fits one, so the block cannot
-    seal until every reserve lane has been opened. Fills under this policy will therefore often
-    end by exhausting the pool.
-  - *Probe configs (`MarkFullProbeGas > 0`).* A large no-fit is declined and
-    recorded in the taint sets instead of sealing. The taint never outlives the
-    block (the block is sealed in the same call and `resetCurrent` clears it),
-    but it limits the fill: a filler that conflicts with a transaction the
-    block already deferred (or, in sender mode, shares its sender) is declined
-    by the order gate unseen, and a declined filler taints later conflicting
-    fillers in the same fill. These configs are not used by the run script.
-- **`conflict_aware`** uses per-queue watermarks with no interior backfill, and
-  its placement does skip marked queues for non-conflicting candidates. A
-  non-conflicting filler that does not fit marks all queues and seals; a
-  conflicting one marks only its pinned queue and is declined, unless that was
-  the last unmarked queue, in which case the block seals. Fillers land only
-  above the watermarks.
+  - *Lazy lane opening.* Fillers take opened lanes first and open a reserve
+    lane only when no opened lane fits; after that it is an ordinary lane. An
+    empty lane can never be marked, because the execution of any offered
+    filler fits one, so the block cannot seal until every reserve lane has
+    been opened. Fills under this policy will therefore often end by
+    exhausting the pool.
 
 A block sealed during the fill is recorded as `Forced = true` (set by
 `fillFromSource`, above): the seal was initiated by the builder, and
@@ -309,13 +292,12 @@ The builder applies no gas rule to fillers: whether one fits is the policy's
 decision, exactly as for a stream transaction, and the builder stays out of it.
 Two consequences a source author should know:
 
-- **A filler can widen the block.** The cross-worker and `conflict_aware`
-  policies admit a candidate larger than the per-worker limit by raising the
-  queue limit to `tx.Gas() + 1 + validationGasPerTx`, on a non-empty block too
-  (unless `DeferOversizedSingleton` is set), and `pushCandidate` then widens
-  the header to match. A filler gets the same treatment. If the experiment
-  wants fillers to use leftover room only, the source must not offer fillers
-  larger than the per-worker limit.
+- **A filler can widen the block.** The cross-worker policy admits a
+  candidate larger than the per-worker limit by raising the queue limit to
+  `tx.Gas() + 1 + validationGasPerTx`, on a non-empty block too, and
+  `pushCandidate` then widens the header to match. A filler gets the same
+  treatment. If the experiment wants fillers to use leftover room only, the
+  source must not offer fillers larger than the per-worker limit.
 - **An unplaceable filler is re-offered at every forced block.** The
   single-lane policies seal a non-empty block on the first candidate that
   exceeds its remaining gas, so an oversized filler at the head of the source
@@ -495,8 +477,8 @@ fillers lack receipts), the tx log row-count identity, and `ibp.csv` filler
 columns summing to the summary.
 
 Cross-worker: a block force-emitted with interior holes receives fillers into
-them, and a floor-free filler that fits nowhere seals it; under `ExecLazyOpen`
-fillers open reserve lanes before the block can seal.
+them, and a floor-free filler that fits nowhere seals it; under lazy lane
+opening fillers open reserve lanes before the block can seal.
 
 End to end (with `pack -filler-p`): pack a window with a source
 that holds replicas of stream transactions, re-execute with the serial, prebuilt and algorithmic executors,

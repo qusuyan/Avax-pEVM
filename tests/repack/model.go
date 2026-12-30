@@ -30,21 +30,6 @@ func (s AccessSet) AddAll(other AccessSet) {
 	}
 }
 
-func Overlaps(a, b AccessSet) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
-	if len(a) > len(b) {
-		a, b = b, a
-	}
-	for k := range a {
-		if _, ok := b[k]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 // TxMetadata is the speculative metadata the custom packer needs.
 type TxMetadata struct {
 	GasUsed uint64

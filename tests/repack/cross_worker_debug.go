@@ -14,7 +14,7 @@ type CrossWorkerDebugKind int
 
 const (
 	// CWDebugDefer is a candidate the policy did not include in the current
-	// block (any deferral path; Reason says which).
+	// block while leaving the block open (Reason says which no-fit path).
 	CWDebugDefer CrossWorkerDebugKind = iota
 	// CWDebugSeal is a natural block seal: the candidate's no-fit marked the
 	// last open queue full and the policy flushed the block. The candidate
@@ -24,12 +24,6 @@ const (
 
 // Deferral / seal reasons reported in CrossWorkerDebugEvent.Reason.
 const (
-	// CWReasonOrder is the emit-trigger probe's ordering gate (ProbeTaint).
-	CWReasonOrder = "order"
-	// CWReasonOversized is Knob C2's oversized-singleton deferral.
-	CWReasonOversized = "oversized"
-	// CWReasonGap is Knob C1's idle-gap deferral.
-	CWReasonGap = "gap"
 	// CWReasonNoFitExec means chooseExecWorker found no worker that can host the
 	// execution reservation at or above execFloor.
 	CWReasonNoFitExec = "nofit-exec"
@@ -61,8 +55,8 @@ type CrossWorkerDebugEvent struct {
 	// QueueMaxEnd is each worker's frontier (maxEnd) at event time.
 	QueueMaxEnd []uint64
 	// FullBefore / FullAfter count queues marked full before and after this
-	// candidate's markFullForCandidate pass (only meaningful for the no-fit
-	// paths; a seal is FullAfter == len(QueueMaxEnd)).
+	// candidate's markFullForCandidate pass (a seal is FullAfter ==
+	// len(QueueMaxEnd)).
 	FullBefore int
 	FullAfter  int
 
@@ -96,28 +90,4 @@ func (p *CrossWorkerTunablePolicy) debugCountFull() int {
 		}
 	}
 	return n
-}
-
-// debugDefer emits a deferral event for the non-no-fit deferral paths (order
-// gate, oversized, gap), which never touch mark-full state.
-func (p *CrossWorkerTunablePolicy) debugDefer(candidate Candidate, reason string, execFloor, validateFloor, queueGasLimit uint64) {
-	if p.debug == nil {
-		return
-	}
-	full := p.debugCountFull()
-	p.debug(CrossWorkerDebugEvent{
-		Kind:          CWDebugDefer,
-		Reason:        reason,
-		Seq:           candidate.Sequence,
-		Sender:        candidate.Sender,
-		TxGasLimit:    candidate.Tx.Gas(),
-		SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
-		ExecFloor:     execFloor,
-		ValidateFloor: validateFloor,
-		QueueGasLimit: queueGasLimit,
-		QueueMaxEnd:   p.debugQueueSnapshot(),
-		FullBefore:    full,
-		FullAfter:     full,
-		PlacedTxs:     len(p.placed),
-	})
 }

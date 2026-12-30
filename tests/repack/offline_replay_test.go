@@ -3,8 +3,8 @@ package repack
 import "testing"
 
 // buildSyntheticCapture creates a small, conflict-free candidate stream split
-// across two source blocks. With independent read/write sets every candidate
-// can be placed, so the cross-worker policy should pack them densely.
+// across numBlocks source blocks, with independent read/write sets per
+// candidate.
 func buildSyntheticCapture(numBlocks, txsPerBlock int, gasPerTx uint64) []CaptureEvent {
 	var events []CaptureEvent
 	var seq uint64
@@ -31,47 +31,6 @@ func buildSyntheticCapture(numBlocks, txsPerBlock int, gasPerTx uint64) []Captur
 		}
 	}
 	return events
-}
-
-func TestReplayCaptureCrossWorkerPacksConflictFreeStream(t *testing.T) {
-	// A saturating, conflict-free stream: 6000 small txs spread over capacity
-	// large enough that the workload — not the policy — is never the binding
-	// constraint. This isolates the structural V-placement effect.
-	events := buildSyntheticCapture(10, 600, 50_000)
-	run := func(name string) Summary {
-		constraints, err := NormalizeConstraints(Constraints{Workers: 4, GasLimit: 20_000_000, LookaheadBatches: 1000})
-		if err != nil {
-			t.Fatalf("constraints: %v", err)
-		}
-		policy, err := NewPolicyByName(name, constraints)
-		if err != nil {
-			t.Fatalf("policy %s: %v", name, err)
-		}
-		summary, err := ReplayCapture(events, policy, constraints, 1000)
-		if err != nil {
-			t.Fatalf("replay %s: %v", name, err)
-		}
-		if summary.PackedTxCount != 6000 {
-			t.Fatalf("%s: expected all 6000 candidates packed, got %d", name, summary.PackedTxCount)
-		}
-		return summary
-	}
-
-	// cw_baseline is the cross-worker baseline (ExecMinGap + ValMinGap).
-	base := run("cw_baseline")
-
-	// The baseline's cross-worker validation scatter caps utilization well below
-	// the workload ceiling even with zero conflicts; same-worker validation
-	// placement removes the fragmentation and lifts it substantially.
-	vlocal := run("cw_vlocalpref")
-	t.Logf("baseline util=%.4f vlocalpref util=%.4f", base.AveragePackedUtilization, vlocal.AveragePackedUtilization)
-	if base.AveragePackedUtilization > 0.7 {
-		t.Fatalf("expected baseline to be fragmentation-capped (<0.7), got %.4f", base.AveragePackedUtilization)
-	}
-	if vlocal.AveragePackedUtilization < base.AveragePackedUtilization+0.2 {
-		t.Fatalf("expected same-worker validation to lift utilization by >=0.20, base=%.4f vlocal=%.4f",
-			base.AveragePackedUtilization, vlocal.AveragePackedUtilization)
-	}
 }
 
 func TestCaptureRoundTrip(t *testing.T) {

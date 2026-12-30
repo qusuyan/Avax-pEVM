@@ -72,9 +72,9 @@ func TestEnforceSenderOrderHoldsLaterSameSenderBehindPending(t *testing.T) {
 // reordering is possible and asserts every emitted block keeps each sender's
 // sequences (the nonce-order proxy) monotetonic.
 func TestEnforceSenderOrderEmittedBlocksKeepNonceOrder(t *testing.T) {
-	// Two senders, interleaved; cw_fillsender with a tiny per-worker budget so
-	// blocks fill and defer aggressively. EnforceSenderOrder must keep each
-	// sender's sequences in order within every emitted block.
+	// Interleaved senders; cw_lazyopen75 with a tiny per-worker budget so
+	// blocks fill and seal often. EnforceSenderOrder must keep each sender's
+	// sequences in order within every emitted block.
 	var events []CaptureEvent
 	events = append(events, CaptureEvent{Batch: &BatchHeader{Height: 1, SourceTxs: 40}})
 	for i := 0; i < 40; i++ {
@@ -91,7 +91,7 @@ func TestEnforceSenderOrderEmittedBlocksKeepNonceOrder(t *testing.T) {
 		}})
 	}
 	c, _ := NormalizeConstraints(Constraints{Workers: 2, GasLimit: 1_000_000, LookaheadBatches: 1000})
-	p, _ := NewPolicyByName("cw_fillsender", c)
+	p, _ := NewPolicyByName("cw_lazyopen75", c)
 	// Default replay options: the per-sender ordering guard is on, so every
 	// emitted block keeps each sender's sequences (the nonce-order proxy)
 	// monotonic regardless of how aggressively the policy reorders.

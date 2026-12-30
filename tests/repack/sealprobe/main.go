@@ -31,7 +31,7 @@ func main() {
 		detailMinGap uint64
 	)
 	flag.StringVar(&captureArg, "capture", "", "captured candidate stream (required)")
-	flag.StringVar(&policiesArg, "policies", "cross_worker", "comma-separated policy names")
+	flag.StringVar(&policiesArg, "policies", "cw_lazyopen75", "comma-separated policy names")
 	flag.StringVar(&workersArg, "workers", "12", "comma-separated worker counts")
 	flag.Uint64Var(&gasLimitArg, "gas-limit", 20_000_000, "per-worker gas limit")
 	flag.UintVar(&lookahead, "lookahead-batches", 1000, "maximum number of source blocks a transaction may wait before the builder seals it into a block (with -emission maxage-all, 1 = seal every source block)")
@@ -324,8 +324,8 @@ func writeBlocksCSV(path string, blocks []repack.SealBlockRecord) error {
 		"sum_maxend", "topfree_max", "topfree_sum",
 		"has_seal", "seal_seq", "seal_gas_limit", "seal_sched_gas", "seal_exec_floor", "seal_val_floor",
 		"seal_full_before", "seal_reason",
-		"defer_events", "defer_distinct", "defer_nofit_exec", "defer_nofit_val", "defer_order", "defer_gap",
-		"defer_oversized", "max_defer_gas_limit", "pending_after",
+		"defer_events", "defer_distinct", "defer_nofit_exec", "defer_nofit_val",
+		"max_defer_gas_limit", "pending_after",
 	}); err != nil {
 		return err
 	}
@@ -346,8 +346,8 @@ func writeBlocksCSV(path string, blocks []repack.SealBlockRecord) error {
 			strconv.FormatUint(b.SealSchedGas, 10), strconv.FormatUint(b.SealExecFloor, 10),
 			strconv.FormatUint(b.SealValFloor, 10), strconv.Itoa(b.SealFullBefore), b.SealReason,
 			strconv.Itoa(b.DeferEvents), strconv.Itoa(b.DeferDistinct), strconv.Itoa(b.DeferNoFitExec),
-			strconv.Itoa(b.DeferNoFitVal), strconv.Itoa(b.DeferOrder), strconv.Itoa(b.DeferGap),
-			strconv.Itoa(b.DeferOversized), strconv.FormatUint(b.MaxDeferGasLimit, 10), strconv.Itoa(b.PendingAfter),
+			strconv.Itoa(b.DeferNoFitVal),
+			strconv.FormatUint(b.MaxDeferGasLimit, 10), strconv.Itoa(b.PendingAfter),
 		}); err != nil {
 			return err
 		}

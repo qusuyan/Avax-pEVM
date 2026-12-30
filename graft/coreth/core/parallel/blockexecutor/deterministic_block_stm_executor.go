@@ -22,7 +22,7 @@ import (
 // publish-at-execution model with a fully deterministic schedule. The three
 // changes relative to BlockSTMExecutor are the least-gas claim gate for
 // every task, per-worker gas admission with monotone budgets (credited only
-// by the self-issued stipend and fast-forward refunds), and
+// by the self-issued stipend refund), and
 // gas-cutoff/txIndex-filtered reads over an append-only store that keeps
 // all incarnations.
 type DeterministicBlockSTMExecutor struct {
@@ -370,12 +370,11 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 					continue
 				}
 				delta := gMin + 1 - p
+				// The jump stays charged to the worker's budget, as the
+				// prebuilt executor charges its advance to a task's scheduled
+				// start: under a per-worker gas limit, idle gas time counts
+				// toward the limit.
 				if err := e.core.AddTopLevelGas(workerID, delta); err != nil {
-					return detTask{}, err
-				}
-				// Budget-neutral: the jump is scheduler time, not consensus
-				// gas.
-				if err := e.core.gasAdmission.RefundGas(workerID, delta); err != nil {
 					return detTask{}, err
 				}
 				if e.onFastForward != nil {
@@ -666,7 +665,7 @@ func (e *DeterministicBlockSTMExecutor) runValidateTask(workerID int, task detTa
 	}
 	// The aborted attempt's burn stays charged to its executing worker:
 	// budgets are monotone (deterministic-executor parity; only the
-	// self-issued stipend and fast-forward refunds credit them).
+	// self-issued stipend refund credits them).
 	return e.core.AddTopLevelGas(workerID, 1)
 }
 

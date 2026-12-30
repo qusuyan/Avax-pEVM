@@ -2,7 +2,7 @@
 
 ## Status
 
-Done, revision 10. Implemented and verified: unit + `-race` suites for the
+Done, revision 11. Implemented and verified: unit + `-race` suites for the
 store, scheduler, and executor; schedule-determinism traces under
 hook-forced adversarial interleavings; sequential-equivalence end-to-end
 through the production `Process` path; reexecution presets and microbench
@@ -126,6 +126,12 @@ Revision history:
   16 workers; the remaining high-worker-count gap to `block-stm` is gate
   hand-off wait, not claim logic. The validation-charging experiment is
   summarized under open question 2.
+- Rev 11 (paper alignment): fast-forward jumps are no longer refunded.
+  Under a per-worker gas limit, idle gas time counts toward a worker's
+  limit, as the `deterministic-prebuilt` executor already charges its
+  advance to a task's scheduled start, so the only budget credit left is
+  the self-issued stipend refund. Clocks, and hence schedules, are
+  unchanged; only `remaining(w)` shrinks by the jumps.
 
 ## Goal
 
@@ -145,9 +151,8 @@ Three changes relative to the existing `block-stm` executor:
    `deterministic` executor, replaces the shared block-wide pool. Budgets are
    **monotone** (deterministic-executor parity): all burn — including aborted
    and dependency-dropped attempts — stays charged, absorbed by the
-   per-worker BlockGasLimit headroom; only the self-issued stipend refund and
-   the budget-neutral fast-forward refund credit the budget (see Gas
-   Admission).
+   per-worker BlockGasLimit headroom; only the self-issued stipend refund
+   credits the budget (see Gas Admission).
 3. **Version key.** Reads become gas-cutoff *and* txIndex filtered, and **all
    incarnations are kept forever**: no in-place retraction (`removeAt`), no
    in-place estimate conversion (`markEstimateAt`), no entry replacement
@@ -744,7 +749,7 @@ func (s *scheduler) nextTask(w workerID) (task, bool):
         gPending, hasPending := minPendingStamp(>= p)   // rewinds & point entries
         if hasPending:
             if ∀ other non-done worker X: clock(X) > gPending || workerIdle[X]:
-                fastForward(w, gPending + 1 - p); continue   // budget-refunded
+                fastForward(w, gPending + 1 - p); continue   // charged
             gosched; continue
         if allQuiescent():                    // every worker idle, no pending anything
             setDone; return none              // done predicate is DERIVED: quiescent
@@ -802,8 +807,8 @@ minimum — its end stamp exceeds its live clock) or retires first and lands
 its rewinds (deterministically lowering `gPending`); either way the jump
 target the condition first admits is a pure function of the schedule, and W
 is least throughout, so no claims interleave. The jump is
-`core.AddTopLevelGas` paired with `gasAdmission.RefundGas` for the same
-amount — budget-neutral. After W jumps and claims, the next idle worker (now
+`core.AddTopLevelGas` and stays charged to the worker's budget (Rev 11;
+it was refunded through `gasAdmission.RefundGas` before). After W jumps and claims, the next idle worker (now
 least) advances the same way, so the whole pool drains forward one
 deterministic claim at a time — the mechanism that also answers "how do
 other waiting workers advance".
@@ -962,21 +967,23 @@ discipline to **monotone, deterministic-executor parity** (author review:
 sender needs refunding"). The tx SENDER is only ever charged the final
 execution's gas — receipts are built from the final incarnation's
 `GasUsed`, so no budget mechanism is needed for that. The worker BUDGET is
-charged the full clock and, with two self-issued exceptions, never credited:
+charged the full clock and, with one self-issued exception, never credited:
 
 - Stipend inflation is refunded per attempt (the `commitTx` contract the
   `deterministic` executor also applies; documented as an upper-bound
   alignment — the flat 2300/stipend refund can exceed actual inflation for
   value-CALLs to EOAs).
-- Fast-forwards are refunded in full: the jump is scheduler time, not gas
-  anyone consumed, and an unrefunded far jump would brick the jumping
-  worker's budget.
+- Fast-forwards stay charged (Rev 11). Revs 8–10 refunded them in full, on
+  the view that the jump is scheduler time, not gas anyone consumed, and
+  that an unrefunded far jump would exhaust the jumping worker's budget.
+  Under a per-worker gas limit that exhaustion is the intended outcome:
+  idle gas time counts toward the limit, as in `deterministic-prebuilt`.
 - Everything else — aborted attempts' burn, dependency-dropped attempts'
   burn, the ±1 bumps — stays charged, absorbed by the per-worker
   BlockGasLimit headroom exactly as in the `deterministic` executor (whose
   only refund is the stipend one).
 
-Both remaining refunds are issued by the worker's own goroutine in its own
+The remaining refund is issued by the worker's own goroutine in its own
 task/claim order, so `refunded[w]` is trivially single-writer and
 `remaining(w)` is a pure function of the worker's own schedule — no
 cross-worker reads exist in the admission at all. (This supersedes revs
@@ -1029,7 +1036,7 @@ the stamped state with stamp `< p_k` (a pure function of prior tasks), and —
 in the quiescence branch only — unfiltered state whose stability is
 guaranteed by the gate plus the idle-flag store order. Admission errors
 depend on `remaining(w)`, a pure function of the worker's own schedule
-(monotone clock, self-issued stipend and fast-forward refunds). Store reads inside tasks are filtered by the
+(monotone clock, self-issued stipend refund). Store reads inside tasks are filtered by the
 same cutoffs; dependency wakes and validation read-set selection are stamped
 functions of deterministic quantities. Hence task assignment, snapshots,
 publish stamps, incarnation counts, abort points, and final state are all
@@ -1118,7 +1125,7 @@ detection.
 - `DeterministicBlockSTMExecutor` wrapping `executorCore` +
   `perWorkerGasAdmission` + scheduler + block state (type-asserted).
 - Worker loop and task bodies per the sketches; monotone per-worker
-  budgeting (stipend and fast-forward refunds only); Recorded-TxnState
+  budgeting (stipend refund only); Recorded-TxnState
   immortality (only dependency-dropped attempts
   are released); first-error-wins shutdown (atomic first-error pointer +
   stop flag) with a worker defer that recovers panics into the run error

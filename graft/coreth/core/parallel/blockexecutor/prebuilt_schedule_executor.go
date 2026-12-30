@@ -95,13 +95,11 @@ func taskRefFor(kind TaskKind, txIndex int, slot TaskSlot) *scheduleTaskRef {
 	return &scheduleTaskRef{Kind: kind, TxIndex: txIndex, Gas: slot.Gas, WorkerID: slot.WorkerID}
 }
 
-// currentSchedule is the package-level handoff used by the first-pass
-// implementation to feed a schedule into the prebuilt executor without
-// touching Config. Callers Store before invoking the factory; the factory
-// Swap-loads it back to nil so concurrent runs cannot share the same value.
-//
-// This is the deferred "schedule plumbing" Open Question in
-// doc/prebuilt_schedule_deterministic_executor_design.md.
+// currentSchedule hands a schedule to the prebuilt executor without touching
+// Config. Callers Store before invoking the factory; the factory Swap-loads it
+// back to nil so concurrent runs cannot share the same value. A deployment
+// would carry the schedule in the block; the replay harness
+// (tests/reexecute/c) installs each block's stored schedule here instead.
 var currentSchedule atomic.Pointer[Schedule]
 
 // SetCurrentSchedule installs the schedule that the next prebuilt-schedule
@@ -121,8 +119,24 @@ func takeCurrentSchedule() (*Schedule, error) {
 }
 
 // PrebuiltScheduleExecutor consumes a schedule decided ahead of time and
-// dispatches tasks per-worker according to it. See
-// doc/prebuilt_schedule_deterministic_executor_design.md for the rules.
+// dispatches tasks per-worker according to it (Rota-Prebuilt; Listing 5 in
+// the paper's Appendix C). Each worker runs its tasks in gas order under
+// three rules:
+//
+//   - Rule 1: a task starts exactly at its scheduled gas. The worker
+//     fast-forwards its gas clock to the start; if it has already passed the
+//     start, the schedule is invalid.
+//   - Rule 2: an execution task waits until its worker is the least-gas
+//     worker (ties broken by worker ID), so it sees every write published at
+//     a lower gas time.
+//   - Rule 3: a validation task V(i) runs only after E(i) and V(i-1) have
+//     finished at packed (gas, worker) positions no later than its own.
+//     parseSchedule checks the scheduled starts; the executor checks the
+//     actual finishes.
+//
+// A violated rule aborts the block with a ScheduleInvalidError. Fit against
+// the per-worker budget is checked when an attempt starts: executeTx sizes
+// the transaction's gas pool from the executing worker's remaining budget.
 type PrebuiltScheduleExecutor struct {
 	cfg          Config
 	core         *executorCore
@@ -168,13 +182,10 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 //   - WorkerID in [0, workers) (per slot — required to safely index `queues`)
 //   - Rule 3 start-gas precondition on packed positions (V(i) > E(i), V(i) > V(i-1))
 //
-// Same-Gas collisions on a single worker are NOT rejected at parse time:
-// after Rule 1's leniency, the second task simply runs at live gas (which
-// is necessarily greater than the start gas of the first task on that
-// worker), so the schedule's intent of "two tasks at the same gas" silently
-// degrades to "the second task runs whenever the first finishes" without
-// breaking the run. Likewise, gas-under-per-worker-limit checks are deferred
-// to runtime, where the gas admission path surfaces the overrun.
+// Overlapping tasks on one worker, including two tasks at the same gas, are
+// not rejected at parse time: the later task fails Rule 1 at runtime, because
+// the worker has already passed its start. Likewise, per-worker budget checks
+// are deferred to runtime, where the gas admission path surfaces the overrun.
 func parseSchedule(schedule *Schedule, txs types.Transactions, workers int) ([][]scheduledTask, error) {
 	if schedule == nil {
 		return nil, &ScheduleInvalidError{Stage: "parse", Reason: "nil schedule"}
@@ -296,8 +307,8 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 			}
 
 			// Rule 1: advance the worker gas clock to the scheduled start.
-			// liveGas is the worker's actual gas after the advance, which may
-			// be higher than task.Gas if a prior task over-consumed.
+			// liveGas equals task.Gas: a worker that has already passed the
+			// start fails Rule 1 instead.
 			liveGas, err := e.advanceToScheduledStart(workerID, task)
 			if err != nil {
 				storeErr(err)
@@ -421,9 +432,8 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 //
 //   - task.Gas == current: no-op, proceed at the scheduled gas.
 //   - task.Gas > current: fast-forward the worker's top-level gas by the
-//     difference. The advance is a scheduler-clock adjustment (not a
-//     consensus charge), in the same spirit as the algorithmic executor's
-//     existing AddTopLevelGas boundary bumps.
+//     difference. Like every gas-time jump, the advance counts against the
+//     worker's budget but adds nothing to any receipt.
 //   - task.Gas < current: the worker's previous task already consumed more
 //     gas than the schedule predicted (for instance, a validation triggered
 //     re-execution). The worker has already published commit/exec boundaries
@@ -451,9 +461,8 @@ func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task sc
 	}
 }
 
-// waitUntilLeastGasWorker implements Rule 2. selfGas is the worker's live
-// gas at task start (after Rule 1's advance), which may exceed the scheduled
-// task.Gas if a prior task over-consumed.
+// waitUntilLeastGasWorker implements Rule 2. selfGas is the worker's gas at
+// task start, which Rule 1 has set to the scheduled task.Gas.
 func (e *PrebuiltScheduleExecutor) waitUntilLeastGasWorker(
 	ctx context.Context,
 	workerID int,
@@ -503,9 +512,8 @@ func (e *PrebuiltScheduleExecutor) isLeastGasWorker(workerID int, selfGas uint64
 // validated against `myPos` without waiting on the other; if either fails, the
 // error names the offending predecessor.
 //
-// liveGas is the worker's effective gas at the start of this task (post
-// Rule 1 advance), which may differ from task.Gas if a prior task
-// over-consumed.
+// liveGas is the worker's gas at the start of this task, which Rule 1 has
+// set to task.Gas.
 func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 	ctx context.Context,
 	workerID int,
@@ -528,12 +536,12 @@ func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 		if !execChecked {
 			done, pos := e.execCompletionIfDone(txIndex)
 			if done {
-				// Use <= rather than < to match the algorithmic executor's
-				// predecessorCommittedBefore / successorReadyBefore semantics.
-				// Same-worker, same-gas handoff (E(i) end gas == V(i) live gas)
-				// is the common case after Rule 1 leniency runs validation at
-				// live gas; atomic ordering of execCompletionPos/state and
-				// txExecData publication ensures the read is safe.
+				// Use <= rather than <, as Listing 5 (execEnd <= start) and
+				// Rota-OCC's predecessorCommittedBefore and
+				// successorReadyBefore do: a schedule may start V(i) on E(i)'s
+				// worker exactly where E(i) ends. Execution stores
+				// execCompletionPos and txExecData before it sets the state,
+				// so the read is safe.
 				if !(pos <= myPos) {
 					return &ScheduleInvalidError{
 						Stage:     "runtime",
@@ -607,6 +615,10 @@ func (e *PrebuiltScheduleExecutor) runExecutionTask(
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
 	}
+	if err := e.refundAttempt(workerID, txIndex, data); err != nil {
+		e.core.releaseExecutionData(data)
+		return err
+	}
 	executionDuration := time.Since(start)
 	durations[txIndex].firstExecution = executionDuration
 	durations[txIndex].lastExecutionDuration = executionDuration
@@ -621,6 +633,17 @@ func (e *PrebuiltScheduleExecutor) runExecutionTask(
 	e.txMeta[txIndex].execCompletionPos.Store(workerPositionForGas(workerGas, workerID))
 	e.txExecData[txIndex].data.Store(data)
 	e.txMeta[txIndex].state.Store(slotReady)
+	return nil
+}
+
+// refundAttempt credits workerID's budget with the stipend inflation of an
+// execution attempt it just ran, as Rota-OCC and Rota-BlockSTM do. The
+// worker's budget then depends only on its own tasks, so whether a later
+// attempt on this worker fits does not depend on when other workers commit.
+func (e *PrebuiltScheduleExecutor) refundAttempt(workerID int, txIndex int, data *txExecutionData) error {
+	if err := e.core.refundStipendInflation(workerID, data); err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
 	return nil
 }
 
@@ -666,6 +689,10 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 		if err != nil {
 			return &TxIndexedError{Index: txIndex, Err: err}
 		}
+		if err := e.refundAttempt(workerID, txIndex, reexecData); err != nil {
+			e.core.releaseExecutionData(reexecData)
+			return err
+		}
 		reexecutionDuration := time.Since(start)
 		old := e.txExecData[txIndex].data.Swap(reexecData)
 		e.core.releaseExecutionData(old)
@@ -696,7 +723,12 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 		}
 	}
 	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
-	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
+	// The executing worker's EVM checked fit against that worker's own budget
+	// when the attempt started, and refundAttempt credited the attempt's
+	// stipend inflation when it ended. Commit neither checks nor refunds: by
+	// now the executing worker may be running another task, so reading or
+	// crediting its budget here would depend on timing.
+	result, err := e.core.commitTxWithFitCheck(txIndex, data, commitVersion, workerID, false)
 	writeSetCommitDuration := time.Since(writeSetCommitStart)
 	e.txExecData[txIndex].data.Store(nil)
 	e.core.releaseExecutionData(data)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
-"""Macrobenchmark analysis for repacked blocks (paper §5.3).
+"""Macrobenchmark analysis for repacked blocks (the paper's production-trace
+evaluation).
 
 For every (executor, worker-count) configuration in the repacked-block dataset
 this script derives and emits:
@@ -8,13 +9,13 @@ this script derives and emits:
   * Per-block latency and throughput summaries (CSV + CDF plots, both
     per-executor panels and a cross-executor overlay at max workers).
   * Aggregate throughput and speedup vs. worker-count line plots, with serial
-    drawn as a horizontal reference (Figure 8 in the paper). Throughput is
+    drawn as a horizontal reference. Throughput is
     reported both in transactions/s and, when the IBP metadata (--ibp-dir)
     supplies each repacked block's ``total_gas``, in gas/s.
   * Reexecution statistics: mean per-block reexecution count vs. worker-count
     line plot, CDF of the per-block reexecution count, and CDF of the ratio
     (reexecution_time / reexecution_first_execution_time) which quantifies the
-    §4 claim that reexecution is faster than first execution because the
+    claim that reexecution is faster than first execution because the
     read-version sampling step is skipped.
   * Packing characterization table: per worker-count, per engine mean txns,
     latency percentiles, aggregate tps, and speedup over serial.
@@ -185,14 +186,7 @@ DEFAULT_WARMUP_ROWS = 100
 # Quantile of per-block latency plotted as "the tail" by fig_tail_latency_vs_workers.
 TAIL_QUANTILE = 0.999
 
-# Blocks are repacked in 1000-block batches; when a batch runs out of
-# transactions the final block of the batch is small. For deterministic-prebuilt
-# these tail blocks skew the per-block latency/throughput aggregates, so we drop
-# any deterministic-prebuilt block with fewer than this many transactions. Other
-# executors are left untouched.
-PREBUILT_MIN_TXNS = 0
-
-# Engines reported in the §5.3 packing-characterization table.
+# Engines reported in the packing-characterization table.
 PACKING_ENGINES = (
     "deterministic-prebuilt",
     "sequential-validate",
@@ -453,21 +447,7 @@ def load_benchmarks(
     require_ibp: bool = False,
 ) -> pd.DataFrame:
     frames = [read_benchmark(path, warmup_rows, ibp_dir, require_ibp) for path in files]
-    all_runs = pd.concat(frames, ignore_index=True)
-
-    # Drop the small tail blocks left at each 1000-block batch boundary for
-    # deterministic-prebuilt (see PREBUILT_MIN_TXNS). Report how many were
-    # removed so the reader knows the prebuilt aggregates exclude them.
-    is_prebuilt = all_runs["executor"] == "deterministic-prebuilt"
-    too_small = is_prebuilt & (all_runs["txns"] < PREBUILT_MIN_TXNS)
-    dropped = int(too_small.sum())
-    if dropped:
-        print(
-            f"Note: dropped {dropped} deterministic-prebuilt block(s) with "
-            f"< {PREBUILT_MIN_TXNS} txns (batch-boundary tail blocks)."
-        )
-        all_runs = all_runs.loc[~too_small].reset_index(drop=True)
-    return all_runs
+    return pd.concat(frames, ignore_index=True)
 
 
 def config_order(all_runs: pd.DataFrame) -> list[tuple[str, int]]:

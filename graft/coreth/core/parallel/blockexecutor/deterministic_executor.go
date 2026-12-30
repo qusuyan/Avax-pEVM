@@ -53,9 +53,11 @@ type DeterministicExecutor struct {
 
 	// fitCheckedAtClaim is set under per-worker budgets. A worker then checks
 	// that a transaction fits its own remaining budget before it executes or
-	// reexecutes the transaction (checkFits), so commit does not check again.
-	// Under the shared budget, commits run in transaction order and commitTx
-	// applies the block-level check instead.
+	// reexecutes the transaction (checkFits), and refunds each attempt's
+	// stipend inflation as soon as the attempt ends (refundAttempt), so its
+	// budget depends only on its own tasks; commit neither checks nor refunds
+	// again. Under the shared budget, commits run in transaction order and
+	// commitTx applies the block-level check and refund instead.
 	fitCheckedAtClaim bool
 
 	// tracer collects per-task gas/time traces when
@@ -428,6 +430,20 @@ func (e *DeterministicExecutor) checkFits(workerID int, txIndex int) error {
 	return nil
 }
 
+// refundAttempt refunds, under per-worker budgets, the stipend inflation of
+// an execution attempt on the worker that ran it, as soon as the attempt
+// ends, as the deterministic BlockSTM executor does. A later checkFits of
+// that worker then sees the same budget however its commits are timed.
+func (e *DeterministicExecutor) refundAttempt(workerID int, txIndex int, data *txExecutionData) error {
+	if !e.fitCheckedAtClaim {
+		return nil
+	}
+	if err := e.core.refundStipendInflation(workerID, data); err != nil {
+		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	return nil
+}
+
 func (e *DeterministicExecutor) tryClaimValidationTask(txIndex int) bool {
 	if txIndex < 0 || txIndex >= e.core.txCount() {
 		return false
@@ -460,6 +476,10 @@ func (e *DeterministicExecutor) runExecutionTask(
 	data, err := e.core.executeTx(ctx, workerID, txIndex, startVersion)
 	if err != nil {
 		return &TxIndexedError{Index: txIndex, Err: err}
+	}
+	if err := e.refundAttempt(workerID, txIndex, data); err != nil {
+		e.core.releaseExecutionData(data)
+		return err
 	}
 	executionDuration := time.Since(start)
 	durations[txIndex].firstExecution = executionDuration
@@ -558,6 +578,10 @@ func (e *DeterministicExecutor) runValidationTask(
 		reexecData, err := e.core.executeTx(ctx, workerID, txIndex, validateVersion)
 		if err != nil {
 			return &TxIndexedError{Index: txIndex, Err: err}
+		}
+		if err := e.refundAttempt(workerID, txIndex, reexecData); err != nil {
+			e.core.releaseExecutionData(reexecData)
+			return err
 		}
 		reexecutionDuration := time.Since(start)
 		old := e.txExecData[txIndex].data.Swap(reexecData)

@@ -41,9 +41,10 @@ type gasAdmission interface {
 	RemainingGas(workerID int) (uint64, error)
 	ConsumeGas(workerID int, gasUsed uint64) (uint64, error)
 	// RefundGas credits previously-consumed gas back to the admission for
-	// the given worker. Used by commitTx to undo the EIP-150 CallStipend
-	// inflation that the prebuilt-schedule scheduler has already reserved
-	// for via the policy-side scheduler-clock metadata.
+	// the given worker. Used to undo the EIP-150 CallStipend inflation that
+	// the prebuilt-schedule scheduler has already reserved for via the
+	// policy-side scheduler-clock metadata: by commitTx, or by the
+	// deterministic executors after each execution attempt.
 	RefundGas(workerID int, gas uint64) error
 }
 
@@ -150,9 +151,9 @@ func (g *perWorkerGasAdmission) ConsumeGas(workerID int, _ uint64) (uint64, erro
 }
 
 // RefundGas credits gas back to the worker's admission budget. Used by
-// commitTx to compensate for the EIP-150 CallStipend inflation that the
-// worker EVM's TopLevelGasConsumed accumulated but the consensus receipt
-// did not.
+// commitTx, or by the deterministic executors after each execution attempt,
+// to compensate for the EIP-150 CallStipend inflation that the worker EVM's
+// TopLevelGasConsumed accumulated but the consensus receipt did not.
 func (g *perWorkerGasAdmission) RefundGas(workerID int, gas uint64) error {
 	if gas == 0 {
 		return nil
@@ -269,13 +270,13 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
+	if err != nil {
+		return nil, err
+	}
 	// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
 	// matches the receipt's gasUsed; the remaining (gas - TxGas) is added
 	// in state_transition.go once the full intrinsic cost is known.
 	evm.ConsumeTopLevelGas(ethparams.TxGas)
-	if err != nil {
-		return nil, err
-	}
 	tx := c.txs[txIndex]
 	txState := c.acquireTxnState()
 	txState.Reset(c.runtime.BlockState, tx.Hash(), txIndex, workerID, snapshotVersion)
@@ -318,12 +319,14 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 	return c.commitTxWithFitCheck(txIndex, data, version, commitWorkerID, true)
 }
 
-// commitTxWithFitCheck is commitTx with the fit check and charge optional.
-// Only an executor with per-worker budgets that checks fit before a worker
-// executes a transaction, against that worker's own gas, may pass
-// checkFit=false: by commit time, the worker that executed the transaction
-// may be running another task, so its remaining budget would depend on
-// timing. The per-worker charge is a no-op, so skipping it changes no budget.
+// commitTxWithFitCheck is commitTx with the fit check, the charge and the
+// stipend refund optional. Only an executor with per-worker budgets that
+// checks fit before a worker executes a transaction, against that worker's
+// own gas, and refunds each attempt's stipend inflation on the executing
+// worker (refundStipendInflation) may pass checkFit=false: by commit time,
+// the worker that executed the transaction may be running another task, so
+// reading or crediting its budget here would depend on timing. The per-worker
+// charge is a no-op, so skipping it changes no budget.
 func (c *executorCore) commitTxWithFitCheck(txIndex int, data *txExecutionData, version parallel.ObjectVersion, commitWorkerID int, checkFit bool) (*TxResult, error) {
 	if txIndex < 0 || txIndex >= len(c.txs) {
 		return nil, fmt.Errorf("tx index %d out of range", txIndex)
@@ -357,14 +360,25 @@ func (c *executorCore) commitTxWithFitCheck(txIndex int, data *txExecutionData, 
 	// TopLevelGasConsumed advances enough to match the scheduled position),
 	// but consensus-side gas (receipt.GasUsed) never includes the stipend.
 	// Refunding into the admission keeps the per-worker budget aligned with
-	// receipt-side accumulation rather than the scheduler-clock view.
-	if data.stipendCount > 0 {
-		if err := c.gasAdmission.RefundGas(data.workerID, data.stipendCount*ethparams.CallStipend); err != nil {
+	// receipt-side accumulation rather than the scheduler-clock view. With
+	// checkFit=false the executor has already refunded every attempt.
+	if checkFit {
+		if err := c.refundStipendInflation(data.workerID, data); err != nil {
 			return nil, err
 		}
 	}
 	c.AddTopLevelGas(commitWorkerID, 1)
 	return &TxResult{Receipt: receipt}, nil
+}
+
+// refundStipendInflation credits workerID's budget with the EIP-150
+// CallStipend inflation of one execution attempt (see commitTxWithFitCheck).
+// The gas clock keeps the inflation; only the admission budget is credited.
+func (c *executorCore) refundStipendInflation(workerID int, data *txExecutionData) error {
+	if data.stipendCount == 0 {
+		return nil
+	}
+	return c.gasAdmission.RefundGas(workerID, data.stipendCount*ethparams.CallStipend)
 }
 
 func (c *executorCore) writeBack() error {

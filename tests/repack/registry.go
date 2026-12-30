@@ -30,6 +30,6 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// start) and opens the next empty lane only on a no-fit. It warm-starts the
 	// lazy opening with ceil(3W/4) lanes already open, reserving the remaining
 	// quarter for large singletons — at W=2 all lanes are open (no reserve). See
-	// doc/premature_seal_investigation.md.
+	// tests/repack/doc/premature_seal_investigation.md.
 	"cw_lazyopen75": {PolicyName: "cw_lazyopen75", LazyOpenWarmFrac: 0.75},
 }

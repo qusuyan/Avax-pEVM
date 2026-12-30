@@ -19,7 +19,7 @@ import (
 // opened lane can host it. The first ceil(LazyOpenWarmFrac*W) lanes count as
 // opened from block start; the remaining lanes stay in reserve as dedicated
 // homes for large-reservation singletons instead of being nibbled by small
-// fills (see doc/premature_seal_investigation.md).
+// fills (see tests/repack/doc/premature_seal_investigation.md).
 //
 // Validation placement tries the execution task's worker first and falls back
 // to the min-gap cross-worker search only when V does not fit there.

@@ -141,9 +141,10 @@ func (g *perWorkerGasAdmission) RemainingGas(workerID int) (uint64, error) {
 // ConsumeGas is a no-op for the per-worker admission controller. The worker
 // EVM's top-level gas counter is the single source of truth for consumed
 // gas and is already advanced during execution, so a separate charge at
-// commit time would double-count. The admission's caller (executorCore.commitTx)
-// gates new work via the txGasLimit > remainingGas check immediately before
-// invoking ConsumeGas, so the bound check is not duplicated here either.
+// commit time would double-count. Callers check fit themselves
+// (executorCore.commitTx just before invoking ConsumeGas, or the deterministic
+// executor before a worker executes a transaction), so the bound check is not
+// duplicated here either.
 func (g *perWorkerGasAdmission) ConsumeGas(workerID int, _ uint64) (uint64, error) {
 	return g.RemainingGas(workerID)
 }
@@ -310,7 +311,20 @@ func (c *executorCore) validateTx(ctx context.Context, txIndex int, data *txExec
 	return data.txState.ValidateTxn(validationSnapshotVersion, workerID)
 }
 
+// commitTx commits a transaction after the EVM's block-level check: its
+// declared gas limit must not exceed the remaining budget of the worker that
+// executed it, which is then charged the gas used.
 func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version parallel.ObjectVersion, commitWorkerID int) (*TxResult, error) {
+	return c.commitTxWithFitCheck(txIndex, data, version, commitWorkerID, true)
+}
+
+// commitTxWithFitCheck is commitTx with the fit check and charge optional.
+// Only an executor with per-worker budgets that checks fit before a worker
+// executes a transaction, against that worker's own gas, may pass
+// checkFit=false: by commit time, the worker that executed the transaction
+// may be running another task, so its remaining budget would depend on
+// timing. The per-worker charge is a no-op, so skipping it changes no budget.
+func (c *executorCore) commitTxWithFitCheck(txIndex int, data *txExecutionData, version parallel.ObjectVersion, commitWorkerID int, checkFit bool) (*TxResult, error) {
 	if txIndex < 0 || txIndex >= len(c.txs) {
 		return nil, fmt.Errorf("tx index %d out of range", txIndex)
 	}
@@ -320,16 +334,18 @@ func (c *executorCore) commitTx(txIndex int, data *txExecutionData, version para
 	if data.exec.Err != nil {
 		return &TxResult{Err: data.exec.Err}, nil
 	}
-	txGasLimit := c.txs[txIndex].Gas()
-	remainingGas, err := c.remainingGas(data.workerID)
-	if err != nil {
-		return nil, err
-	}
-	if txGasLimit > remainingGas {
-		return nil, fmt.Errorf("gas limit reached")
-	}
-	if _, err := c.consumeGas(data.workerID, data.exec.GasUsed); err != nil {
-		return nil, err
+	if checkFit {
+		txGasLimit := c.txs[txIndex].Gas()
+		remainingGas, err := c.remainingGas(data.workerID)
+		if err != nil {
+			return nil, err
+		}
+		if txGasLimit > remainingGas {
+			return nil, fmt.Errorf("gas limit reached")
+		}
+		if _, err := c.consumeGas(data.workerID, data.exec.GasUsed); err != nil {
+			return nil, err
+		}
 	}
 	cumulativeGasUsed := c.cumulativeGas.Add(data.exec.GasUsed)
 	if err := data.txState.CommitTxn(version, commitWorkerID); err != nil {

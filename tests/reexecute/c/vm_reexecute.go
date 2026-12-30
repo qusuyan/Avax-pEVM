@@ -129,9 +129,9 @@ var (
 		}`,
 		// Prebuilt-schedule deterministic executor. Requires that each block in
 		// the replay range have its schedule stored at
-		// reexecute.ScheduleKey(height) in the source LevelDB (produced by a
-		// schedule-emitting policy such as CrossWorkerConflictPolicy). See
-		// doc/reexecute_with_prebuilt_schedule_design.md.
+		// reexecute.ScheduleKey(height) in the source LevelDB (produced by the
+		// per-worker packing policy, cw_lazyopen75). See
+		// doc/done/reexecute_with_prebuilt_schedule_design.md.
 		"parallel-deterministic-prebuilt-delta": `{
 			"parallel-execution-type": "deterministic-prebuilt",
 			"parallel-txn-state-type": "delta"
@@ -148,12 +148,12 @@ var (
 			"parallel-txn-state-type": "delta"
 		}`,
 		// Deterministic BlockSTM: BlockSTM's publish-at-execution model with
-		// a fully deterministic schedule (least-gas claim gate with a
-		// pre-claim barrier, per-worker gas admission with
-		// final-executions-only budgeting, gas+txIndex-filtered append-only
-		// store). Replays ordinary sequentially-filled blocks like
-		// "block-stm"; determinism does not depend on block packing. Accepts
-		// both txn states. See doc/done/deterministic_block_stm_design.md.
+		// a fully deterministic schedule (least-gas claim gate, per-worker
+		// gas admission with monotone budgets that keep every attempt and
+		// skip-ahead jump charged, gas+txIndex-filtered append-only store).
+		// Replays any block like "block-stm"; determinism does not depend on
+		// block packing. Accepts both txn states. See
+		// doc/done/deterministic_block_stm_design.md.
 		"parallel-deterministic-block-stm-base": `{
 			"parallel-execution-type": "deterministic-block-stm",
 			"parallel-txn-state-type": "base"

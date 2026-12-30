@@ -10,6 +10,7 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/types"
+	ethparams "github.com/ava-labs/libevm/params"
 )
 
 const deterministicVersionIndexShift = 16
@@ -50,6 +51,13 @@ type DeterministicExecutor struct {
 	txMeta     []slotMeta
 	txExecData []slotData
 
+	// fitCheckedAtClaim is set under per-worker budgets. A worker then checks
+	// that a transaction fits its own remaining budget before it executes or
+	// reexecutes the transaction (checkFits), so commit does not check again.
+	// Under the shared budget, commits run in transaction order and commitTx
+	// applies the block-level check instead.
+	fitCheckedAtClaim bool
+
 	// tracer collects per-task gas/time traces when
 	// CORETH_PARALLEL_TASK_TRACE_FILE is set; nil otherwise (see
 	// task_trace.go). Purely observational: it never touches the worker gas
@@ -77,11 +85,13 @@ func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime, newAdmission func
 	if err != nil {
 		return nil, err
 	}
+	_, perWorker := core.gasAdmission.(*perWorkerGasAdmission)
 	return &DeterministicExecutor{
-		cfg:        cfg,
-		core:       core,
-		txMeta:     make([]slotMeta, core.txCount()),
-		txExecData: make([]slotData, core.txCount()),
+		cfg:               cfg,
+		core:              core,
+		txMeta:            make([]slotMeta, core.txCount()),
+		txExecData:        make([]slotData, core.txCount()),
+		fitCheckedAtClaim: perWorker,
 	}, nil
 }
 
@@ -295,7 +305,7 @@ func (e *DeterministicExecutor) acquireNextTask(
 				runtime.Gosched()
 				continue
 			}
-			issued, claimed, err := e.tryClaimExecutionTask(selfGas, nextExecToIssue)
+			issued, claimed, err := e.tryClaimExecutionTask(workerID, nextExecToIssue)
 			if err != nil {
 				return deterministicClaim{}, err
 			}
@@ -373,15 +383,49 @@ func (e *DeterministicExecutor) successorReadyBefore(txIndex int, workerPosition
 	return e.txMeta[txIndex].execCompletionPos.Load() <= workerPosition, nil
 }
 
+// tryClaimExecutionTask issues the next transaction to the worker that holds
+// the least-gas gate, if the transaction fits the worker's remaining budget
+// (checkFits). A transaction that does not fit aborts the block: every other
+// worker is at the same or a later gas time and cannot fit it either. The
+// gate serializes these claims, so the compare-and-swap below never fails
+// unless the gate is broken.
 func (e *DeterministicExecutor) tryClaimExecutionTask(
-	workerGas uint64,
+	workerID int,
 	nextExecToIssue *atomic.Uint64,
 ) (int, bool, error) {
-	issued := int(nextExecToIssue.Add(1) - 1)
-	if issued >= e.core.txCount() {
+	next := nextExecToIssue.Load()
+	if next >= uint64(e.core.txCount()) {
 		return -1, false, nil
 	}
+	issued := int(next)
+	if err := e.checkFits(workerID, issued); err != nil {
+		return -1, false, err
+	}
+	if !nextExecToIssue.CompareAndSwap(next, next+1) {
+		return -1, false, fmt.Errorf("deterministic: concurrent claims of tx %d; the least-gas gate must serialize execution claims", issued)
+	}
 	return issued, true, nil
+}
+
+// checkFits checks, under per-worker budgets, that transaction txIndex fits
+// the remaining budget of workerID, which is about to execute or reexecute
+// it. As in the EVM's block-level check, the transaction's declared gas limit
+// must not exceed the remaining budget. executeTx charges the intrinsic TxGas
+// before it sizes the gas pool from the budget, so the check counts TxGas
+// too, as the claim check of the deterministic BlockSTM executor does. The
+// budget depends only on this worker's own gas, so the outcome does not
+// depend on timing. Under the shared budget, commitTx checks instead.
+func (e *DeterministicExecutor) checkFits(workerID int, txIndex int) error {
+	if !e.fitCheckedAtClaim {
+		return nil
+	}
+	remaining, err := e.core.remainingGas(workerID)
+	// perWorkerGasAdmission errors when the worker's net consumption already
+	// exceeds its budget, which leaves room for no transaction.
+	if err != nil || e.core.txs[txIndex].Gas()+ethparams.TxGas > remaining {
+		return &TxIndexedError{Index: txIndex, Err: fmt.Errorf("gas limit reached")}
+	}
+	return nil
 }
 
 func (e *DeterministicExecutor) tryClaimValidationTask(txIndex int) bool {
@@ -499,6 +543,11 @@ func (e *DeterministicExecutor) runValidationTask(
 	wasReexecuted := false
 	if !valid {
 		wasReexecuted = true
+		// The reexecution runs on this worker, so the transaction must fit
+		// this worker's remaining budget, as at an execution claim.
+		if err := e.checkFits(workerID, txIndex); err != nil {
+			return err
+		}
 		reexecutionStartGas := workerGas
 		reexecTraceStartNs := int64(0)
 		if e.tracer != nil {
@@ -576,7 +625,7 @@ func (e *DeterministicExecutor) runValidationTask(
 		}
 	}
 	commitVersion := commitVersionForWorkerGas(workerGas, txIndex)
-	result, err := e.core.commitTx(txIndex, data, commitVersion, workerID)
+	result, err := e.core.commitTxWithFitCheck(txIndex, data, commitVersion, workerID, !e.fitCheckedAtClaim)
 	writeSetCommitDuration := time.Since(writeSetCommitStart)
 	e.txExecData[txIndex].data.Store(nil)
 	e.core.releaseExecutionData(data)

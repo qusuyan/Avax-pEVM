@@ -2,6 +2,7 @@ package blockexecutor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -1029,5 +1030,60 @@ func TestDeterministicExecutorContextCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for Run to exit after cancellation")
+	}
+}
+
+// requireGasLimitReachedAt fails the test unless err reports that transaction
+// index does not fit the budget.
+func requireGasLimitReachedAt(t *testing.T, err error, index int) {
+	t.Helper()
+	var indexed *TxIndexedError
+	if !errors.As(err, &indexed) || indexed.Index != index || indexed.Err == nil || indexed.Err.Error() != "gas limit reached" {
+		t.Fatalf("expected gas limit reached at tx %d, got %v", index, err)
+	}
+}
+
+// TestDeterministicExecutorChecksFitBeforeExecution pins the per-worker fit
+// check: a worker claims a transaction only if its declared gas limit, plus
+// the intrinsic gas executeTx charges first, fits the worker's remaining
+// budget, and a transaction that does not fit aborts the block before it
+// executes.
+func TestDeterministicExecutorChecksFitBeforeExecution(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{})
+	runtimeCfg := newTestRuntime(2, recorder)
+	// Tx 0 fits: 21,000 + TxGas <= 50,000. Its execution advances the worker
+	// by TxGas plus the test runtime's 1,000 and its commit by 1, which
+	// leaves 27,999 gas, too little for tx 1.
+	runtimeCfg.BlockGasLimit = 50_000
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
+	if err != nil {
+		t.Fatalf("new executor failed: %v", err)
+	}
+	_, err = ex.Run(context.Background())
+	requireGasLimitReachedAt(t, err, 1)
+	if got := recorder.execCalls[0]; got != 1 {
+		t.Fatalf("tx 0 executed %d times, want 1", got)
+	}
+	if got := recorder.execCalls[1]; got != 0 {
+		t.Fatalf("tx 1 executed %d times, want 0: the fit check must precede execution", got)
+	}
+}
+
+// TestDeterministicExecutorChecksFitBeforeReexecution pins the same check for
+// a validation task that must reexecute its transaction: the reexecution runs
+// on the validating worker, so it must fit that worker's remaining budget.
+func TestDeterministicExecutorChecksFitBeforeReexecution(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{0: true})
+	runtimeCfg := newTestRuntime(1, recorder)
+	// The execution of tx 0 leaves 28,000 gas, too little for a reexecution.
+	runtimeCfg.BlockGasLimit = 50_000
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
+	if err != nil {
+		t.Fatalf("new executor failed: %v", err)
+	}
+	_, err = ex.Run(context.Background())
+	requireGasLimitReachedAt(t, err, 0)
+	if got := recorder.execCalls[0]; got != 1 {
+		t.Fatalf("tx 0 executed %d times, want 1: the fit check must precede reexecution", got)
 	}
 }

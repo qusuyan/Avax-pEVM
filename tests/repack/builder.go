@@ -1090,11 +1090,14 @@ func (b *TxnBatchBuilder) pushCandidate(candidate Candidate, retry bool) (*Emitt
 	if !result.CandidateIncluded {
 		return nil, false, nil
 	}
-	// Reserve the same per-worker headroom the packing policy widens to for an
-	// oversized singleton (its execution task plus the validation task at eEnd+1);
-	// see the queueGasLimit widening in cross_worker_*_policy.go. Keeping the two
-	// in lockstep ensures the schedule's top validation position never exceeds the
-	// executor's per-worker admission budget (= header.GasLimit / NumWorkers).
+	// Reserve the same per-worker headroom the packing policy widens a lane to
+	// for an oversized singleton (its execution task plus the validation task
+	// at eEnd+1). The executors give every worker the header's whole gas limit
+	// as its admission budget (the per-worker limit is not enforced at
+	// runtime), so widening the header whenever one lane's headroom exceeds it
+	// keeps the schedule's top validation position within every worker's
+	// budget. It fires only when one lane's headroom exceeds the whole block's
+	// limit.
 	minSingletonGas := candidate.Tx.Gas() + 1 + validationGasPerTx
 	if b.builder.CurrentBlockGasLimit() < minSingletonGas {
 		if err := b.builder.SetCurrentBlockGasLimit(minSingletonGas * b.policy.NumWorkers()); err != nil {

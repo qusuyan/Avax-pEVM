@@ -172,10 +172,11 @@ func NewDeterministicPrebuiltExecutorFactory(cfg Config, b Builder) (Executor, e
 	return newPrebuiltScheduleExecutor(cfg, r, schedule)
 }
 
-// NewBlockSTMExecutorFactory builds the research BlockSTM executor described
-// in doc/block_stm_design.md. It refuses to run with anything other than the
-// BaseTxnState contract: lazy-delta balance writes are an explicit non-goal
-// for the baseline figure.
+// NewBlockSTMExecutorFactory builds the BlockSTM executor described in
+// doc/done/block_stm_design.md. It accepts both txn states. With the delta txn
+// state, its block state aggregates balance deltas through the per-key history
+// (doc/done/block_stm_delta_design.md); that configuration
+// (parallel-block-stm-delta) is the paper's RapidLane baseline.
 func NewBlockSTMExecutorFactory(cfg Config, b Builder) (Executor, error) {
 	r, err := b.NewBlockSTMRuntime()
 	if err != nil {

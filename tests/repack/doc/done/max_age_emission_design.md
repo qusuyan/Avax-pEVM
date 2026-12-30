@@ -42,7 +42,7 @@ whether in the open block or in pending, are left alone. The operating range is
 | `TxnBatchBuilder.EndTxnBatch(batchID)` | `builder.go` | Delegates to `emission.endBatch(b, batchID)`. |
 | `lookaheadEmission` | `emission.go` | Counts boundaries (`seen`); every `L`-th boundary calls `drainCurrentAndPending(false)`. **Ignores `batchID`.** |
 | `drainCurrentAndPending(false)` | `builder.go` | Non-filler policies: force-emits the open block, replays *all* pending into fresh blocks until replay stalls, leaves the last under-filled block open. |
-| `drainFiller(false)` | `builder.go` | `PendingBeforeEmitFiller` policies (`very_bad`): tops off the open block from pending (bad-pack pass, then gas-fit pass, one block at a time), never force-emits at a boundary. |
+| `drainFiller(false)` | `builder.go` | `PendingBeforeEmitFiller` policies: tops off the open block from pending (bad-pack pass, then gas-fit pass, one block at a time), never force-emits at a boundary. |
 | `pendingQueue` | `pending_queue.go` | Per-sender-ordered deferred set. Every entry already carries `batchID`. Has `dropOlderThan(cutoff)` (used only by `perBatchEmission`). |
 | `Candidate.BatchID` | `model.go` | Populated on every observation *and* re-observation with the origin batch (`replayPending` re-observes with `entry.batchID`), and travels into `PackedTx.Candidate`. |
 | Drivers | `pack/main.go`, `offline_replay.go`, `seal_analysis.go`, `offline_metrics.go` | All call `ProcessTx(tx, sourceHeight, seq)` and `EndTxnBatch(sourceHeight)` once per source block. |
@@ -52,7 +52,7 @@ source height on every rebuild-path driver. What is missing is (a) the *oldest* 
 the open block, and (b) an emission strategy that looks at ages instead of counting
 boundaries.
 
-Policies (`sequential_fill`, `conflict_aware`, `cross_worker_*`, `very_bad`) hold no
+Policies (`sequential_fill`, `conflict_aware`, `cross_worker_*`) hold no
 candidate buffer other than their open block and have no batch or lookahead state. The
 cross-worker policies keep per-block probe taint sets that can refuse a re-offered tx
 until the block seals; §5.2's second case covers that: the builder force-seals the open
@@ -165,7 +165,7 @@ func (b *TxnBatchBuilder) flushOlderThan(cutoff uint64) ([]*EmittedBlock, error)
 // replayPendingOlderThan places stale pending txs into the open block and returns
 // as soon as one block is emitted, so every block is packed the way the live
 // stream packs it. Non-filler policies: a single first-pass replay. Filler
-// policies (very_bad): drainFiller's per-block shape, bad-pack then gas-fit
+// policies: drainFiller's per-block shape, bad-pack then gas-fit
 // top-off, restricted to stale entries.
 func (b *TxnBatchBuilder) replayPendingOlderThan(cutoff uint64) ([]*EmittedBlock, error) {
 	stale := replayOpts{stopAfterEmit: true, maxBatch: cutoff}
@@ -189,8 +189,7 @@ are at most emissions plus one.
 Why `stopAfterEmit=true` in step 1: `retry=true` (`RetryPushCandidate`) is reserved for
 topping off the block that already deferred those candidates. If the top-off pass ran on
 past a natural emission it would gas-fit-fill the *fresh* block, dissolving the RAW chains
-`very_bad` is meant to build; `TestVeryBadBuilderBoundaryDrainBadPacksBlockAfterOverflow`
-pins that property. Stopping at the emission and re-running step 1 keeps
+the bad-pack pass builds. Stopping at the emission and re-running step 1 keeps
 `drainFiller`'s per-block structure.
 
 Why stale-pending-first, then seal: sealing first would produce two forced blocks, the
@@ -225,7 +224,7 @@ cutoff = H+1-3:    8         9         10        11
 Open block `[x y]` (young, block 20), pending `[s]` from block 11, `L = 10`, `H = 20`,
 `cutoff = 11`. Step 1 offers `s`; it does not fit.
 
-- Policy that seals on non-fit (`sequential_fill`, `very_bad`): `[x y]` is emitted
+- Policy that seals on non-fit (`sequential_fill`): `[x y]` is emitted
   naturally, step 1 returns, the loop continues; `s` is placed into the fresh block,
   `staleOpen` is true, step 2 seals `[s]`. Two blocks: one natural, one forced.
 - Policy that defers on non-fit (cross-worker probe): step 1 places nothing, `stalePending`
@@ -381,20 +380,9 @@ Remove the `flushTail` parameter and the `!flushTail` branches. Both strategies'
   batch 1) is pulled into the open block first, one `Forced` block `[tx0 tx2 tx1]`, nothing
   open, pending empty. Rename to `...StalePendingPulledIntoBlockBeforeSeal` (since
   renamed `...BoundaryStalePendingPulledIntoOpenBlock`, see §10).
-- `very_bad_builder_test.go` `TestVeryBadBuilderPreEmitFillTopsOffOpenBlockAtBoundary`
-  (since folded into `TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen`, see §10)
-  (`L=2`, boundary 2, cutoff 1): today no emission, four txs left open. New: one `Forced`
-  block `[tx0 tx1 tx2]` (tx3 is batch 2, young, skipped by the filtered replay), then
-  step 3 seeds tx3 into the fresh block: `assembler.current == [tx3]`, pending empty.
-- `very_bad_builder_test.go` `...PreEmitFillExhaustsPendingAtBoundary`,
-  `...BoundaryDrainBadPacksBlockAfterOverflow`, `...BoundaryDrainBadPacksBeforeSequentialFill`
-  (`L=1`, feed batch 1, boundary 1, cutoff 1, everything stale): the block structure they
-  assert is preserved (step 1 keeps `drainFiller`'s per-block shape), but the open tail
-  they expect (`[tx2]`, `[tx5]`, `[tx3]` respectively) is now sealed as one extra `Forced`
-  block and `assembler.current` is empty. Update the counts and the tail assertions.
 
-**Unaffected** (verified): `TestVeryBadPerBatchEmission*` and all of `emission_test.go`
-(they call `SetPerBatchEmission`), `TestTxnBatchBuilderEmitsPolicyOrder`, every
+**Unaffected** (verified): all of `emission_test.go`
+(its tests call `SetPerBatchEmission`), `TestTxnBatchBuilderEmitsPolicyOrder`, every
 `Finish`-only test, `builder_sender_order_test.go`, `pending_queue_test.go`, and the
 microbench `*PrebuiltExecutor` tests (`L=1`, batch 0, `EndTxnBatch(0)`, `Finish`). The
 prebuilt tests get the same tx set with possibly different block boundaries, since stale
@@ -414,21 +402,13 @@ schedule per block, so nothing observes the partition.
   forced block.
 - **Stale pending that does not fit** (scripted `flushEvery=2`): §5.2 first case, two
   blocks, the second `Forced` and holding the stale tx.
-- **Filler per-block shape on stale** (`very_bad_builder_test.go`): stale pending set
-  large enough to overflow one block, plus a few young pending entries that are RAW-clean
-  against the stale set and mutually independent (distinct write keys, no reads). Assert
-  every emitted block is bad-packed first (RAW chain intact, mirroring
-  `...BadPacksBlockAfterOverflow`), no young tx appears in any emitted block, and after the
-  boundary the fresh open block holds exactly the first young FIFO entry (very_bad admits
-  the first tx of an empty block blindly in step 3's refill) while the other young entries
-  remain pending.
 - **Same-sender stale chain**: sender S with nonces 0 (ready) and 1 (blocked), both
   stale; after the boundary both are in the sealed block in nonce order.
 - **End-to-end age invariant** (`builder_test.go`, in-package, drives
   `NewTxnBatchBuilder` + `fakeAssembler` directly, so no hook into
   `ReplayCaptureWithOptions` is needed): a synthetic stream of a few hundred txs over
   ~40 batches using `senderBySeq` for same-sender chains and `metadataBySeq` for
-  overlapping keys, run under `sequential_fill`, `cw_baseline` and `very_bad` with `L` in
+  overlapping keys, run under `sequential_fill` and `cw_baseline` with `L` in
   `{2, 5, 15}`. The test tracks `D`, the ID of the most recent `EndTxnBatch` that has
   returned; no assertion is made until the first one returns (do not initialize `D = 0`).
   Afterwards, for every tx in every emitted block, whenever it is emitted (`ProcessTx`,
@@ -489,7 +469,7 @@ Untouched: all policies, `Candidate` / `PackedTx` / `PackedBlock`, the assembler
 | `pending_queue_test.go` | tests for the above |
 | `builder.go` | `openOldestBatch` tracking, `hasStale`, `replayOpts` + `allBatches`, `replayPendingOlderThan`, `flushOlderThan`, `flushTail` removal, comments |
 | `emission.go` | `lookaheadEmission` → `maxAgeEmission`; `perBatchEmission.endBatch` call sites switch to `replayOpts` and its `finish` to `drainCurrentAndPending()` (behavior unchanged) |
-| `builder_test.go`, `very_bad_builder_test.go`, `emission_test.go` | step 2/3 unit tests (`builder_test.go`), rewritten tests (step 4), new tests (step 7) |
+| `builder_test.go`, `emission_test.go` | step 2/3 unit tests (`builder_test.go`), rewritten tests (step 4), new tests (step 7) |
 | `offline/main.go` | `forced_block_count` column in CSV and stdout; help text |
 | `model.go`, `policy.go`, `summary.go`, `offline_replay.go`, `offline_metrics.go`, `pack/main.go`, `sealprobe/main.go`, `ibp_explore/main.go` | help text / comments only |
 | `README.md` | drain section shortened, "Emission and max age" paragraph added |
@@ -520,11 +500,9 @@ Everything in §6 landed as written, with these deviations and additions:
   block is non-empty, admit it into an empty block), so §5.2's second case has a
   deterministic unit test: `TestMaxAgeEmissionStalePendingDeclinedForcesYoungBlock`.
 - The scripted boundary test is named `...BoundaryStalePendingPulledIntoOpenBlock` (not
-  "topped off", which this package uses for the filler retry pass); the very_bad top-off
-  test became `TestVeryBadBuilderBoundaryTopOffKeepsBlockOpen`, covering both rebuild-path
-  modes.
-- The end-to-end invariant test runs 48 configurations: four policies (`sequential_fill`,
-  `cw_baseline`, `cw_fill21k`, `very_bad`) × `L` in `{2, 5, 15}` × pending order (FIFO,
+  "topped off", which this package uses for the filler retry pass).
+- The end-to-end invariant test runs 36 configurations: three policies (`sequential_fill`,
+  `cw_baseline`, `cw_fill21k`) × `L` in `{2, 5, 15}` × pending order (FIFO,
   gas-desc) × two block shapes. "wide" sizes the block to outlive `L` batches and asserts
   every configuration saw stale boundaries and forced boundary blocks; "tight" sizes it to
   fill in about `L/2` batches and asserts every deferring policy carried pending across a

@@ -238,9 +238,6 @@ func newExecutorCore(runtimeCfg *Runtime, workerCount int, gasAdmission gasAdmis
 	if pw, ok := gasAdmission.(*perWorkerGasAdmission); ok {
 		pw.bindCore(core)
 	}
-	if bindable, ok := runtimeCfg.BlockState.(parallel.WorkerGasBindable); ok {
-		bindable.BindWorkerGasMeter(core)
-	}
 	return core, nil
 }
 
@@ -271,14 +268,10 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 		return nil, err
 	}
 	evm, err := c.acquireWorkerEVM(workerID)
-	if vm.AlignSchedulerGasWithExecutionTime {
-		evm.ConsumeTopLevelGas(2500)
-	} else {
-		// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
-		// matches the receipt's gasUsed; the remaining (gas - TxGas) is added
-		// in state_transition.go once the full intrinsic cost is known.
-		evm.ConsumeTopLevelGas(ethparams.TxGas)
-	}
+	// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
+	// matches the receipt's gasUsed; the remaining (gas - TxGas) is added
+	// in state_transition.go once the full intrinsic cost is known.
+	evm.ConsumeTopLevelGas(ethparams.TxGas)
 	if err != nil {
 		return nil, err
 	}
@@ -418,9 +411,9 @@ func (c *executorCore) workerGasConsumed(workerID int) (uint64, error) {
 	return evm.TopLevelGasConsumed(), nil
 }
 
-// AddTopLevelGas implements parallel.WorkerGasMeter. It advances the worker
-// EVM's cumulative top-level gas counter by delta, making validation and commit
-// work visible to the deterministic scheduler's gas-ordering signal.
+// AddTopLevelGas advances the worker EVM's cumulative top-level gas counter by
+// delta, making validation and commit work visible to the deterministic
+// scheduler's gas-ordering signal.
 func (c *executorCore) AddTopLevelGas(workerID int, delta uint64) error {
 	evm, err := c.acquireWorkerEVM(workerID)
 	if err != nil {

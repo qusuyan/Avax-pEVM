@@ -125,9 +125,9 @@ func TestPerWorkerGasAdmissionIsolatesWorkers(t *testing.T) {
 func TestPerWorkerGasAdmissionExecuteUsesWorkerSpecificRemainingGas(t *testing.T) {
 	// Verify that ExecuteTx observes the worker-specific remainingGas argument,
 	// derived from limit - evm.TopLevelGasConsumed(workerID). The pre-charge in
-	// executeTx (ethparams.TxGas when the alignment knob is off) is reflected
-	// in every sample, and any additional EVM-side consumption between calls
-	// shows up in the next sample for the same worker only.
+	// executeTx (ethparams.TxGas) is reflected in every sample, and any
+	// additional EVM-side consumption between calls shows up in the next
+	// sample for the same worker only.
 	recorder := newRuntimeRecorder(map[int]bool{})
 	runtimeCfg := newTestRuntime(2, recorder)
 	const blockLimit = uint64(1_000_000)

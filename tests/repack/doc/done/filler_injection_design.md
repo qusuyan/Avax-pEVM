@@ -91,7 +91,7 @@ Two consequences of hooking exactly here:
   grew; the fill does not recover that either.)
 - **Paths that do not force-emit do not fill.** For `PendingBeforeEmitFiller`
   policies the lookahead barrier runs `drainFillerPending`, which never
-  force-emits, so `very_bad` gets no fillers at a barrier. Under per-batch
+  force-emits, so such a policy gets no fillers at a barrier. Under per-batch
   emission a window whose block was already emitted by the pre-emit top-off is
   not force-emitted and not filled. Both are consistent with the scope below:
   only blocks the builder force-seals are topped off.
@@ -196,9 +196,9 @@ What the interface fixes, and what it leaves to the source:
 - **Entry point for `PendingBeforeEmitFiller` policies.** Fillers are offered
   through `RetryPushCandidate` only. The existing pre-emit pending top-off is
   two-phase (first-pass, then retry); the fill skips the first phase on purpose,
-  because `very_bad`'s first-pass rule prefers conflicting candidates and would
-  decline low-conflict fillers. Filling `very_bad` by gas fit raises its IBP,
-  which is intended: the fillers model independent mempool transactions.
+  because a first-pass rule that prefers conflicting candidates would decline
+  low-conflict fillers. Filling by gas fit is intended: the fillers model
+  independent mempool transactions.
 
 ### No duplicate hashes in a block
 
@@ -227,8 +227,6 @@ cannot be hosted. How each behaves under a fill:
 - **`sequential_fill`** seals when `tx.Gas()` exceeds the remaining gas, and has
   no decline path. A fill ends at the first filler that does not fit, or with
   the pool.
-- **`very_bad`** (through `RetryPushCandidate`) behaves the same: it places the
-  filler or seals, never declines.
 - **`CrossWorkerTunablePolicy`** (all `cw_*` configs). Marks (`isFull`) are
   written only by a no-fit and read only by the seal test; placement
   (`chooseExecWorker`, `findGap`) ignores them and scans every gap. So fillers
@@ -488,8 +486,7 @@ Builder tests with the fake assembler and scripted policy:
   that hands a filler out twice in one fill fails the run before the repeat is
   observed or stamped;
 - force-emit paths fill: max-age flush, lookahead barrier with a non-filler
-  policy, both `Finish` drains, per-batch emission. `very_bad` fills through
-  `RetryPushCandidate` at `Finish` and gets no fill at a lookahead barrier.
+  policy, both `Finish` drains, per-batch emission.
 
 `SummaryBuilder` test with filler candidates: `packed_filler_gas` equals the sum
 of scheduler gas over filler candidates, the stream utilization value on both

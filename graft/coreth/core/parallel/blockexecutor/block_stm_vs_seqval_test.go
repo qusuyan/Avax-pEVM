@@ -146,12 +146,7 @@ func runConflictWorkload(t *testing.T, executorType string, workers, txCount, sl
 	case ExecutorTypeBlockSTM:
 		blockState = parallel.NewStateDBBlockSTMBlockState(statedb, hashes, workers)
 	case ExecutorTypeSequentialValidate:
-		rules := coreparams.TestChainConfig.Rules(big.NewInt(0), false, 0)
-		pricer, perr := parallel.NewDefaultStateAccessGasPricer(rules)
-		if perr != nil {
-			t.Fatalf("gas pricer: %v", perr)
-		}
-		blockState = parallel.NewStateDBLastWriterBlockState(statedb, hashes, workers, pricer)
+		blockState = parallel.NewStateDBLastWriterBlockState(statedb, hashes, workers)
 	default:
 		t.Fatalf("unsupported executor %q", executorType)
 	}

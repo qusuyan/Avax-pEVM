@@ -133,11 +133,6 @@ const (
 	// set as cross_worker — used to A/B the deterministic executor on skip-WAW vs
 	// respect-WAW blocks (reexec count + txn/s).
 	packingPolicyCrossWorkerFoldWAW = "cross_worker_foldwaw"
-	// very_bad: the deliberately-bad single-lane policy that prefers RAW-conflicting
-	// content (long dependency chains, low IBP) while still filling blocks. Like
-	// sequential_fill it is single-worker and emits no schedule, so its one queue
-	// gets the whole block budget and it runs under the schedule-free executors.
-	packingPolicyVeryBad = "very_bad"
 	// cw_lazyopen75
 	packingPolicyLazyOpen = "cw_lazyopen75"
 )
@@ -178,7 +173,6 @@ func repackParallelExecutors() map[string][]repackExecSpec {
 			{"serial", ""},
 			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
 			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
-			{"informed", blockexecutor.ExecutorTypeInformed},
 		},
 		// cross_worker currently hosts only the serial baseline: it is packed
 		// (and its w1 baseline measured) by the mempool sweep, which runs no
@@ -190,18 +184,11 @@ func repackParallelExecutors() map[string][]repackExecSpec {
 			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
 			{"deterministic-block-stm", blockexecutor.ExecutorTypeDeterministicBlockSTM},
-			{"informed", blockexecutor.ExecutorTypeInformed},
 		},
 		packingPolicyLazyOpen: {
 			{"deterministic", blockexecutor.ExecutorTypeDeterministic},
 			{"deterministic-prebuilt", blockexecutor.ExecutorTypeDeterministicPrebuilt},
 			{"deterministic-block-stm", blockexecutor.ExecutorTypeDeterministicBlockSTM},
-			{"informed", blockexecutor.ExecutorTypeInformed},
-		},
-		packingPolicyVeryBad: {
-			{"sequential-validate", blockexecutor.ExecutorTypeSequentialValidate},
-			{"block-stm", blockexecutor.ExecutorTypeBlockSTM},
-			{"informed", blockexecutor.ExecutorTypeInformed},
 		},
 	}
 }
@@ -635,7 +622,6 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 		TxnStateType: parallel.TxnStateTypeDelta,
 	})
 	prebuilt := execType == blockexecutor.ExecutorTypeDeterministicPrebuilt
-	informed := execType == blockexecutor.ExecutorTypeInformed
 
 	if prebuilt {
 		// The prebuilt executor consumes the schedule installed via the
@@ -643,15 +629,6 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 		// restore any schedule another test in this binary may have installed.
 		prev := blockexecutor.SetCurrentSchedule(nil)
 		defer blockexecutor.SetCurrentSchedule(prev)
-	}
-	if informed {
-		// Likewise the informed executor consumes the dependency DAG installed
-		// via SetCurrentDependencyDAG before each block insert.
-		prev := blockexecutor.SetCurrentDependencyDAG(nil)
-		defer blockexecutor.SetCurrentDependencyDAG(prev)
-		if len(setup.DependencyDAGs) != len(setup.BenchmarkBlocks) {
-			b.Fatalf("informed executor needs one dependency DAG per benchmark block, have %d for %d blocks", len(setup.DependencyDAGs), len(setup.BenchmarkBlocks))
-		}
 	}
 
 	b.StopTimer()
@@ -700,14 +677,14 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 		if err != nil {
 			b.Fatalf("NewBlockChain iter %d: %v", i, err)
 		}
-		if err := insertRepackBlocks(chain, setup.DeployBlocks, nil, nil, prebuilt, informed); err != nil {
+		if err := insertRepackBlocks(chain, setup.DeployBlocks, nil, prebuilt); err != nil {
 			chain.Stop()
 			b.Fatalf("InsertChain deploy iter %d: %v", i, err)
 		}
 
 		core.ClearStats()
 		b.StartTimer()
-		if err := insertRepackBlocks(chain, setup.BenchmarkBlocks, schedules, setup.DependencyDAGs, prebuilt, informed); err != nil {
+		if err := insertRepackBlocks(chain, setup.BenchmarkBlocks, schedules, prebuilt); err != nil {
 			b.StopTimer()
 			chain.Stop()
 			b.Fatalf("InsertChain benchmark iter %d: %v", i, err)
@@ -819,49 +796,24 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 // insertRepackBlocks inserts a slice of repacked blocks. For the prebuilt
 // executor each block is inserted individually, with its schedule installed
 // first; blocks that carry no policy schedule (deploy blocks, passed with a nil
-// schedules slice) get a trivial single-worker sequential schedule. The
-// informed executor likewise gets each block's dependency DAG installed
-// first; blocks without one (deploy blocks, nil dags) get the chain DAG, in
-// which every transaction depends on its predecessor, which is correct for
-// any block. All other executors insert the blocks in a single bulk
-// InsertChain call.
-func insertRepackBlocks(chain *core.BlockChain, blocks []*types.Block, schedules []*blockexecutor.Schedule, dags []*blockexecutor.DependencyDAG, prebuilt, informed bool) error {
-	if !prebuilt && !informed {
+// schedules slice) get a trivial single-worker sequential schedule. All other
+// executors insert the blocks in a single bulk InsertChain call.
+func insertRepackBlocks(chain *core.BlockChain, blocks []*types.Block, schedules []*blockexecutor.Schedule, prebuilt bool) error {
+	if !prebuilt {
 		_, err := chain.InsertChain(blocks)
 		return err
 	}
 	for i, block := range blocks {
-		if prebuilt {
-			if schedules != nil {
-				blockexecutor.SetCurrentSchedule(schedules[i])
-			} else {
-				blockexecutor.SetCurrentSchedule(sequentialScheduleForBlock(block))
-			}
-		}
-		if informed {
-			if dags != nil && dags[i] != nil {
-				blockexecutor.SetCurrentDependencyDAG(dags[i])
-			} else {
-				blockexecutor.SetCurrentDependencyDAG(chainDependencyDAGForBlock(block))
-			}
+		if schedules != nil {
+			blockexecutor.SetCurrentSchedule(schedules[i])
+		} else {
+			blockexecutor.SetCurrentSchedule(sequentialScheduleForBlock(block))
 		}
 		if _, err := chain.InsertChain([]*types.Block{block}); err != nil {
 			return fmt.Errorf("insert block %d (height %d): %w", i, block.NumberU64(), err)
 		}
 	}
 	return nil
-}
-
-// chainDependencyDAGForBlock is the dependency DAG in which every transaction
-// depends on the one before it: it orders the block exactly like sequential
-// execution, so it is correct for any block (and gives no parallelism).
-func chainDependencyDAGForBlock(block *types.Block) *blockexecutor.DependencyDAG {
-	n := block.Transactions().Len()
-	preds := make([][]uint32, n)
-	for i := 1; i < n; i++ {
-		preds[i] = []uint32{uint32(i - 1)}
-	}
-	return &blockexecutor.DependencyDAG{Preds: preds}
 }
 
 // checkRepackReceiptsSuccessful verifies that every transaction in the given
@@ -902,8 +854,6 @@ func buildRepackVMConfig(cfg repackE2EConfig) vm.Config {
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicPrebuiltExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicBlockSTM:
 		factory = blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory)
-	case blockexecutor.ExecutorTypeInformed:
-		factory = blockexecutor.Factory(blockexecutor.NewInformedExecutorFactory)
 	default:
 		panic(fmt.Sprintf("unsupported repack executor type %q", cfg.ExecutorType))
 	}
@@ -1101,8 +1051,8 @@ func newRepackE2ESetup(tb testing.TB, cfg repackE2EConfig, rng *rand.Rand) (*Set
 			tb.Fatalf("close chain txn batch builder: %v", err)
 		}
 	}()
-	// Every emitted block also gets its dependency DAG (Setup.DependencyDAGs),
-	// the informed executor's input; the same setup serves every executor.
+	// Every emitted block also gets its dependency DAG (Setup.DependencyDAGs);
+	// the same setup serves every executor.
 	txnBatchBuilder.SetEmitDependencyDAG(true)
 
 	// Stream per-block IBP records to CSV (one row per emitted block, not buffered
@@ -1409,8 +1359,6 @@ func packingTag(policy string) string {
 		return "cw"
 	case packingPolicyCrossWorkerFoldWAW:
 		return "cwfoldwaw"
-	case packingPolicyVeryBad:
-		return "verybad"
 	case packingPolicyLazyOpen:
 		return "cwlazyopen"
 	default:
@@ -1434,13 +1382,6 @@ func newRepackE2EPolicy(cfg repackE2EConfig) (repack.Policy, error) {
 		return repack.NewPolicyByName(cfg.PackingPolicy, repack.Constraints{
 			Workers:          cfg.workerCount(),
 			GasLimit:         cfg.gasLimit(),
-			LookaheadBatches: 1,
-		})
-	case packingPolicyVeryBad:
-		// very_bad is single-worker like sequential_fill: its one queue gets the whole
-		// block budget (per-worker budget × workers).
-		return repack.NewPolicyByName(packingPolicyVeryBad, repack.Constraints{
-			GasLimit:         cfg.blockGasLimit(),
 			LookaheadBatches: 1,
 		})
 	default:
@@ -1528,74 +1469,6 @@ func TestSequentialFillPolicyChainReplaysSerially(t *testing.T) {
 	// InsertChain already revalidates each block's state and receipts roots
 	// against re-execution, so reaching here proves the chain replays. As an
 	// extra guard, confirm every repacked tx re-executed successfully.
-	var replayed int
-	for _, block := range setup.BenchmarkBlocks {
-		receipts := chain.GetReceiptsByHash(block.Hash())
-		if len(receipts) != block.Transactions().Len() {
-			t.Fatalf("block %d: expected %d receipts, got %d", block.NumberU64(), block.Transactions().Len(), len(receipts))
-		}
-		for _, receipt := range receipts {
-			if receipt.Status != types.ReceiptStatusSuccessful {
-				t.Fatalf("block %d tx %s: expected success, got status %d", block.NumberU64(), receipt.TxHash, receipt.Status)
-			}
-			replayed++
-		}
-	}
-	if replayed != setup.TxnsEmitted {
-		t.Fatalf("expected %d replayed receipts, got %d", setup.TxnsEmitted, replayed)
-	}
-}
-
-// TestVeryBadPolicyChainReplaysSerially builds a chain of repacked blocks with the
-// single-worker very_bad policy (which deliberately prefers RAW-conflicting
-// content and emits no schedule) and re-inserts the emitted blocks into a fresh
-// chain under the default serial executor. A failure here means the microbench
-// wiring of very_bad produced a block sequence that does not replay.
-func TestVeryBadPolicyChainReplaysSerially(t *testing.T) {
-	cfg := repackE2EConfig{
-		PackingPolicy: packingPolicyVeryBad,
-		NumContracts:  4,
-		ZipfS:         0,
-		NumKeys:       16,
-		KeysPerTx:     2,
-		TargetBlocks:  4,
-		TTL:           2,
-		Operation:     WriteOnly,
-		NumWorkers:    1,
-		GasLimit:      2_000_000,
-	}
-	setup, schedules := newRepackE2ESetup(t, cfg, rand.New(rand.NewPCG(7, 8)))
-	// very_bad emits no schedule: every per-block schedule entry must be nil.
-	for i, s := range schedules {
-		if s != nil {
-			t.Fatalf("very_bad must emit no schedule, block %d has one", i)
-		}
-	}
-	if got := countRepackE2ETransactions(setup.BenchmarkBlocks); got != setup.TxnsEmitted {
-		t.Fatalf("benchmark tx count %d disagrees with TxnsEmitted %d", got, setup.TxnsEmitted)
-	}
-
-	chain, err := core.NewBlockChain(
-		rawdb.NewMemoryDatabase(),
-		core.DefaultCacheConfig,
-		setup.Gspec,
-		dummy.NewCoinbaseFaker(),
-		vm.Config{}, // default serial executor
-		common.Hash{},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("NewBlockChain: %v", err)
-	}
-	defer chain.Stop()
-
-	if _, err := chain.InsertChain(setup.DeployBlocks); err != nil {
-		t.Fatalf("insert deploy blocks: %v", err)
-	}
-	if _, err := chain.InsertChain(setup.BenchmarkBlocks); err != nil {
-		t.Fatalf("insert repacked benchmark blocks: %v", err)
-	}
-
 	var replayed int
 	for _, block := range setup.BenchmarkBlocks {
 		receipts := chain.GetReceiptsByHash(block.Hash())

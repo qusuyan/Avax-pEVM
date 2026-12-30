@@ -88,11 +88,11 @@ type Summary struct {
 
 // DependencyDAGSummary aggregates the read-after-write dependency DAGs of the
 // emitted blocks (blockexecutor.DependencyDAG, built by BuildDependencyDAG).
-// TotalEdges measures the storage the informed executor's input costs, and
-// the longest path is the critical path it cannot shorten. The DAG follows the
-// same last-writer rule as the policies' LongestChain, so TotalLongestPath
-// equals Summary.TotalLongestChain for cross-worker blocks. sequential_fill
-// and very_bad ignore commutative delta writers in their chains, so for them
+// TotalEdges measures the storage the stored DAGs cost, and the longest path
+// is the critical path an executor that knows the DAG cannot shorten. The DAG
+// follows the same last-writer rule as the policies' LongestChain, so
+// TotalLongestPath equals Summary.TotalLongestChain for cross-worker blocks.
+// sequential_fill ignores commutative delta writers in its chain, so for it
 // the DAG's path is never smaller and exceeds the chain only when a read's
 // deltas since the last absolute write sit deeper than that writer.
 type DependencyDAGSummary struct {

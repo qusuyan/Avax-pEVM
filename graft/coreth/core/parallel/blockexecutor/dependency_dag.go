@@ -22,8 +22,7 @@ import (
 // The graph is produced by BuildDependencyDAG from recorded access sets: the
 // repack block builder (tests/repack/dag.go) records them while speculatively
 // executing each transaction and stores the graph next to the block
-// (tests/reexecute/dag.go); the informed executor consumes it, handing out
-// tx b only once every tx in Preds[b] has finished executing.
+// (tests/reexecute/dag.go).
 //
 // The graph can still contain transitive edges (b depends on a directly and
 // through another predecessor); they do not change the longest path or the
@@ -45,8 +44,9 @@ func (d *DependencyDAG) TxCount() int {
 
 // Validate checks the structural invariants every DependencyDAG must hold
 // regardless of the block it describes: each Preds[b] is strictly increasing
-// and every entry is < b. Decoders call it on untrusted bytes; the executor
-// calls ValidateForBlock, which also pins the node count to the block.
+// and every entry is < b. Decoders call it on untrusted bytes; the block
+// writer (tests/repack/blockdb.go) calls ValidateForBlock, which also pins
+// the node count to the block.
 func (d *DependencyDAG) Validate() error {
 	if d == nil {
 		return fmt.Errorf("nil dependency DAG")

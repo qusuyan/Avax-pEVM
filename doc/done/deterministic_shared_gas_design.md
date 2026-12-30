@@ -101,6 +101,5 @@ selects it.
   reexecute/microbench wiring uses string identifiers to select executors, and
   threading an orthogonal flag through that surface for one knob is heavier
   than just adding another mode.
-- **Hidden test-only wrapper** (à la `deterministic-aligned`). Rejected: this
-  is a first-class research mode the user wants to drive from the reexecute
-  CLI, not just from the microbench.
+- **Hidden test-only wrapper**. Rejected: this is a first-class research mode
+  the user wants to drive from the reexecute CLI, not just from the microbench.

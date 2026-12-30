@@ -479,7 +479,7 @@ func runSequentialReference(t *testing.T, b *detTestBlock, rec *detExecRecorder)
 	t.Helper()
 	statedb := newDetTestStateDB(t, b.seed)
 	txs := b.txs()
-	blockState := parallel.NewStateDBLastWriterBlockState(statedb, b.txHashes(txs), 1, nil)
+	blockState := parallel.NewStateDBLastWriterBlockState(statedb, b.txHashes(txs), 1)
 	rt := b.newRuntime(t, blockState, statedb, rec)
 	exec, err := newSequentialExecutor(rt)
 	if err != nil {

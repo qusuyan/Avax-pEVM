@@ -431,7 +431,7 @@ func TestDetBlockSTMExecutorConstructorGuards(t *testing.T) {
 	txs := block.txs()
 
 	// Wrong block-state type.
-	lww := parallel.NewStateDBLastWriterBlockState(statedb, block.txHashes(txs), 1, nil)
+	lww := parallel.NewStateDBLastWriterBlockState(statedb, block.txHashes(txs), 1)
 	rt := block.newRuntime(t, lww, statedb, nil)
 	if _, err := newDeterministicBlockSTMExecutor(Config{Workers: 2}, rt); err == nil {
 		t.Fatalf("wrong block-state type must be rejected")

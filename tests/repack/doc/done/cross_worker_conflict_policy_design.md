@@ -440,13 +440,6 @@ between them by name (`cross_worker_conflict`).
   `queueGasUsed[w] += tx.GasUsed + commitGas + 1` per placement, with
   matching changes to the worst-case end-gas reservation. Until that
   lands, the policy and the executor agree on a 1-gas validation cost.
-- **Validation read costs.** The MVCC block state's
-  `chargeValidationRead` is gated behind
-  `vm.AlignSchedulerGasWithExecutionTime` (default `false`). If the
-  alignment flag flips to `true` in production, validation will charge
-  additional scheduler gas per read in the read set, and the policy will
-  start under-budgeting. A `ValidationReadCost` term must then be folded
-  into the per-tx gas accounting alongside the commit-gas item above.
 - **Schedule format versioning.** The single-byte version prefix on the
   RLP payload is enough for additive changes. A breaking change should
   use a separate key namespace (e.g., `sch2/`) instead of in-place

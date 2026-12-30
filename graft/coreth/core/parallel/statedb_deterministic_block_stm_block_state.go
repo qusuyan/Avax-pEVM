@@ -390,10 +390,8 @@ type detRecordedReadSet struct {
 // all appended entries; history is never mutated, which is what makes reads
 // at any gas cutoff well-defined for the whole run.
 //
-// The store deliberately binds no gas meter (no StateAccessGasPricer, no
-// WorkerGasBindable): validation reads never advance any worker clock, under
-// either setting of vm.AlignSchedulerGasWithExecutionTime. See the design
-// doc's Gas Admission section.
+// Validation reads never advance any worker clock. See the design doc's Gas
+// Admission section.
 type StateDBDeterministicBlockSTMBlockState struct {
 	statedb  *state.StateDB
 	txHashes []common.Hash
@@ -825,8 +823,6 @@ func (b *StateDBDeterministicBlockSTMBlockState) ValidateReadSetAt(txIndex int, 
 // present field read (balance, nonce, code hash, code, extra) plus its
 // recorded storage-slot reads. Deterministic for a given (txIndex,
 // cutoffGas): the stamped-list rule selects the same publication.
-// Experimental hook for validation gas charging (DET_BSTM_VAL_GAS_PER_READ
-// in the deterministic-block-stm executor).
 func (b *StateDBDeterministicBlockSTMBlockState) RecordedReadCountAt(txIndex int, cutoffGas uint64) uint64 {
 	rs := b.selectRecordedReadSet(txIndex, cutoffGas)
 	if rs == nil {

@@ -94,7 +94,6 @@ EXECUTORS = (
     "deterministic-block-stm",
     "deterministic",
     "block-stm",
-    "informed",
 )
 # Canonical plotting/legend order for the parallel engines, matching EXECUTOR_ORDER in
 # repack_sweep_analysis.py and EXECUTORS in repack_overhead_analysis.py so an executor
@@ -106,7 +105,6 @@ EXECUTORS = (
 EXECUTOR_ORDER = (
     "sequential-validate",
     "block-stm",
-    "informed",
     "deterministic",
     "deterministic-block-stm",
     "deterministic-prebuilt",
@@ -128,7 +126,6 @@ EXECUTOR_LABELS = {
     "deterministic": "Rota-OCC",
     "deterministic-block-stm": "Rota-BlockSTM",
     "deterministic-prebuilt": "Rota-Prebuilt",
-    "informed": "Informed",
 }
 # Per-executor colors and markers. Each executor renders in ONE fixed
 # (color, marker) in every figure it appears in, matching executor_style() in
@@ -145,7 +142,6 @@ EXECUTOR_COLORS = {
     "deterministic": "#ff7f0e",
     "deterministic-prebuilt": "#d62728",
     "deterministic-block-stm": "#9467bd",
-    "informed": "#8c564b",
 }
 EXECUTOR_MARKERS = {
     "serial": "o",
@@ -154,7 +150,6 @@ EXECUTOR_MARKERS = {
     "deterministic": "D",
     "deterministic-prebuilt": "v",
     "deterministic-block-stm": "X",
-    "informed": "P",
 }
 def worker_shades(base_color: str, workers: list[int]) -> dict[int, tuple]:
     """Map each worker count to a shade of ``base_color``: the lowest count renders

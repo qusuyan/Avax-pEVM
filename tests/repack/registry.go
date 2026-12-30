@@ -7,7 +7,7 @@ import "fmt"
 // sync with the switch below — it is the single source of truth tests enumerate
 // (together with tunableConfigs) to assert interface conformance across every
 // registered policy.
-var basePolicyNames = []string{"sequential_fill", "conflict_aware", "very_bad"}
+var basePolicyNames = []string{"sequential_fill", "conflict_aware"}
 
 // NewPolicyByName constructs a packing policy by its registered name. Shared by
 // the pack CLI and the offline replay harness so both resolve names the same way.
@@ -17,8 +17,6 @@ func NewPolicyByName(name string, constraints Constraints) (Policy, error) {
 		return NewSequentialFillPolicy(constraints)
 	case "conflict_aware":
 		return NewConflictAwarePolicy(constraints)
-	case "very_bad":
-		return NewVeryBadPolicy(constraints)
 	default:
 		if config, ok := tunableConfigs[name]; ok {
 			return NewCrossWorkerTunablePolicy(constraints, config)

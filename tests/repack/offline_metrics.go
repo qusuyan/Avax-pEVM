@@ -231,8 +231,8 @@ func blockMetric(index int, eb *EmittedBlock, constraints Constraints) BlockMetr
 	if m.Capacity > 0 {
 		m.Util = float64(m.GasUsed) / float64(m.Capacity)
 	}
-	// Achieved schedule speedup. A single-worker schedule (sequential_fill,
-	// very_bad) leaves QueueGasUsed empty/zero, so makespan is 0 — by definition
+	// Achieved schedule speedup. A single-worker schedule (sequential_fill)
+	// leaves QueueGasUsed empty/zero, so makespan is 0 — by definition
 	// no parallelism, speedup 1.
 	if makespan > 0 {
 		m.Speedup = float64(execGas) / float64(makespan)

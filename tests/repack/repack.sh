@@ -29,9 +29,8 @@ TXLOG=""
 FILLER_PS=("0.2" "0.4" "0.6" "0.8" "1.0" "1.2" "1.4" "1.6" "1.8" "2.0")
 FILLER_CONTROL="ratio"
 # EMIT_DAG=true passes -emit-dag to pack: each emitted block's dependency DAG is
-# stored next to it (for the informed executor) and its figures are added to
-# summary.json and ibp.csv. Opt-in (-g/--emit-dag); off, the outputs are
-# unchanged.
+# stored next to it and its figures are added to summary.json and ibp.csv.
+# Opt-in (-g/--emit-dag); off, the outputs are unchanged.
 EMIT_DAG=""
 
 OPTIONS=$(getopt -o b:s:p:x:y:c:o:w:e:l:m:ftg --long blocks:,snapshot:,path:,batch:,end:,policy:,output:,workers:,emission:,filler-p:,filler-control:,force,profile,txlog,emit-dag -- "$@")

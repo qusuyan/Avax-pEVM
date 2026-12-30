@@ -170,14 +170,10 @@ Three changes relative to the existing `block-stm` executor:
   write sets visible at execution end. A separate BlockSTM-visibility
   prebuilt executor will be needed — a small variant, since validation tasks
   consume only 1–2 gas when no re-execution occurs. Out of scope here.
-- Scheduler-clock alignment charges (`vm.AlignSchedulerGasWithExecutionTime`
-  validation-read charging). The new block state binds **no** gas meter and
-  charges nothing during validation; only the gas of executions (and the
-  explicit ±1 bumps) drives the clock. Knob-on changes the execution
-  pre-charge (2500 instead of TxGas) but validation stays clock-static
-  either way, so the determinism argument is unaffected. Charging validation
-  reads deterministically is future work (it requires end-of-task stamping —
-  see Open Questions).
+- Validation-read charging. The new block state charges nothing during
+  validation; only the gas of executions (and the explicit ±1 bumps) drives
+  the clock. Charging validation reads deterministically is future work (it
+  requires end-of-task stamping — see Open Questions).
 
 ## Version Model
 
@@ -514,9 +510,9 @@ applied-rewind bookkeeping, point-validation and ready sets) is effectively
 single-threaded.
 
 Two clock behaviors matter repeatedly below. An execution claim releases the
-gate almost immediately: `executeTx` pre-charges TxGas up front (2500 under
-the alignment knob), lifting the worker above waiting contenders while the
-EVM still runs. A validation is clock-static for its whole body (rev 8: no
+gate almost immediately: `executeTx` pre-charges TxGas up front, lifting the
+worker above waiting contenders while the EVM still runs. A validation is
+clock-static for its whole body (rev 8: no
 claim-time bump) and therefore **pins the gate below any higher position**
 for its wall duration: no claim above its position can happen until it ends
 and bumps. Claims AT its position by lower-ID tie partners can proceed —
@@ -1019,10 +1015,8 @@ in practice (a worker's final share is a fraction of the limit), and the
 finalization-time cumulative cap remains the consensus guard for genuinely
 over-limit blocks.
 
-The new block state binds no gas meter (no pricer, no `WorkerGasBindable`),
-so validation reads never advance any clock under either knob setting; see
-Non-Goals and Open Questions for deterministic validation charging as future
-work.
+Validation reads never advance any clock; see Non-Goals and Open Questions
+for deterministic validation charging as future work.
 
 ## Determinism Argument
 
@@ -1087,7 +1081,7 @@ finalization folds and dangling-estimate rejection; EIP-6780 ports.
 
 `graft/coreth/core/parallel/blockexecutor_runtime_deterministic_block_stm.go`
 — `func (b DefaultRuntimeBuilder) NewDeterministicBlockSTMRuntime()
-(*Runtime, error)` constructing the new block state (no pricer). The
+(*Runtime, error)` constructing the new block state. The
 `RuntimeBuilder` interface is not widened; the factory type-asserts an
 extension interface.
 
@@ -1193,23 +1187,21 @@ Landed:
    high-worker-count gap to `block-stm` is gate hand-off wait, not claim
    logic.
 2. **Deterministic validation charging.** Charging validation reads to the
-   clock (knob-on style) requires stamping failure publications at
-   end-of-task clock rather than the claim cutoff, plus a per-incarnation
-   validation-claim guard (concurrent validations become possible once the
-   gate un-pins mid-task). An experimental prototype exists behind the
-   `DET_BSTM_VAL_GAS_PER_READ` env knob (charge k gas per recorded read
-   BEFORE validating, via the store's `RecordedReadCountAt`; failure
-   publications are stamped at the post-charge clock, preserving
-   publish-while-clock==stamp; results stay exact but exact SCHEDULE
-   reproducibility is relaxed — duplicate re-validations become
-   interleaving-dependent). Measured: neutral-to-negative on conflict
+   clock requires stamping failure publications at end-of-task clock rather
+   than the claim cutoff, plus a per-incarnation validation-claim guard
+   (concurrent validations become possible once the gate un-pins mid-task).
+   An experimental prototype, since removed, charged k gas per recorded read
+   BEFORE validating (via the store's `RecordedReadCountAt`) and stamped
+   failure publications at the post-charge clock, preserving
+   publish-while-clock==stamp; results stayed exact but exact SCHEDULE
+   reproducibility was relaxed — duplicate re-validations became
+   interleaving-dependent. Measured: neutral-to-negative on conflict
    workloads (un-pinning breaks the cheap same-worker validation cascade
    and converts pinned time into gate hand-off wait) and first positive
    only at very large read sets (~+4% at ~1000-entry validation walks,
    16 workers, warm-SLOAD pricing; larger charges always hurt by inflating
    clock spread). A production design needs the claim guard plus a
-   deterministic charge schedule; until then the new state binds no meter
-   and validation is clock-static by default.
+   deterministic charge schedule; until then validation is clock-static.
 3. **Gate pinning by clock-static validations.** A claimed validation pins
    the gate for its wall duration. Accepted for v1; a validation pre-charge
    would change the version stream and belongs with open question 2.

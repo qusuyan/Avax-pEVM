@@ -2,7 +2,6 @@ package blockexecutor
 
 import (
 	"context"
-	"math/big"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
@@ -68,15 +67,10 @@ func runCreateDestructScenario(t *testing.T, executorType string, workers int, s
 	case ExecutorTypeBlockSTM:
 		blockState = parallel.NewStateDBBlockSTMBlockState(statedb, hashes, workers)
 	case ExecutorTypeSequentialValidate, ExecutorTypeSequentialValidateMVCC:
-		rules := coreparams.TestChainConfig.Rules(big.NewInt(0), false, 0)
-		pricer, perr := parallel.NewDefaultStateAccessGasPricer(rules)
-		if perr != nil {
-			t.Fatalf("gas pricer: %v", perr)
-		}
 		if executorType == ExecutorTypeSequentialValidateMVCC {
-			blockState = parallel.NewStateDBMVCCBlockState(statedb, hashes, workers, pricer)
+			blockState = parallel.NewStateDBMVCCBlockState(statedb, hashes, workers)
 		} else {
-			blockState = parallel.NewStateDBLastWriterBlockState(statedb, hashes, workers, pricer)
+			blockState = parallel.NewStateDBLastWriterBlockState(statedb, hashes, workers)
 		}
 	default:
 		t.Fatalf("unsupported executor %q", executorType)

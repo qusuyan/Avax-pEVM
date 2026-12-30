@@ -11,7 +11,6 @@ import pandas as pd
 
 
 DEFAULT_BASELINE = "deterministic"
-DEFAULT_CANDIDATE = "deterministic-aligned"
 DEFAULT_METRIC = "exec_time_us"
 DEFAULT_GROUP_COLUMNS = [
     "num_keys",
@@ -38,8 +37,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--candidate",
-        default=DEFAULT_CANDIDATE,
-        help=f"Candidate executor_type (default: {DEFAULT_CANDIDATE}).",
+        required=True,
+        help="Candidate executor_type.",
     )
     parser.add_argument(
         "--metric",

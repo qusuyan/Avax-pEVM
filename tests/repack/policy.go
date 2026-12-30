@@ -32,8 +32,7 @@ type Policy interface {
 //   - The builder re-offers every already-deferred (pending) candidate through
 //     RetryPushCandidate instead of PushCandidate. A pending candidate was
 //     deferred once on first observation, so a retry is the right place to relax
-//     the policy's first-pass admission rule (e.g. very_bad admits a RAW-clean
-//     candidate on retry that it would defer on first pass).
+//     the policy's first-pass admission rule.
 //   - Before a force-emit, the builder runs a pending-fill pass against the
 //     still-open current block (see TxnBatchBuilder.replayPendingOneBlock for
 //     the max-age boundary, drainFiller for Finish, and perBatchEmission.endBatch),
@@ -46,8 +45,7 @@ type Policy interface {
 // RetryPushCandidate is also the entry point for filler transactions
 // (TxnBatchBuilder.fillFromSource): candidates that were never deferred, offered
 // to a block that is about to be force-emitted. They are offered through it
-// alone, with no first-pass attempt, since a first-pass rule like very_bad's
-// would decline the low-conflict fillers.
+// alone, with no first-pass attempt.
 type PendingBeforeEmitFiller interface {
 	RetryPushCandidate(candidate Candidate) (PushResult, error)
 }

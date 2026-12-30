@@ -143,9 +143,8 @@ type TxnBatchBuilder struct {
 	// emitDependencyDAG, when set (SetEmitDependencyDAG), makes emitPackedBlock
 	// build each emitted block's dependency DAG from the packed transactions'
 	// access sets, report it on EmittedBlock and hand it to the assembler
-	// (DependencyDAGAssembler) for storage. Off by default: a run that is not
-	// replayed under the informed executor pays nothing and its outputs are
-	// unchanged.
+	// (DependencyDAGAssembler) for storage. Off by default: a run that does not
+	// ask for DAGs pays nothing and its outputs are unchanged.
 	emitDependencyDAG bool
 }
 
@@ -539,8 +538,7 @@ func (b *TxnBatchBuilder) ProcessTx(tx *types.Transaction, batchID uint64, index
 		// Replay pending into the freshly opened block, unless the strategy just
 		// closed the window (service cap) — then survivors wait for the next
 		// boundary. retry=false: this is a fresh block that will keep receiving
-		// stream transactions, so the policy's first-pass admission still applies
-		// (very_bad re-defers RAW-clean candidates rather than packing them here).
+		// stream transactions, so the policy's first-pass admission still applies.
 		if !b.emission.windowClosed() {
 			refilled, _, err := b.replayPending(replayOpts{})
 			if err != nil {

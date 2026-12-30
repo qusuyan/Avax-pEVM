@@ -86,8 +86,8 @@ type Setup struct {
 
 	// DependencyDAGs holds, per BenchmarkBlocks entry, the read-after-write
 	// dependency DAG the repack builder derived for it
-	// (repack.EmittedBlock.DependencyDAG), the input of the informed executor;
-	// LongestChains the packing policy's RAW chain for the same block
+	// (repack.EmittedBlock.DependencyDAG); LongestChains the packing policy's
+	// RAW chain for the same block
 	// (PackedBlock.LongestChain, the DAG's counterpart). Both nil for setups
 	// built without the repack builder (NewSetup).
 	DependencyDAGs []*blockexecutor.DependencyDAG

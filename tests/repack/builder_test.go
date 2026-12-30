@@ -802,8 +802,7 @@ func TestTxnBatchBuilderHasStaleScope(t *testing.T) {
 // TestTxnBatchBuilderReplayPendingOneBlockStopsAfterEmit checks the per-block
 // replay primitive on a non-filler policy: it replays the whole pending queue in
 // retry order and returns as soon as the policy seals a block, so the caller can
-// re-run it against the fresh block. The filler (RetryPushCandidate) second pass
-// is covered by the very_bad boundary tests.
+// re-run it against the fresh block.
 func TestTxnBatchBuilderReplayPendingOneBlockStopsAfterEmit(t *testing.T) {
 	policy := newScriptedPolicy()
 	policy.flushEvery = 2 // a block holds two txs, the third seals it
@@ -913,7 +912,7 @@ func TestTxnBatchBuilderMaxAgeInvariantEndToEnd(t *testing.T) {
 	// Subtests run sequentially (no t.Parallel), so these shared maps are safe.
 	pendingSeen := make(map[string]bool)      // policy -> pending was non-empty at some tight boundary
 	stalePendingSeen := make(map[string]bool) // policy/mode -> a stale pending entry was present at some boundary
-	for _, pname := range []string{"sequential_fill", "cw_baseline", "cw_fill21k", "very_bad"} {
+	for _, pname := range []string{"sequential_fill", "cw_baseline", "cw_fill21k"} {
 		for _, L := range []uint{2, 5, 15} {
 			for _, po := range orders {
 				for _, cfg := range configs {
@@ -933,7 +932,7 @@ func TestTxnBatchBuilderMaxAgeInvariantEndToEnd(t *testing.T) {
 	// sequential_fill seals on non-fit and replays the deferred tx at once, so it
 	// never carries pending across a boundary by construction; every other policy
 	// must have.
-	for _, pname := range []string{"cw_baseline", "cw_fill21k", "very_bad"} {
+	for _, pname := range []string{"cw_baseline", "cw_fill21k"} {
 		if !pendingSeen[pname] {
 			t.Fatalf("%s: pending was never non-empty at a boundary in any tight configuration", pname)
 		}
@@ -941,7 +940,7 @@ func TestTxnBatchBuilderMaxAgeInvariantEndToEnd(t *testing.T) {
 	// Every deferring policy must also have kept a deferred transaction long enough
 	// for it to be stale at a boundary under each max-age mode, which is what
 	// exercises the stale-pending replay end to end.
-	for _, pname := range []string{"cw_baseline", "cw_fill21k", "very_bad"} {
+	for _, pname := range []string{"cw_baseline", "cw_fill21k"} {
 		for _, mode := range []EmissionMode{EmissionMaxAgeAll, EmissionMaxAge} {
 			if !stalePendingSeen[pname+"/"+mode.String()] {
 				t.Fatalf("%s: no stale pending entry was ever present at a boundary under %v", pname, mode)
@@ -1123,4 +1122,12 @@ func runMaxAgeInvariantStream(t *testing.T, pname string, L uint, order PendingO
 			staleBoundaries, boundaryEmitted)
 	}
 	return pendingAtBound > 0, stalePendingAtBound > 0
+}
+
+func nonces(txs types.Transactions) []uint64 {
+	out := make([]uint64, txs.Len())
+	for i := 0; i < txs.Len(); i++ {
+		out[i] = txs[i].Nonce()
+	}
+	return out
 }

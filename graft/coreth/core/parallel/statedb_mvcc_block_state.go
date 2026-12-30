@@ -278,11 +278,9 @@ type StateDBMVCCBlockState struct {
 
 	logsByTx      []atomic.Pointer[txLogs]
 	preimagesByTx []atomic.Pointer[txPreimages]
-
-	gasMeter stateAccessGasMeter
 }
 
-func NewStateDBMVCCBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int, pricer StateAccessGasPricer) *StateDBMVCCBlockState {
+func NewStateDBMVCCBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int) *StateDBMVCCBlockState {
 	numTx := len(txHashes)
 	return &StateDBMVCCBlockState{
 		statedb:       statedb,
@@ -290,16 +288,7 @@ func NewStateDBMVCCBlockState(statedb *state.StateDB, txHashes []common.Hash, wo
 		baseline:      newStateReaderCache(statedb, workerCount),
 		logsByTx:      make([]atomic.Pointer[txLogs], numTx),
 		preimagesByTx: make([]atomic.Pointer[txPreimages], numTx),
-		gasMeter:      stateAccessGasMeter{pricer: pricer},
 	}
-}
-
-func (b *StateDBMVCCBlockState) BindWorkerGasMeter(meter WorkerGasMeter) {
-	b.gasMeter.meter = meter
-}
-
-func (b *StateDBMVCCBlockState) EstimateCommitGas(ws *TxWriteSet, logs []*types.Log, preimages map[common.Hash][]byte) (uint64, error) {
-	return b.gasMeter.estimateCommitCost(ws, logs, preimages)
 }
 
 func (b *StateDBMVCCBlockState) getOrCreateAccount(addr common.Address) *mvccAccountObjectStates {
@@ -544,7 +533,7 @@ func (b *StateDBMVCCBlockState) AddPreimages(txIndex int, _ int, preimages map[c
 	return nil
 }
 
-func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion ObjectVersion, workerID int) bool {
+func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion ObjectVersion, _ int) bool {
 	if rs == nil {
 		return true
 	}
@@ -556,25 +545,21 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 				return false
 			}
 			if readSet.balance != nil {
-				b.gasMeter.chargeValidationRead(workerID, BalanceKey())
 				if readSet.balance.Version != COMMITTED_VERSION {
 					return false
 				}
 			}
 			if readSet.nonce != nil {
-				b.gasMeter.chargeValidationRead(workerID, NonceKey())
 				if readSet.nonce.Version != COMMITTED_VERSION {
 					return false
 				}
 			}
 			if readSet.codeHash != nil {
-				b.gasMeter.chargeValidationRead(workerID, CodeHashKey())
 				if readSet.codeHash.Version != COMMITTED_VERSION {
 					return false
 				}
 			}
 			if readSet.code != nil {
-				b.gasMeter.chargeValidationRead(workerID, CodeKey())
 				if readSet.code.Version != COMMITTED_VERSION {
 					return false
 				}
@@ -582,8 +567,7 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			if readSet.extra != nil && readSet.extra.Version != COMMITTED_VERSION {
 				return false
 			}
-			for slot, storageRead := range readSet.storage {
-				b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
+			for _, storageRead := range readSet.storage {
 				if storageRead != nil && *storageRead != nil && (*storageRead).Version != COMMITTED_VERSION {
 					return false
 				}
@@ -623,35 +607,30 @@ func (b *StateDBMVCCBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersion O
 			}
 
 			if readSet.balance != nil {
-				b.gasMeter.chargeValidationRead(workerID, BalanceKey())
 				if !validateKeyVersion(account, BalanceKey(), readSet.balance.Version) {
 					return false
 				}
 			}
 
 			if readSet.nonce != nil {
-				b.gasMeter.chargeValidationRead(workerID, NonceKey())
 				if !validateKeyVersion(account, NonceKey(), readSet.nonce.Version) {
 					return false
 				}
 			}
 
 			if readSet.codeHash != nil {
-				b.gasMeter.chargeValidationRead(workerID, CodeHashKey())
 				if !validateKeyVersion(account, CodeHashKey(), readSet.codeHash.Version) {
 					return false
 				}
 			}
 
 			if readSet.code != nil {
-				b.gasMeter.chargeValidationRead(workerID, CodeKey())
 				if !validateKeyVersion(account, CodeKey(), readSet.code.Version) {
 					return false
 				}
 			}
 
 			for slot, storageRead := range readSet.storage {
-				b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
 				if *storageRead == nil {
 					continue
 				}
@@ -775,4 +754,3 @@ func (b *StateDBMVCCBlockState) Commit(block uint64, deleteEmptyObjects bool, op
 }
 
 var _ BlockState = (*StateDBMVCCBlockState)(nil)
-var _ CommitGasEstimator = (*StateDBMVCCBlockState)(nil)

@@ -280,7 +280,7 @@ func newMVCCRuntimeForValidationConflict(t *testing.T) *Runtime {
 
 	return &Runtime{
 		Txs:             txs,
-		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1, nil),
+		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1),
 		BlockGasLimit:   10_000_000,
 		TxnStateFactory: parallel.NewParallelBaseTxnState,
 		NewWorkerEVM: func(workerID int, state vm.StateDB) (*vm.EVM, error) {
@@ -350,7 +350,7 @@ func newMVCCRuntimeForReexecutionVisibility(t *testing.T, observed map[int][]uin
 
 	return &Runtime{
 		Txs:             txs,
-		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1, nil),
+		BlockState:      parallel.NewStateDBMVCCBlockState(statedb, []common.Hash{txs[0].Hash(), txs[1].Hash()}, 1),
 		BlockGasLimit:   10_000_000,
 		TxnStateFactory: parallel.NewParallelBaseTxnState,
 		NewWorkerEVM: func(workerID int, state vm.StateDB) (*vm.EVM, error) {

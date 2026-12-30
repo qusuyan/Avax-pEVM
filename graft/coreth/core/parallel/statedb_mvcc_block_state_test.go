@@ -20,7 +20,7 @@ func newMVCCBlockStateForTest(t *testing.T, txHashes []common.Hash, workerCount 
 	if err != nil {
 		t.Fatalf("failed to create state db: %v", err)
 	}
-	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount, nil)
+	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount)
 }
 
 func newSeededMVCCBlockStateForTest(t *testing.T, seed func(*state.StateDB), txHashes []common.Hash, workerCount int) *StateDBMVCCBlockState {
@@ -43,7 +43,7 @@ func newSeededMVCCBlockStateForTest(t *testing.T, seed func(*state.StateDB), txH
 	if err != nil {
 		t.Fatalf("failed to recreate state db from root: %v", err)
 	}
-	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount, nil)
+	return NewStateDBMVCCBlockState(statedb, txHashes, workerCount)
 }
 
 func testMVCCVersion(gas uint64, txOrder uint32) ObjectVersion {

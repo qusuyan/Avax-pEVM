@@ -1,7 +1,6 @@
 package microbench
 
 import (
-	"context"
 	crand "crypto/rand"
 	"encoding/csv"
 	"encoding/hex"
@@ -36,8 +35,6 @@ import (
 const (
 	microbenchScenarioEnv = "PEVM_MICROBENCH_SCENARIO"
 	microbenchScenarioCSV = "PEVM_MICROBENCH_SCENARIO_CSV"
-
-	executorTypeDeterministicAligned = "deterministic-aligned"
 )
 
 type executorCase struct {
@@ -58,27 +55,6 @@ type benchmarkScenario struct {
 	Config Config
 }
 
-type alignedSchedulerGasExecutor struct {
-	inner blockexecutor.Executor
-}
-
-func (e alignedSchedulerGasExecutor) Run(ctx context.Context) (blockexecutor.RunResult, error) {
-	prev := vm.AlignSchedulerGasWithExecutionTime
-	vm.AlignSchedulerGasWithExecutionTime = true
-	defer func() {
-		vm.AlignSchedulerGasWithExecutionTime = prev
-	}()
-	return e.inner.Run(ctx)
-}
-
-func newDeterministicAlignedExecutorFactory(cfg blockexecutor.Config, b blockexecutor.Builder) (blockexecutor.Executor, error) {
-	executor, err := blockexecutor.NewDeterministicExecutorFactory(cfg, b)
-	if err != nil {
-		return nil, err
-	}
-	return alignedSchedulerGasExecutor{inner: executor}, nil
-}
-
 // TestMain registers all libevm/coreth extras before any test or benchmark runs.
 // Keep in sync with graft/coreth/core/main_test.go.
 func TestMain(m *testing.M) {
@@ -94,8 +70,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// BenchmarkParallelEVM measures serial, OCC, deterministic, and
-// scheduler-gas-aligned deterministic EVM
+// BenchmarkParallelEVM measures serial, OCC, and deterministic EVM
 // execution across a matrix of conflict scenarios. Each b.N iteration creates
 // a fresh chain, inserts the deploy block outside the timer, then inserts
 // NumBlocks benchmark blocks inside the timer so deployment overhead is
@@ -108,7 +83,6 @@ func TestMain(m *testing.M) {
 // Sweep axes:
 //   - executor: serial, sequential-validate_w{1,2,4,6,8}_{base,delta},
 //     deterministic_w{1,2,4,6,8}_{base,delta},
-//     deterministic-aligned_w{1,2,4,6,8}_{base,delta},
 //     block-stm_w{1,2,4,6,8}_{base,delta},
 //     deterministic-block-stm_w{1,2,4,6,8}_{base,delta}
 //   - operation: read (ReadOnly), write (WriteOnly)
@@ -216,7 +190,6 @@ func buildExecutorCases() []executorCase {
 		seqValBase := executorCase{name: fmt.Sprintf("sequential-validate_base_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		seqValDelta := executorCase{name: fmt.Sprintf("sequential-validate_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		deterministic := executorCase{name: fmt.Sprintf("deterministic_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministic, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		deterministicTimeAligned := executorCase{name: fmt.Sprintf("deterministic-aligned_base_w%d", workers), executorType: executorTypeDeterministicAligned, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		// BlockSTM accepts both Base and Delta txn states (see
 		// doc/block_stm_delta_design.md).
 		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
@@ -225,7 +198,7 @@ func buildExecutorCases() []executorCase {
 		// Delta txn states (see doc/done/deterministic_block_stm_design.md).
 		detBlockSTMBase := executorCase{name: fmt.Sprintf("deterministic-block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		detBlockSTMDelta := executorCase{name: fmt.Sprintf("deterministic-block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		executors = append(executors, seqValBase, seqValDelta, deterministic, deterministicTimeAligned, blockSTMBase, blockSTMDelta, detBlockSTMBase, detBlockSTMDelta)
+		executors = append(executors, seqValBase, seqValDelta, deterministic, blockSTMBase, blockSTMDelta, detBlockSTMBase, detBlockSTMDelta)
 	}
 	return executors
 }
@@ -736,8 +709,6 @@ func buildVMConfig(cfg Config) vm.Config {
 		executorFactory = blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministic:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory)
-	case executorTypeDeterministicAligned:
-		executorFactory = blockexecutor.Factory(newDeterministicAlignedExecutorFactory)
 	case blockexecutor.ExecutorTypeBlockSTM:
 		executorFactory = blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory)
 	case blockexecutor.ExecutorTypeDeterministicBlockSTM:

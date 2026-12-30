@@ -891,41 +891,6 @@ func TestFillReachesInteriorHoles(t *testing.T) {
 	}
 }
 
-// TestFillVeryBad runs the fill against the real very_bad policy, a
-// PendingBeforeEmitFiller. Its first-pass rule declines conflict-free candidates
-// once the block is past its warm-up, so the fillers are only placed because
-// they go through RetryPushCandidate; its lookahead barrier never force-emits,
-// so it fills only at Finish. 63_000 gas holds three 21_000-gas transactions,
-// and the third filler seals the block through the retry entry point.
-func TestFillVeryBad(t *testing.T) {
-	policy, err := NewVeryBadPolicy(Constraints{Workers: 1, GasLimit: 63_000, LookaheadBatches: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := newFillerHarness(t, policy, 1)
-	if err := h.builder.SetEmissionMode(EmissionLookahead); err != nil {
-		t.Fatal(err)
-	}
-	h.addFillers(3)
-	s0 := h.process(newTestTx(0), 1, 0)
-	if out := h.endBatch(1); len(out) != 0 {
-		t.Fatalf("very_bad barrier emitted %d blocks", len(out))
-	}
-	if h.observations() != 1 {
-		t.Fatalf("very_bad barrier offered a filler")
-	}
-	out := h.finish()
-	if len(out) != 1 || !out[0].Forced || !slices.Equal(blockSeqs(out[0]), []uint64{s0, s0 + 1, s0 + 2}) {
-		t.Fatalf("finish: %v", out)
-	}
-	if h.source.len() != 1 {
-		t.Fatalf("source %d, want the handed-back trigger", h.source.len())
-	}
-	if got := h.builder.fill; got.offers != 3 || got.placed != 2 || got.declined != 0 || !got.sealed {
-		t.Fatalf("fill stats %+v", got)
-	}
-}
-
 // TestFillSequentialFillSealsOnFirstNoFit: sequential_fill has no decline path,
 // so the fill ends at the first filler that does not fit.
 func TestFillSequentialFillSealsOnFirstNoFit(t *testing.T) {

@@ -45,9 +45,8 @@ type RunResult struct {
 	TotalWorkerRunTime time.Duration
 	// TotalSpinWaitTime is the summed time workers spent in scheduler wait
 	// loops (the runtime.Gosched() busy-wait that blocks a worker until it is
-	// eligible to take the next task). Only populated by the deterministic,
-	// deterministic-prebuilt and informed executors (for informed it is a
-	// blocking wait on the ready channel, not a spin); zero elsewhere. By construction
+	// eligible to take the next task). Only populated by the deterministic and
+	// deterministic-prebuilt executors; zero elsewhere. By construction
 	// TotalSpinWaitTime <= TotalWorkerRunTime, so TotalWorkerRunTime -
 	// TotalSpinWaitTime is the time workers spent doing useful work.
 	TotalSpinWaitTime time.Duration
@@ -206,8 +205,6 @@ func FactoryByType(executorType string) Factory {
 		return NewBlockSTMExecutorFactory
 	case ExecutorTypeDeterministicBlockSTM:
 		return NewDeterministicBlockSTMExecutorFactory
-	case ExecutorTypeInformed:
-		return NewInformedExecutorFactory
 	default:
 		return nil
 	}

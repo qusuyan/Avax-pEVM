@@ -9,18 +9,14 @@ import (
 	"github.com/ava-labs/libevm/core/state"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
-	"github.com/ava-labs/libevm/params"
 )
 
 // Runtime contains immutable block execution inputs plus helper callbacks.
 // Executors own the mutable tx/worker state built on top of this runtime.
 type Runtime struct {
-	Txs           types.Transactions
-	BlockState    BlockState
-	BlockGasLimit uint64
-	// Rules holds the chain rules active for the block being executed.
-	// Used to look up fork-correct scheduler-accounting gas costs.
-	Rules           params.Rules
+	Txs             types.Transactions
+	BlockState      BlockState
+	BlockGasLimit   uint64
 	TxnStateFactory TxnStateFactory
 	NewWorkerEVM    func(workerID int, state vm.StateDB) (*vm.EVM, error)
 	ParseTx         func(txIndex int, tx *types.Transaction) (any, error)
@@ -45,7 +41,6 @@ type DefaultRuntimeBuilder struct {
 	StateDB            *state.StateDB
 	Txs                types.Transactions
 	BlockGasLimit      uint64
-	Rules              params.Rules
 	TxnStateFactory    TxnStateFactory
 	ParallelWorkers    int
 	DeleteEmptyObjects bool
@@ -56,14 +51,12 @@ type DefaultRuntimeBuilder struct {
 }
 
 func (b DefaultRuntimeBuilder) NewLastWriterWinsRuntime() (*Runtime, error) {
-	pricer, _ := NewDefaultStateAccessGasPricer(b.Rules)
-	blockState := NewStateDBLastWriterBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount(), pricer)
+	blockState := NewStateDBLastWriterBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount())
 	return b.newRuntime(blockState)
 }
 
 func (b DefaultRuntimeBuilder) NewMVCCRuntime() (*Runtime, error) {
-	pricer, _ := NewDefaultStateAccessGasPricer(b.Rules)
-	blockState := NewStateDBMVCCBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount(), pricer)
+	blockState := NewStateDBMVCCBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount())
 	return b.newRuntime(blockState)
 }
 

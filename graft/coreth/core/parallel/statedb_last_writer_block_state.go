@@ -93,11 +93,9 @@ type StateDBLastWriterBlockState struct {
 	// Side-effect tracking by tx index.
 	logsByTx      []atomic.Pointer[txLogs]
 	preimagesByTx []atomic.Pointer[txPreimages]
-
-	gasMeter stateAccessGasMeter
 }
 
-func NewStateDBLastWriterBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int, pricer StateAccessGasPricer) *StateDBLastWriterBlockState {
+func NewStateDBLastWriterBlockState(statedb *state.StateDB, txHashes []common.Hash, workerCount int) *StateDBLastWriterBlockState {
 	numTx := len(txHashes)
 	return &StateDBLastWriterBlockState{
 		statedb:       statedb,
@@ -105,12 +103,7 @@ func NewStateDBLastWriterBlockState(statedb *state.StateDB, txHashes []common.Ha
 		baseline:      newStateReaderCache(statedb, workerCount),
 		logsByTx:      make([]atomic.Pointer[txLogs], numTx),
 		preimagesByTx: make([]atomic.Pointer[txPreimages], numTx),
-		gasMeter:      stateAccessGasMeter{pricer: pricer},
 	}
-}
-
-func (b *StateDBLastWriterBlockState) BindWorkerGasMeter(meter WorkerGasMeter) {
-	b.gasMeter.meter = meter
 }
 
 // ============================ Functions for Write Set Management ============================
@@ -379,7 +372,7 @@ func (b *StateDBLastWriterBlockState) Logs() []*types.Log {
 	return out
 }
 
-func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion, workerID int, ws *TxWriteSet) error {
+func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion, _ int, ws *TxWriteSet) error {
 	if ws == nil {
 		return nil
 	}
@@ -389,7 +382,6 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 	ws.Range(func(addr common.Address, writes *AccountWriteSet) {
 		addressesToPrefetch = append(addressesToPrefetch, addr[:])
 
-		b.gasMeter.chargeCommitLifecycle(workerID, writes.lifecycle)
 		switch writes.lifecycle {
 		case lifecycleCreated:
 			if !b.storeExistsLWW(addr, VersionedExistence{Exists: true, Version: version}) {
@@ -428,7 +420,6 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 		}
 
 		for slot, storageWrite := range writes.storage {
-			b.gasMeter.chargeCommitWrite(workerID, StorageKey(slot))
 			b.storeObjectLWW(addr, StorageKey(slot), VersionedValue{Value: *storageWrite, Version: version})
 		}
 
@@ -442,12 +433,9 @@ func (b *StateDBLastWriterBlockState) ApplyWriteSet(_ int, version ObjectVersion
 	return nil
 }
 
-func (b *StateDBLastWriterBlockState) AddLogs(txIndex int, workerID int, logs []*types.Log) error {
+func (b *StateDBLastWriterBlockState) AddLogs(txIndex int, _ int, logs []*types.Log) error {
 	if txIndex < 0 || txIndex >= len(b.logsByTx) {
 		return fmt.Errorf("tx index %d out of range for logs", txIndex)
-	}
-	for _, log := range logs {
-		b.gasMeter.chargeCommitLog(workerID, log)
 	}
 	wrapped := txLogsPool.Get().(*txLogs)
 	wrapped.entries = logs
@@ -455,12 +443,9 @@ func (b *StateDBLastWriterBlockState) AddLogs(txIndex int, workerID int, logs []
 	return nil
 }
 
-func (b *StateDBLastWriterBlockState) AddPreimages(txIndex int, workerID int, preimages map[common.Hash][]byte) error {
+func (b *StateDBLastWriterBlockState) AddPreimages(txIndex int, _ int, preimages map[common.Hash][]byte) error {
 	if txIndex < 0 || txIndex >= len(b.preimagesByTx) {
 		return fmt.Errorf("tx index %d out of range for preimages", txIndex)
-	}
-	for _, preimage := range preimages {
-		b.gasMeter.chargeCommitPreimage(workerID, preimage)
 	}
 	wrapped := txPreimagesPool.Get().(*txPreimages)
 	wrapped.entries = preimages
@@ -468,7 +453,7 @@ func (b *StateDBLastWriterBlockState) AddPreimages(txIndex int, workerID int, pr
 	return nil
 }
 
-func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, _ ObjectVersion, workerID int) bool {
+func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, _ ObjectVersion, _ int) bool {
 	if rs == nil {
 		return true
 	}
@@ -496,35 +481,30 @@ func (b *StateDBLastWriterBlockState) ValidateReadSet(rs *TxReadSet, _ ObjectVer
 		}
 
 		if readSet.balance != nil {
-			b.gasMeter.chargeValidationRead(workerID, BalanceKey())
 			if !validateKeyVersion(addr, BalanceKey(), readSet.balance.Version) {
 				return false
 			}
 		}
 
 		if readSet.nonce != nil {
-			b.gasMeter.chargeValidationRead(workerID, NonceKey())
 			if !validateKeyVersion(addr, NonceKey(), readSet.nonce.Version) {
 				return false
 			}
 		}
 
 		if readSet.code != nil {
-			b.gasMeter.chargeValidationRead(workerID, CodeKey())
 			if !validateKeyVersion(addr, CodeKey(), readSet.code.Version) {
 				return false
 			}
 		}
 
 		if readSet.codeHash != nil {
-			b.gasMeter.chargeValidationRead(workerID, CodeHashKey())
 			if !validateKeyVersion(addr, CodeHashKey(), readSet.codeHash.Version) {
 				return false
 			}
 		}
 
 		for slot, storageRead := range readSet.storage {
-			b.gasMeter.chargeValidationRead(workerID, StorageKey(slot))
 			if *storageRead == nil {
 				continue
 			}

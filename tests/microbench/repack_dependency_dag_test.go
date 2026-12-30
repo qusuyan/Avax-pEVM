@@ -20,8 +20,7 @@ import (
 // statedb (the parent state, with the block's upgrades applied as Process
 // does), recording each one's read and write sets through a DeltaTxnState
 // over a SequentialBlockState, derives opaque keys with this test's own
-// encoding, and feeds them to blockexecutor.BuildDependencyDAG. Mirrors the
-// oracle in coreth/core/informed_executor_e2e_test.go.
+// encoding, and feeds them to blockexecutor.BuildDependencyDAG.
 func oracleDependencyDAG(chain *core.BlockChain, block *types.Block) (*blockexecutor.DependencyDAG, error) {
 	config := chain.Config()
 	parent := chain.GetHeaderByHash(block.ParentHash())
@@ -124,18 +123,15 @@ func requireSameDAG(t *testing.T, policy string, height uint64, want, got *block
 // through every repack policy with DAG emission on and checks, per emitted
 // block: a DAG is present and describes the block; its longest path relates
 // to the policy's LongestChain as documented (equal for the cross-worker
-// policies, which follow both write sets; never shorter for sequential_fill
-// and very_bad, whose chains ignore delta writers); and it equals the DAG an
-// independent sequential re-execution derives. Finally the blocks are
-// replayed under the informed executor with the emitted DAGs, and every
-// transaction must succeed with the roots the serial headers carry.
+// policies, which follow both write sets; never shorter for sequential_fill,
+// whose chain ignores delta writers); and it equals the DAG an independent
+// sequential re-execution derives.
 func TestRepackEmittedDependencyDAGsMatchOracle(t *testing.T) {
 	for _, policy := range []string{
 		packingPolicySequentialFill,
 		packingPolicyCrossWorker,
 		packingPolicyCrossWorkerFoldWAW,
 		packingPolicyLazyOpen,
-		packingPolicyVeryBad,
 	} {
 		t.Run(policy, func(t *testing.T) {
 			cfg := repackE2EConfig{
@@ -159,10 +155,9 @@ func TestRepackEmittedDependencyDAGsMatchOracle(t *testing.T) {
 			if countRepackE2ETransactions(setup.BenchmarkBlocks) == 0 {
 				t.Fatal("no transactions packed")
 			}
-			crossWorker := policy != packingPolicySequentialFill && policy != packingPolicyVeryBad
+			crossWorker := policy != packingPolicySequentialFill
 
-			// Serial chain: the oracle's parent states, and the reference the
-			// informed replay is checked against by InsertChain.
+			// Serial chain: the oracle's parent states.
 			serial, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), core.DefaultCacheConfig, setup.Gspec, dummy.NewCoinbaseFaker(), vm.Config{}, common.Hash{}, false)
 			if err != nil {
 				t.Fatal(err)
@@ -201,25 +196,6 @@ func TestRepackEmittedDependencyDAGsMatchOracle(t *testing.T) {
 				t.Fatalf("%s: no dependency edges over %d txs", policy, totalTxs)
 			}
 			t.Logf("%s: %d txs, %d edges", policy, totalTxs, totalEdges)
-
-			// Replay under the informed executor with the emitted DAGs.
-			vmCfg := buildRepackVMConfig(repackE2EConfig{ExecutorType: blockexecutor.ExecutorTypeInformed, NumWorkers: 4, TxnStateType: parallel.TxnStateTypeDelta})
-			prev := blockexecutor.SetCurrentDependencyDAG(nil)
-			defer blockexecutor.SetCurrentDependencyDAG(prev)
-			informed, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), core.DefaultCacheConfig, setup.Gspec, dummy.NewCoinbaseFaker(), vmCfg, common.Hash{}, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer informed.Stop()
-			if err := insertRepackBlocks(informed, setup.DeployBlocks, nil, nil, false, true); err != nil {
-				t.Fatalf("informed deploy insert: %v", err)
-			}
-			if err := insertRepackBlocks(informed, setup.BenchmarkBlocks, nil, setup.DependencyDAGs, false, true); err != nil {
-				t.Fatalf("informed benchmark insert: %v", err)
-			}
-			if err := checkRepackReceiptsSuccessful(informed, setup.BenchmarkBlocks); err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }

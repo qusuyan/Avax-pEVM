@@ -116,8 +116,7 @@ func (b *TxnBatchBuilder) SetFillerSource(source FillerSource) {
 // (Candidate.IsFiller) so the summary can separate it. PendingBeforeEmitFiller
 // policies are offered fillers
 // through RetryPushCandidate only, skipping the first-pass phase the pending
-// top-off runs: very_bad's first-pass rule prefers conflicting candidates and
-// would decline the low-conflict fillers.
+// top-off runs.
 func (b *TxnBatchBuilder) fillFromSource() (*EmittedBlock, error) {
 	if b.fillers == nil || b.currentBlockOldestBatch == math.MaxUint64 {
 		return nil, nil

@@ -461,3 +461,31 @@ func candidateWithAccess(sequence uint64, gasLimit uint64, gasUsed uint64, readS
 		Sequence: sequence,
 	}
 }
+
+// TestExistingPoliciesDoNotImplementPendingFiller is the central regression
+// guard: every filler branch in the builder is gated on
+// PendingBeforeEmitFiller, so a policy that does not implement it cannot be
+// affected by those branches. No registered policy opts in.
+func TestExistingPoliciesDoNotImplementPendingFiller(t *testing.T) {
+	constraints := Constraints{Workers: 2, GasLimit: 1_000_000, LookaheadBatches: 1}
+	// Enumerate EVERY registered policy from the registry's own sources of truth —
+	// basePolicyNames plus all tunableConfigs keys (which share
+	// *CrossWorkerTunablePolicy). Adding a base policy to basePolicyNames (next to
+	// the NewPolicyByName switch) or a tunable to tunableConfigs is therefore
+	// covered automatically.
+	var allNames []string
+	allNames = append(allNames, basePolicyNames...)
+	for name := range tunableConfigs {
+		allNames = append(allNames, name)
+	}
+
+	for _, name := range allNames {
+		policy, err := NewPolicyByName(name, constraints)
+		if err != nil {
+			t.Fatalf("construct %q: %v", name, err)
+		}
+		if _, isFiller := policy.(PendingBeforeEmitFiller); isFiller {
+			t.Fatalf("policy %q must not implement PendingBeforeEmitFiller", name)
+		}
+	}
+}

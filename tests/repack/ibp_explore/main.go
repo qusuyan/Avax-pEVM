@@ -7,7 +7,7 @@ package main
 //
 // Fair-grouping note: a block's grouping depends on its TOTAL gas capacity. A
 // W-worker cross-worker block has capacity W*gasLimit; to compare against it, a
-// single-worker policy (sequential_fill, very_bad) is given gasLimit*W so both
+// single-worker policy (sequential_fill) is given gasLimit*W so both
 // blocks hold the same total gas. -match-capacity (default on) does this.
 
 import (

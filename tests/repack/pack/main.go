@@ -62,7 +62,7 @@ func init() {
 	flag.StringVar(&fillerControlArg, "filler-control", "ratio", "What -filler-p limits: ratio (the filler supply as a multiple of the stream: whole passes over the range while a whole unit of p remains and a last pass thinned to the fraction; declined fillers consume supply) or count (a cap on placed fillers: the range is cycled as often as needed; declines do not consume the cap).")
 	flag.Float64Var(&fillerPArg, "filler-p", 0, "Filler parameter p, read per -filler-control; replicas of the run's own input transactions are offered to force-emitted blocks (0 = no fillers; count control needs an integer). Cannot be combined with -candidate-dump.")
 	flag.Uint64Var(&fillerSeedArg, "filler-seed", 1, "Seed for the filler source's draws (only fractional p under ratio control draws).")
-	flag.BoolVar(&emitDAGArg, "emit-dag", false, "Also derive each emitted block's read-after-write dependency DAG from the packed transactions' access sets, store it next to the block in -repacked-block-dir (for the informed executor), and add its figures to the summary and ibp.csv. Off by default: without it every output is unchanged.")
+	flag.BoolVar(&emitDAGArg, "emit-dag", false, "Also derive each emitted block's read-after-write dependency DAG from the packed transactions' access sets, store it next to the block in -repacked-block-dir, and add its figures to the summary and ibp.csv. Off by default: without it every output is unchanged.")
 	flag.Parse()
 }
 

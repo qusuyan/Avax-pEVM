@@ -68,8 +68,10 @@ func (e *Executor) ObserveCandidate(
 	// parent never pays for; that gas still flows through the EVM's
 	// TopLevelGasConsumed counter via the child's UseGas. The schedule must
 	// reserve room for the *maximum* possible inflation so the executor never
-	// finds itself ahead of the scheduled gas position — leftover (unused)
-	// stipend gas is later refunded into perWorkerGasAdmission at commit.
+	// finds itself ahead of the scheduled gas position. The deterministic
+	// executors refund the stipend gas to the executing worker's admission
+	// budget after each execution attempt (refundStipendInflation); the gas
+	// clock keeps it.
 	stipendCount := evm.ValueTransferCallStipendCount() - preStipendCount
 	schedulerGas := receipt.GasUsed + ethparams.CallStipend*stipendCount
 	writes, commWrites := accessSetsFromWriteSet(txState.WriteSet())

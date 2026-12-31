@@ -311,9 +311,10 @@ type txWrittenKey struct {
 // as a sorted (txIndex, entry) history that can be inserted, replaced, removed,
 // and converted into estimate markers as the scheduler progresses.
 //
-// The first implementation rejects any BalanceWriteDelta entry on publication
-// and again on finalization; the design baseline is intentionally
-// fee-burn-on / no-lazy-delta.
+// Balance histories hold both BalanceWriteSet and BalanceWriteDelta entries:
+// reads fold them through mergeBalanceWrites (aggregateBalanceBefore),
+// validation also compares the folded value (validateBalanceRead), and
+// finalization folds the whole history (foldBalanceForFinalization).
 type StateDBBlockSTMBlockState struct {
 	statedb  *state.StateDB
 	txHashes []common.Hash
@@ -543,8 +544,7 @@ func (b *StateDBBlockSTMBlockState) aggregateBalanceBefore(
 		hasAny = true
 		if entry.isEstimate {
 			// The newest contributing estimate wins so far; a later Set in
-			// the loop will clear it (Set fully overrides prior history,
-			// matching parallel-exec/src/version_store/multi_version.rs:240).
+			// the loop will clear it (Set fully overrides prior history).
 			estimateTx = entry.txIndex
 			continue
 		}
@@ -669,8 +669,8 @@ func (b *StateDBBlockSTMBlockState) Logs() []*types.Log {
 
 // ApplyWriteSet on a BlockSTM block state must not be invoked by the standard
 // commit path: BlockSTM publishes writes via Record before committing in
-// tx-index order at finalization time. Misuse is a wiring bug, so we panic
-// to match the design doc's loud-fail policy.
+// tx-index order at finalization time. Misuse is a wiring bug, so it
+// panics.
 func (b *StateDBBlockSTMBlockState) ApplyWriteSet(_ int, _ ObjectVersion, _ int, _ *TxWriteSet) error {
 	panic("block-stm block state: ApplyWriteSet is not supported; the BlockSTM executor publishes via Record")
 }
@@ -710,15 +710,16 @@ func (b *StateDBBlockSTMBlockState) ValidateReadSet(rs *TxReadSet, snapshotVersi
 // Record publishes the (txIndex, incarnation)'s read and write sets. It returns
 // didNotWriteNewKeys = true when the new write set is a key-subset of the
 // previous incarnation's: the scheduler uses this to limit re-validation to
-// just this transaction. (Mirrors the Rust reference's optimization. When
-// keys are *removed* compared to the previous incarnation, successors may
-// hold stale recorded versions of those keys — those will fail validation as
-// the cursor next sweeps over them.)
+// just this transaction. (This is Block-STM's wrote_new_location
+// optimization, Gelashvili et al., PPoPP '23, Algorithms 2 and 5. When keys
+// are *removed* compared to the previous incarnation, successors may hold
+// stale recorded versions of those keys — those will fail validation as the
+// cursor next sweeps over them.)
 //
 // Both BalanceWriteSet and BalanceWriteDelta entries are accepted. Balance
 // reads aggregate the per-key history backward via mergeBalanceWrites, and
 // validation re-resolves both the latest contributing version and the
-// aggregated value (see doc/block_stm_delta_design.md).
+// aggregated value (see validateBalanceRead).
 //
 // Ordering: stale-key retraction runs *before* the new incarnation publishes
 // so successor reads never observe a momentary mix of inc N's leftovers and
@@ -1001,7 +1002,7 @@ func (b *StateDBBlockSTMBlockState) currentExistsVersion(account *blockSTMAccoun
 // publishing a new delta below the recorded latest version would not change
 // the latest version but would change the visible balance. Without this
 // check, BlockSTM with deltas would silently miss those changes (see
-// doc/block_stm_delta_design.md).
+// TestBlockSTMDeltaValidationDetectsInsertedPredecessor).
 func (b *StateDBBlockSTMBlockState) validateBalanceRead(addr common.Address, account *blockSTMAccountState, txIndex int, workerID int, recorded *VersionedValue) bool {
 	if account == nil {
 		return recorded.Version == COMMITTED_VERSION && balanceValuesEqual(recorded.Value, b.baselineBalanceValue(addr, workerID))
@@ -1248,6 +1249,10 @@ func (b *StateDBBlockSTMBlockState) Commit(block uint64, deleteEmptyObjects bool
 	return b.statedb.Commit(block, deleteEmptyObjects, opts...)
 }
 
+// preloadWrittenAccounts installs each written account that the shared reader
+// cache loaded, with the cached original values of its written slots, into the
+// StateDB (PreloadParallelAccount), so the ordered WriteBack does not read
+// those accounts and slots from the trie again.
 func (b *StateDBBlockSTMBlockState) preloadWrittenAccounts() error {
 	var loadErr error
 	b.objectStates.Range(func(addrRaw, writesRaw any) bool {

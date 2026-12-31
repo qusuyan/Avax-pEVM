@@ -21,9 +21,10 @@ type queueEntry struct {
 }
 
 // crossQueueState is the per-worker schedule. tasks is sorted ascending by
-// startGas with no overlapping entries. isFull marks a queue that cannot host
-// the current candidate's worst-case reservation at or above its applicable
-// floor; when every queue is marked full the policy emits the current block.
+// startGas with no overlapping entries. isFull marks a queue that could not
+// host some no-fit candidate's worst-case reservation at any position since
+// the last flush (markFullForCandidate); marks are cleared only by the flush.
+// When every queue is marked full the policy emits the current block.
 type crossQueueState struct {
 	workerID int
 	tasks    []queueEntry

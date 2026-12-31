@@ -280,7 +280,7 @@ func TestBlockSTMExecutorRepeatedRunsAreDeterministic(t *testing.T) {
 }
 
 func TestBlockSTMExecutorAcceptsDeltaTxnStateFactory(t *testing.T) {
-	// With the delta-aware block state (see doc/block_stm_delta_design.md)
+	// With the delta-aware block state (see StateDBBlockSTMBlockState)
 	// BlockSTM accepts both Base and Delta TxnState factories.
 	env := newBlockSTMTestEnv(t, 1, 1, nil, func(ctx context.Context, workerID, txIndex int, txState parallel.TxnState) (*ExecutionResult, error) {
 		return &ExecutionResult{GasUsed: 0}, nil

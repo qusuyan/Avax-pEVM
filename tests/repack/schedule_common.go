@@ -11,11 +11,12 @@ import (
 // uses validationGasPerTx. The cross-worker interval primitives are in
 // cross_worker_tunable_helpers.go.
 
-// validationGasPerTx is the per-tx scheduler gas charged to validation. Under
-// the no-re-execution and zero-commit-gas assumptions documented in
-// `doc/done/cross_worker_conflict_policy_design.md`, every validation task on
-// every worker advances worker top-level gas by exactly this much (the `+1`
-// boundary bump after commitTx, with EstimateCommitGas() == 0).
+// validationGasPerTx is the per-tx scheduler gas charged to validation. The
+// floors set by CrossWorkerTunablePolicy.PushCandidate keep every validation
+// from reexecuting (given the access sets recorded at pack time), and
+// EstimateCommitGas() is always 0, so every validation task on every worker
+// advances worker top-level gas by exactly this much: the `+1` boundary bump
+// after commitTx.
 const validationGasPerTx uint64 = 1
 
 // resolveValCollisions bumps a proposed V start gas upward until it does not

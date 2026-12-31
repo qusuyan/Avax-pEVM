@@ -21,6 +21,11 @@ import (
 	"github.com/ava-labs/libevm/log"
 )
 
+// defaultRepackedBlockGapSeconds is the timestamp gap between consecutive
+// repacked blocks. It equals acp176.TimeToFillCapacity (which this fork raised
+// from upstream's 5 s to 1,200 s), so the ACP-176 gas capacity is back at its
+// maximum (within the rounding of AdvanceMilliseconds) before every repacked
+// block.
 const defaultRepackedBlockGapSeconds = 1200
 
 // BuildOptions configures emitted repacked block materialization.
@@ -126,11 +131,11 @@ type TxnBatchBuilder struct {
 	// stream sequences may have gaps.
 	nextSequence uint64
 	// fillers, when non-nil, supplies filler transactions that top off the open
-	// block right before it is force-emitted (SetFillerSource, fillFromSource,
-	// doc/done/filler_injection_design.md). The builder pulls from it inside the fill
-	// and reports each outcome; it holds no fillers of its own, and the source is
-	// kept apart from pending: a filler that is never placed must not block a
-	// real sender, count toward pending.len(), or be aged or TTL-evicted.
+	// block right before it is force-emitted (SetFillerSource, fillFromSource).
+	// The builder pulls from it inside the fill and reports each outcome; it
+	// holds no fillers of its own, and the source is kept apart from pending: a
+	// filler that is never placed must not block a real sender, count toward
+	// pending.len(), or be aged or TTL-evicted.
 	fillers FillerSource
 	// openBlockHashes holds the hashes of the transactions committed into the
 	// open block (added in pushCandidate, cleared in emitPackedBlock). A filler

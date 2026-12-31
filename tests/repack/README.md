@@ -1,6 +1,7 @@
 # Repack Tooling
 
-This package provides an isolated offline repacking path for part 2.
+This package provides an isolated offline repacking path. The paper's
+production-trace experiments (§6.2, §6.3) replay the blocks it builds.
 
 It currently includes:
 
@@ -14,17 +15,6 @@ It currently includes:
 
 The intent is to keep repacking logic independent from the production miner path.
 
-## Current Slice
-
-The current implementation is designed for synthetic and offline workflows first:
-
-- compare `sequential_fill` vs `cw_lazyopen75` on the same transaction stream
-- derive speculative gas/read/write metadata by executing transactions against a snapshot-backed chain state
-- materialize packed plans into block sequences using a chain-backed assembler
-- hand off any replay of serialized block sequences to the existing `tests/reexecute` tooling
-
-The next iteration can refine the speculative execution path and real historical block workflows without changing the policy interfaces.
-
 ## Emission And Max Age
 
 Every transaction carries the source block it came from (`Candidate.BatchID`).
@@ -36,10 +26,12 @@ block, stale and young entries alike, force-sealing the current block only when
 it declined a stale entry, until no pending transaction that old remains.
 The block a stale transaction lands in is an ordinary current block: it stays
 open and keeps filling from later batches. A boundary at which nothing is that
-old does no work. See `doc/done/max_age_emission_design.md`.
+old does no work. See `maxAgeEmission` and `flushOlderThan`.
 
-That is `-emission maxage`, the default (`EmissionMaxAge` via `SetEmissionMode`
-/ `ReplayOptions.Emission`): only deferred transactions age, and the current
+That is `-emission maxage`, the default of `pack` (`EmissionMaxAge` via
+`SetEmissionMode` / `ReplayOptions.Emission`; `repack.sh` passes `-emission
+lookahead` with 1000-block windows unless `-e` says otherwise): only deferred
+transactions age, and the current
 block's own transactions never trigger a seal, so a block may span more than
 `L` source blocks. `-emission maxage-all` ages the current block's transactions
 too and force-seals it once it holds one that old, so every transaction from
@@ -96,14 +88,13 @@ exactly as for a stream transaction: the builder applies no gas rule of its
 own, so a filler the policy admits by widening the block widens it. Blocks the
 policy seals by itself are not topped off, empty blocks are
 never filled, and fillers never enter the pending queue, the capture, or the tx
-log. A block sealed during a fill is still `Forced`. See
-`doc/done/filler_injection_design.md`.
+log. A block sealed during a fill is still `Forced`.
 
 `pack -filler-p <p>` (`repack.sh -l/--filler-p "<p> <p> ..."`, one full sweep
 per value, each under `<output>/filler-<control>-<p>/`; use plain decimals or
 integers, since the value names the directory; the script's default list is a
 ratio sweep) attaches the one source there is, `ReplicaFillerSource`
-(`replica_filler_source.go`, `doc/done/filler_generation_design.md`):
+(`replica_filler_source.go`):
 replicas of the run's own input transactions, read from the same block
 directory as a forward cursor that never re-offers (a declined replica is
 dropped). What `p` limits is chosen by `-filler-control`
@@ -112,9 +103,12 @@ dropped). What `p` limits is chosen by `-filler-control`
 - `ratio` (default): `p` is the filler supply as a multiple of the stream,
   offered in whole passes over the range while a whole unit of `p` remains
   and a last pass thinned to the fraction (`-filler-seed` seeds those draws).
-  Declined fillers consume supply, so at configurations with many forced
-  blocks the supply runs dry before the range ends and the run is
-  front-loaded (see the design doc's "Supply and demand").
+  Declined fillers consume supply. The cursor does not track the stream:
+  once fill demand exceeds `p`, the early forced blocks get the supply and
+  later ones none (`exhausted` and `exhausted_at_source_height` in
+  `filler_source` record whether and where it ran out). A replica can also
+  run before its original: it executes against earlier state, may revert
+  but still uses gas, and can change the original's outcome.
 - `count`: `p` is an integer cap on placed fillers (the seed is unused). The
   range is cycled as often as needed and declines do not consume the cap, so
   the run places exactly `p` fillers unless the forced blocks cannot take

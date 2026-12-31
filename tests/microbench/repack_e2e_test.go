@@ -130,9 +130,8 @@ const (
 	packingPolicyLazyOpen = "cw_lazyopen75"
 )
 
-// repackWorkerCounts is the worker sweep for the parallel executors
-// (sequential-validation, block-stm, deterministic-prebuilt). It mirrors the
-// worker counts used by BenchmarkParallelEVM in benchmark_test.go.
+// repackWorkerCounts is the worker sweep for the parallel executors (every
+// executor in repackParallelExecutors except serial).
 var repackWorkerCounts = []int{1, 2, 4, 6, 8, 10, 12, 14, 16}
 
 // repackPerWorkerGasLimit is the per-worker (single-lane) gas budget, held fixed across
@@ -142,7 +141,7 @@ var repackWorkerCounts = []int{1, 2, 4, 6, 8, 10, 12, 14, 16}
 // total. This makes the two packings emit blocks of identical total size at every worker
 // count: cw_lazyopen75 gives each of its w lanes exactly this budget, and sequential_fill
 // gives its single queue w× this budget. Set to ~one realistic block of gas per lane, so
-// block totals are 20M×workers (20M at w1 up to 160M at w8). Because the mempool base is
+// block totals are 20M×workers (20M at w1 up to 320M at w16). Because the mempool base is
 // derived from this per-worker budget (not the block total), the candidate-pool size is
 // independent of the worker count and controlled purely by MempoolScale.
 const repackPerWorkerGasLimit = 20_000_000
@@ -181,11 +180,10 @@ type repackE2EConfig struct {
 	NumKeys      int
 	KeysPerTx    int
 	HashRounds   int
-	// Steady-state TTL-drop feeder knobs (see
-	// repack/doc/batch_clock_ttl_microbench_design.md). The microbench feeds a
-	// continuous stream in windows (one source batch = one block slot), drops
-	// transactions that wait longer than TTL batches, and measures TargetBlocks
-	// emitted blocks.
+	// Steady-state TTL-drop feeder knobs (see repack's perBatchEmission). The
+	// microbench feeds a continuous stream in windows (one source batch = one
+	// block slot), drops transactions that wait longer than TTL batches, and
+	// measures TargetBlocks emitted blocks.
 	//
 	// TargetBlocks: number of measured blocks.
 	// TTL: pending lifetime in batches.
@@ -268,14 +266,14 @@ func (c repackE2EConfig) mempoolScale() float64 {
 // Fixed workload (see repack_rounds_sweep_config.md): rhw (read-hash-write),
 // NumContracts=10000, NumKeys=1 (the contract is the conflict unit, so Zipf sets
 // the conflict rate), KeysPerTx mean 20 and HashRounds mean 50 — each drawn per-tx
-// from a geometric distribution — DeltaTxnState, Firewood, TargetBlocks=20, TTL=3,
-// default 8× mempool (defaultMempoolScale).
+// from a geometric distribution — DeltaTxnState, Firewood, TargetBlocks=5, TTL=3,
+// default 12× mempool (defaultMempoolScale).
 //
 // Swept: Zipf; packing × executor (see repackParallelExecutors: seqfill hosts
-// the schedule-free executors seq-validate/block-stm/deterministic-block-stm,
-// cwlazyopen the schedule-deterministic set deterministic/
-// deterministic-prebuilt/deterministic-block-stm); and worker count for the
-// parallel executors (serial is single-threaded, one case/packing).
+// serial/sequential-validate/block-stm, cwlazyopen the schedule-deterministic
+// set deterministic/deterministic-prebuilt/deterministic-block-stm); and
+// worker count (repackWorkerCounts) for the parallel executors (serial is
+// single-threaded, one case/packing).
 //
 // Sub-benchmark naming: zipf_{z}/{packing}/{executor}[/w{w}].
 func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
@@ -287,7 +285,7 @@ func BenchmarkRepackEndToEndMicrobench(b *testing.B) {
 		Operation:    ReadWrite,
 		TargetBlocks: 5,
 		TTL:          3,
-		BatchSize:    0, // 0 => derive an 8× mempool (defaultMempoolScale) of one block
+		BatchSize:    0, // 0 => derive a 12× mempool (defaultMempoolScale) of one lane
 		TxnStateType: parallel.TxnStateTypeDelta,
 		StateScheme:  customrawdb.FirewoodScheme,
 	}
@@ -702,7 +700,7 @@ func runRepackExecution(b *testing.B, setup *Setup, schedules []*blockexecutor.S
 			// project focuses on transaction execution, so the denominator is the
 			// executor's execTime (the full block-processing time would add
 			// validationTime + commitTime). execTime is the executor-dependent
-			// number the experiment compares (§5/§8 of the TTL-drop design doc).
+			// number the experiment compares.
 			if execSecs := float64(execTime) / 1e9; execSecs > 0 {
 				b.ReportMetric(float64(totalBenchmarkTxs)/execSecs, "txnsPerSecExec")
 				b.ReportMetric(float64(totalBenchmarkGas)/execSecs/1e6, "MgasPerSecExec")
@@ -1496,8 +1494,8 @@ func TestRepackE2ESetupSenderNoncesAreContiguousPrefixes(t *testing.T) {
 	}
 }
 
-// TestRepackE2ESetupCrossWorkerEmitsSchedulePerBlock checks the §12 invariant that
-// the cross-worker packing (cw_lazyopen75) emits exactly one non-nil schedule per
+// TestRepackE2ESetupCrossWorkerEmitsSchedulePerBlock checks that the
+// cross-worker packing (cw_lazyopen75) emits exactly one non-nil schedule per
 // emitted block (the schedule the deterministic-prebuilt executor consumes),
 // exercising the windowed feeder on the cross-worker path.
 func TestRepackE2ESetupCrossWorkerEmitsSchedulePerBlock(t *testing.T) {

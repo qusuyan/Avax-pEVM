@@ -369,7 +369,8 @@ func TestDetBlockSTMBalanceEstimateClearedByHigherSet(t *testing.T) {
 	requireEstimateDep(t, err, 1)
 }
 
-// Delta-below-latest regression (transplanted from the delta design): a
+// Delta-below-latest regression (the deterministic counterpart of
+// TestBlockSTMDeltaValidationDetectsInsertedPredecessor): a
 // predecessor publishing a NEW delta below the recorded latest contributor
 // does not change the latest contributing version but changes the value —
 // the value comparison must catch it.

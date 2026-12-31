@@ -14,8 +14,7 @@ import (
 )
 
 // The deterministic BlockSTM store separates the two roles the original
-// BlockSTM store packed into one version number (see
-// doc/done/deterministic_block_stm_design.md):
+// BlockSTM store packed into one version number:
 //
 //   - Entry IDENTITY reuses BlockSTMVersion(txIndex, incarnation) unchanged.
 //     It names which publication a reader observed; read sets record it and
@@ -72,8 +71,7 @@ const (
 	// longer writes this key. Readers skip the column and fall through to
 	// earlier transactions (or baseline). Without retract marks, a dropped
 	// key's column would end in an estimate forever and later readers would
-	// livelock on it (see the design doc's "why retraction marks are
-	// required").
+	// livelock on it.
 	detEntryRetract
 )
 
@@ -171,12 +169,12 @@ func (h *detValueHistory) resolveField(cutoffGas uint64, readerTx int) (detField
 	return detFieldContribution{}, false
 }
 
-// foldBalance implements the decreasing-order balance fold (design doc,
-// Read rule step 3). Walking down from the highest txIndex < readerTx:
-// retracts are skipped, deltas merge commutatively into an accumulator, the
-// first Set terminates the walk, and an estimate encountered before any Set
-// is by construction uncleared (a clearing Set from a higher tx would have
-// terminated the walk first) and reports a dependency.
+// foldBalance implements the decreasing-order balance fold. Walking down from
+// the highest txIndex < readerTx: retracts are skipped, deltas merge
+// commutatively into an accumulator, the first Set terminates the walk, and
+// an estimate encountered before any Set is by construction uncleared (a
+// clearing Set from a higher tx would have terminated the walk first) and
+// reports a dependency.
 //
 // Returns:
 //   - resolved: the folded balance, already resolved against baseline when
@@ -385,13 +383,12 @@ type detRecordedReadSet struct {
 }
 
 // StateDBDeterministicBlockSTMBlockState is the multi-version store for the
-// deterministic-block-stm executor (doc/done/deterministic_block_stm_design.md).
+// deterministic-block-stm executor (Rota-BlockSTM).
 // It is append-only: publications, estimate marks, and retraction marks are
 // all appended entries; history is never mutated, which is what makes reads
 // at any gas cutoff well-defined for the whole run.
 //
-// Validation reads never advance any worker clock. See the design doc's Gas
-// Admission section.
+// Validation reads never advance any worker clock.
 type StateDBDeterministicBlockSTMBlockState struct {
 	statedb  *state.StateDB
 	txHashes []common.Hash
@@ -487,10 +484,13 @@ func (b *StateDBDeterministicBlockSTMBlockState) Read(addr common.Address, key A
 	if account := b.loadAccount(addr); account != nil {
 		// Destruct visibility: if the winning lifecycle contribution is a
 		// self-destruct, non-balance fields read empty at that version.
-		// Mirrors the existing BlockSTM store (including its known limitation
-		// that a cross-tx destruct-then-recreate does not epoch-gate field
-		// history; the canonical EVM flows publish fresh nonce/code entries
-		// on re-creation, which shadow the stale columns).
+		// Known limitation: unlike the BlockSTM store's resolveFieldRead, a
+		// (re-)creation does not void older field entries. Re-creation
+		// publishes fresh nonce and code entries, which shadow the stale
+		// ones, but a storage slot written before a cross-transaction
+		// destruct-then-recreate and not rewritten after it resolves to its
+		// pre-destruct value (or the baseline) instead of zero. The result
+		// is deterministic, so read-set validation does not catch it.
 		if c, ok := account.existence.resolve(cutoffGas, readerTx); ok {
 			if c.entry.kind == detEntryEstimate {
 				return nil, &ErrEstimateDependency{BlockingTx: c.txIndex}
@@ -876,8 +876,7 @@ func (b *StateDBDeterministicBlockSTMBlockState) selectRecordedReadSet(txIndex i
 // while the destruct stands. This is an intentional divergence from the
 // existing BlockSTM store's currentValueVersion, which walks only the field
 // history; transplanting that here would make cross-tx destruct-gated reads
-// permanently mismatch and livelock (see the design doc's Validation
-// section).
+// permanently mismatch and livelock.
 func (b *StateDBDeterministicBlockSTMBlockState) validateReadSet(rs *TxReadSet, cutoffGas uint64, readerTx int, workerID int) bool {
 	if rs == nil {
 		return true
@@ -974,7 +973,7 @@ func (b *StateDBDeterministicBlockSTMBlockState) currentExistsVersion(account *d
 // re-folded value. The value comparison is load-bearing: a predecessor's
 // later-published delta lands below the recorded contributor in txIndex
 // order without changing the latest contributing version (see
-// doc/done/block_stm_delta_design.md).
+// TestDetBlockSTMValidationCatchesDeltaBelowLatest).
 func (b *StateDBDeterministicBlockSTMBlockState) validateBalanceRead(addr common.Address, account *detAccountState, cutoffGas uint64, readerTx int, workerID int, recorded *VersionedValue) bool {
 	if account == nil {
 		return recorded.Version == COMMITTED_VERSION && balanceValuesEqual(recorded.Value, b.baselineBalanceValue(addr, workerID))
@@ -1154,6 +1153,10 @@ func (b *StateDBDeterministicBlockSTMBlockState) Commit(block uint64, deleteEmpt
 	return b.statedb.Commit(block, deleteEmptyObjects, opts...)
 }
 
+// preloadWrittenAccounts installs each written account that the shared reader
+// cache loaded, with the cached original values of its written slots, into the
+// StateDB (PreloadParallelAccount), so the ordered WriteBack does not read
+// those accounts and slots from the trie again.
 func (b *StateDBDeterministicBlockSTMBlockState) preloadWrittenAccounts() error {
 	var loadErr error
 	b.objectStates.Range(func(addrRaw, writesRaw any) bool {

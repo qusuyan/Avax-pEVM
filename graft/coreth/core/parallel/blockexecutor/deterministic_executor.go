@@ -13,17 +13,33 @@ import (
 	ethparams "github.com/ava-labs/libevm/params"
 )
 
+// Versions and worker positions pack a gas time above a 16-bit low field, so
+// they order by gas time first. The low field holds txIndex+1 in a commit
+// version and the worker ID in a position, which bounds both the transaction
+// count and the worker count by deterministicVersionIndexLimit.
 const deterministicVersionIndexShift = 16
 const deterministicVersionIndexLimit = 1 << deterministicVersionIndexShift
 
+// startVersionForWorkerGas returns (workerGas, 0), the snapshot of an
+// execution that starts at gas time workerGas. A read returns the newest entry
+// strictly below its snapshot, and every commit version has a nonzero low
+// field, so the execution sees the writes committed at earlier gas times and
+// none of those committed at workerGas itself.
 func startVersionForWorkerGas(workerGas uint64) parallel.ObjectVersion {
 	return parallel.ObjectVersion(workerGas << deterministicVersionIndexShift)
 }
 
+// commitVersionForWorkerGas returns (workerGas, txIndex+1). It is the version
+// under which transaction txIndex publishes its writes, and also the snapshot
+// at which its validation and any reexecution read: they see every commit at
+// an earlier gas time and the same-gas commits of lower-indexed transactions.
 func commitVersionForWorkerGas(workerGas uint64, txIndex int) parallel.ObjectVersion {
 	return parallel.ObjectVersion(workerGas<<deterministicVersionIndexShift | uint64(txIndex+1))
 }
 
+// workerPositionForGas returns (workerGas, workerID), the position at which a
+// worker claims or finishes a task. Positions order by gas time and break ties
+// by worker ID, so no two workers share a position.
 func workerPositionForGas(workerGas uint64, workerID int) uint64 {
 	return workerGas<<deterministicVersionIndexShift | uint64(workerID)
 }
@@ -41,10 +57,21 @@ type deterministicClaim struct {
 	txIndex int
 }
 
-// DeterministicExecutor implements the deterministic scheduler described in
-// the design doc (MVCC is implied — it's a precondition for determinism, not
-// a distinguishing feature). It keeps the existing sequential-validation
-// executor intact as a separate research path.
+// DeterministicExecutor is Rota-OCC: the deterministic scheduler (paper §5.4,
+// Deterministic Scheduler) instantiated with OCC (paper §5.5, Instantiating
+// OCC and BlockSTM) over the MVCC block state. A worker claims an execution
+// task only through the least-gas gate (isLeastGasWorker). The validation task
+// of transaction i is claimed without the gate, by exactly one of two workers
+// (nextValidationCandidateForWorker): the worker that executed i, if the
+// validation of i-1 committed at a position no later than its own, or the
+// worker that validated i-1, if the execution of i finished at a position no
+// later than its own. No two tasks finish at the same position, so once both
+// tasks have finished exactly one condition holds, whatever the real-time
+// order, and validations run one at a time in transaction order (paper
+// Appendix B, "Follow-up validation in Rota-OCC").
+//
+// The schedule depends on the worker count, so it is deterministic only for a
+// fixed Config.Workers; Workers = 0 (GOMAXPROCS) differs across machines.
 type DeterministicExecutor struct {
 	cfg        Config
 	core       *executorCore
@@ -277,8 +304,9 @@ func (e *DeterministicExecutor) acquireNextTask(
 			return deterministicClaim{}, err
 		}
 		if shouldValidate {
-			// Validation is claimed directly from the ready slot so ownership is
-			// decided by the lock-free state transition, not by a separate queue.
+			// The position conditions in nextValidationCandidateForWorker
+			// decide which worker owns this validation; the compare-and-swap
+			// on the ready slot is only a guard.
 			claimed := e.tryClaimValidationTask(validateTx)
 			if claimed {
 				return deterministicClaim{task: deterministicTaskValidate, txIndex: validateTx}, nil
@@ -662,9 +690,10 @@ func (e *DeterministicExecutor) runValidationTask(
 		return &TxIndexedError{Index: txIndex, Err: result.Err}
 	}
 	durations[txIndex].writeSetCommit = writeSetCommitDuration
-	// Re-sample after commit to publish the completed boundary. Commit gas was
-	// charged before publication to derive the write version; commitTx then adds
-	// a separate +1 progress bump after the full write set is visible.
+	// Re-sample after commit to publish the completed boundary. Any commit gas
+	// (EstimateCommitGas) was charged before the commit version was derived;
+	// commitTxWithFitCheck adds the +1 bump only after the whole write set is
+	// visible.
 	workerGas, err = e.core.workerGasConsumed(workerID)
 	if err != nil {
 		e.txMeta[txIndex].state.Store(slotCommitted)

@@ -17,14 +17,14 @@ import (
 	ethparams "github.com/ava-labs/libevm/params"
 )
 
-// DeterministicBlockSTMExecutor implements the deterministic BlockSTM design
-// (doc/done/deterministic_block_stm_design.md): BlockSTM's optimistic
-// publish-at-execution model with a fully deterministic schedule. The three
-// changes relative to BlockSTMExecutor are the least-gas claim gate for
-// every task, per-worker gas admission with monotone budgets (credited only
-// by the self-issued stipend refund), and
-// gas-cutoff/txIndex-filtered reads over an append-only store that keeps
-// all incarnations.
+// DeterministicBlockSTMExecutor is Rota-BlockSTM (paper §5.5, Instantiating
+// OCC and BlockSTM): BlockSTM's optimistic publish-at-execution model with a
+// fully deterministic schedule. The three changes relative to
+// BlockSTMExecutor are the least-gas claim gate for every task, per-worker gas
+// admission with monotone budgets (credited only by the self-issued stipend
+// refund), and gas-cutoff/txIndex-filtered reads over an append-only store
+// that keeps all incarnations. As for Rota-OCC, the schedule depends on the
+// worker count, so it is deterministic only for a fixed Config.Workers.
 type DeterministicBlockSTMExecutor struct {
 	cfg       Config
 	core      *executorCore
@@ -342,7 +342,8 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 			return detTask{kind: detTaskExecute, txIndex: claim.txIndex, incarnation: claim.incarnation, claimGas: p}, nil
 		case detClaimAdmissionFail:
 			// Per-worker budget exhaustion: the worker does not proceed and
-			// the block is invalid (design doc, Gas Admission case 2).
+			// the block is invalid. (A transaction that exhausts its own gas
+			// limit is a normal failed receipt instead.)
 			return detTask{}, &TxIndexedError{Index: claim.txIndex, Err: fmt.Errorf("gas limit reached")}
 		case detClaimNone:
 			if claim.hasPending {

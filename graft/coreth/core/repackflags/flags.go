@@ -13,5 +13,13 @@ package repackflags
 
 // SkipRepackAccountChecks skips top-level sender balance, nonce, and value
 // transfer checks while speculatively executing transactions for offline
-// repacking. Normal block processing must leave this disabled.
+// repacking and while re-executing repacked blocks (reexecute -repacked). It
+// also lifts the ACP-176 gas-capacity error and the future-timestamp check on
+// block headers. Normal block processing must leave this disabled.
+//
+// The account checks fail on repacked blocks because repacking takes only
+// block.Transactions(): atomic import and export transactions live in block
+// extdata and are dropped, so senders funded by imports can lack balance and
+// exporters' nonces are off (an export increments the sender's nonce), and
+// filler replicas reuse nonces their originals already spent.
 var SkipRepackAccountChecks = false

@@ -27,9 +27,9 @@ type Filler struct {
 }
 
 // FillerSource supplies filler transactions that top off a block the builder is
-// about to force-emit (see TxnBatchBuilder.SetFillerSource and
-// doc/done/filler_injection_design.md). What the fillers are and how they are
-// ordered is the source's business; the builder only pulls and reports.
+// about to force-emit (see TxnBatchBuilder.SetFillerSource). What the fillers
+// are and how they are ordered is the source's business; the builder only
+// pulls and reports.
 //
 // Inside one fill the builder calls Next repeatedly, offering each filler to
 // the open block, until Next reports nothing more or the policy seals the

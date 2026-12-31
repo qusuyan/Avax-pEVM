@@ -41,6 +41,14 @@ var txPreimagesPool = sync.Pool{
 	},
 }
 
+// stateReaderCache serves speculative reads of the parent block's state. Each
+// worker reads through its own state.ParallelReader (its own trie copy and
+// hasher, at the StateDB's original root), so speculative execution never
+// touches StateDB.stateObjects; one worker ID's reader is used by one goroutine
+// at a time. Account and storage loads go through a shared load-once cache:
+// the first caller loads the entry and closes its ready channel, later callers
+// wait on that channel. Before WriteBack, every block state preloads the
+// accounts it wrote into the StateDB (preloadWrittenAccounts).
 type stateReaderCache struct {
 	readers             []*state.ParallelReader
 	accountCache        sync.Map // map[common.Address]*accountCacheEntry

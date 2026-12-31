@@ -190,12 +190,11 @@ func buildExecutorCases() []executorCase {
 		seqValBase := executorCase{name: fmt.Sprintf("sequential-validate_base_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		seqValDelta := executorCase{name: fmt.Sprintf("sequential-validate_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeSequentialValidate, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		deterministic := executorCase{name: fmt.Sprintf("deterministic_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministic, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
-		// BlockSTM accepts both Base and Delta txn states (see
-		// doc/block_stm_delta_design.md).
+		// BlockSTM accepts both Base and Delta txn states.
 		blockSTMBase := executorCase{name: fmt.Sprintf("block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		blockSTMDelta := executorCase{name: fmt.Sprintf("block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		// Like BlockSTM, the deterministic BlockSTM store accepts both Base and
-		// Delta txn states (see doc/done/deterministic_block_stm_design.md).
+		// Delta txn states.
 		detBlockSTMBase := executorCase{name: fmt.Sprintf("deterministic-block-stm_base_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeBase}
 		detBlockSTMDelta := executorCase{name: fmt.Sprintf("deterministic-block-stm_delta_w%d", workers), executorType: blockexecutor.ExecutorTypeDeterministicBlockSTM, workers: workers, txnStateType: parallel.TxnStateTypeDelta}
 		executors = append(executors, seqValBase, seqValDelta, deterministic, blockSTMBase, blockSTMDelta, detBlockSTMBase, detBlockSTMDelta)

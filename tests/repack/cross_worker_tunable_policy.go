@@ -19,7 +19,7 @@ import (
 // opened lane can host it. The first ceil(LazyOpenWarmFrac*W) lanes count as
 // opened from block start; the remaining lanes stay in reserve as dedicated
 // homes for large-reservation singletons instead of being nibbled by small
-// fills (see tests/repack/doc/premature_seal_investigation.md).
+// fills (see the cw_lazyopen75 entry of tunableConfigs in registry.go).
 //
 // Validation placement tries the execution task's worker first and falls back
 // to the min-gap cross-worker search only when V does not fit there.
@@ -111,6 +111,14 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	txGasLimit := candidate.Tx.Gas()
 	txGasUsed := candidate.Metadata.EffectiveGas(txGasLimit)
 
+	// Conflict floors. priorWriteV, priorCommWriteV and priorReadV hold the
+	// validation start gas V.startGas of the latest prior writer or reader of
+	// each key. V's commit completes at V.startGas+1 (the validationGasPerTx
+	// bump), and a floor of V.startGas+2 puts the dependent task strictly after
+	// that commit in packed (gas, workerID) order, whatever the worker IDs. A
+	// RAW reader's execution then sees the write without reexecuting, and a
+	// WAW/WAR writer's validation passes the executor's Rule 3. (The paper's
+	// Listing 4, in Appendix A, writes commitGas+1 with commitGas = V.startGas.)
 	var execFloor, validateFloor uint64
 	depth := 1 // RAW dependency depth: 1 + max depth of the latest writer of any key read
 	var predGas uint64
@@ -407,6 +415,11 @@ func (p *CrossWorkerTunablePolicy) handleNoFit(
 	return PushResult{CandidateIncluded: false}, nil
 }
 
+// markFullForCandidate runs when a candidate fits nowhere. It marks every queue
+// that cannot host the candidate's worst-case reservation at any position
+// (findGap from gas 0), skipping queues whose maxEnd lies below the
+// candidate's execFloor. Marks persist until the block is flushed, and
+// handleNoFit emits the block once every queue is marked.
 func (p *CrossWorkerTunablePolicy) markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit uint64) {
 	// A queue is "full" when it cannot host the current candidate's worst-case
 	// reservation at any position.

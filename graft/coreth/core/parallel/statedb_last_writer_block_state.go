@@ -76,9 +76,10 @@ func clearValuePtrUpToVersion(ptr *atomic.Pointer[VersionedValue], version Objec
 }
 
 // StateDBLastWriterBlockState keeps canonical in-block changes in a
-// last-writer-wins map and uses StateDB as baseline + final sink.
+// last-writer-wins map and uses StateDB as final sink.
 //
-// Reads check the last-writer-wins map first, then fall back to StateDB.
+// Reads check the last-writer-wins map first, then fall back to the parent
+// state through the per-worker baseline readers (stateReaderCache).
 // ApplyWriteSet merges tx writes with last-writer-wins semantics.
 // Commit materializes the last-writer-wins map into StateDB, then delegates to StateDB.Commit.
 type StateDBLastWriterBlockState struct {
@@ -237,6 +238,10 @@ func (b *StateDBLastWriterBlockState) clearAddressObjectsUpToVersion(addr common
 
 // ========================== Functions for Cache Preload Helpers ============================
 
+// preloadWrittenAccounts installs each written account that the shared reader
+// cache loaded, with the cached original values of its written slots, into the
+// StateDB (PreloadParallelAccount), so the ordered WriteBack does not read
+// those accounts and slots from the trie again.
 func (b *StateDBLastWriterBlockState) preloadWrittenAccounts() error {
 	var load_err error
 	b.objectStates.Range(func(addrRaw, writesRaw any) bool {

@@ -131,7 +131,9 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	if rbloom != header.Bloom {
 		return fmt.Errorf("invalid bloom (remote: %x  local: %x)", header.Bloom, rbloom)
 	}
-	// suyan: disable receipt root validation for parallel execution
+	// Receipt-root validation is disabled for parallel execution (for every
+	// executor, serial included); gas used, the log bloom and the state root
+	// are still checked.
 	// // Tre receipt Trie's root (R = (Tr [[H1, R1], ... [Hn, Rn]]))
 	// receiptSha := types.DeriveSha(receipts, trie.NewStackTrie(nil))
 	// if receiptSha != header.ReceiptHash {

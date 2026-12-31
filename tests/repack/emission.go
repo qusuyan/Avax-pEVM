@@ -8,7 +8,8 @@ import "fmt"
 type EmissionMode int
 
 const (
-	// EmissionMaxAge (the default) places, at each boundary, the deferred
+	// EmissionMaxAge (the zero value, and the default of pack's -emission
+	// flag; repack.sh passes lookahead) places, at each boundary, the deferred
 	// (pending) transactions that have waited lookaheadBatches source blocks:
 	// the pending queue is replayed into the current block, younger entries
 	// included, and the current block is force-sealed only if it declined a
@@ -180,8 +181,12 @@ func (l *lookaheadEmission) finish(b *TxnBatchBuilder) ([]*EmittedBlock, error) 
 // perBatchEmission models a fixed-rate block producer fed by a bounded mempool: it
 // force-emits exactly one block per batch (the discrete time window) and evicts
 // transactions that have waited in pending for more than ttl batches. It is the
-// microbench's steady-state / TTL-drop feeding strategy (see
-// doc/done/batch_clock_ttl_microbench_design.md); the offline rebuild does not use it.
+// microbench's steady-state / TTL-drop feeding strategy; the offline rebuild does
+// not use it. With a finite input and no drops, total gas and the workload's
+// dependency structure are fixed, so a parallel packing only moves the
+// conflict-heavy tail later in the run; evicting expired transactions lets the
+// measured blocks show sustained throughput. The microbench stops after its
+// target block count and never calls finish.
 type perBatchEmission struct {
 	// ttl is the maximum number of batches a transaction may wait in pending
 	// before eviction: a transaction that arrived in batch b is dropped at the

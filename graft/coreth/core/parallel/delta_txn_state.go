@@ -8,6 +8,15 @@ import (
 	"github.com/holiman/uint256"
 )
 
+// DeltaTxnState records AddBalance and SubBalance as balance deltas instead of
+// absolute balances, so a transaction that only credits or debits an account
+// depends on the account's existence (mergeBalanceDelta checks Exist), not on
+// its balance. GetBalance on an account with a pending delta reads the base
+// balance, which enters the read set, and turns the entry into an absolute Set.
+// A debit recorded without a balance read is still validated: every EVM debit
+// (gas purchase, value transfer, SELFDESTRUCT) follows a GetBalance or
+// CanTransfer of the same account in the same transaction. Every parallel
+// configuration the paper reports uses this TxnState (the "-delta" variants).
 type DeltaTxnState struct {
 	*BaseTxnState
 }

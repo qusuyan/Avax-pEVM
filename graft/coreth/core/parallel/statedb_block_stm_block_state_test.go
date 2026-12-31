@@ -264,9 +264,9 @@ func TestBlockSTMFinalizationRejectsRemainingEstimates(t *testing.T) {
 
 func TestBlockSTMRecordAcceptsBalanceWriteDelta(t *testing.T) {
 	// The original BlockSTM milestone panicked on BalanceWriteDelta. With the
-	// delta-aware path (see doc/block_stm_delta_design.md) Record must
-	// accept Delta entries unmodified; a successor read aggregates them
-	// against the baseline.
+	// delta-aware path (see aggregateBalanceBefore) Record must accept Delta
+	// entries unmodified; a successor read aggregates them against the
+	// baseline.
 	addr := common.HexToAddress("0x7777777777777777777777777777777777777777")
 	state := newSeededBlockSTMStateForTest(t, func(statedb *state.StateDB) {
 		statedb.CreateAccount(addr)
@@ -392,7 +392,7 @@ func TestBlockSTMApplyWriteSetPanics(t *testing.T) {
 	_ = state.ApplyWriteSet(0, BlockSTMSnapshotVersion(0), 0, NewTxWriteSet())
 }
 
-// ========== Delta-aware path (doc/block_stm_delta_design.md) ==========
+// ========== Delta-aware path ==========
 
 func TestBlockSTMDeltaAggregatesAgainstBaseline(t *testing.T) {
 	addr := common.HexToAddress("0xd1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1")
@@ -471,8 +471,7 @@ func TestBlockSTMDeltaExactCancellationResolvesAgainstBaseline(t *testing.T) {
 func TestBlockSTMDeltaSetTerminatorResetsAggregator(t *testing.T) {
 	// A Set entry mid-history acts as a terminator: any deltas BELOW the Set
 	// are discarded, and aggregation resumes with the Set's value as the new
-	// base. This mirrors the WriteOp::Set / WriteOp::Inc folding in
-	// parallel-exec.
+	// base.
 	addr := common.HexToAddress("0xd2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2")
 	state := newSeededBlockSTMStateForTest(t, func(statedb *state.StateDB) {
 		statedb.CreateAccount(addr)
@@ -541,7 +540,7 @@ func TestBlockSTMDeltaEstimateBlocksAggregatedRead(t *testing.T) {
 }
 
 func TestBlockSTMDeltaValidationDetectsInsertedPredecessor(t *testing.T) {
-	// Regression test for the documented value-comparison fix: an EARLIER
+	// Regression test for validateBalanceRead's value comparison: an EARLIER
 	// predecessor publishing a new delta below the recorded latest version
 	// changes the aggregated balance but does not change the latest
 	// contributing version. Without value comparison, validation would
@@ -679,9 +678,8 @@ func TestBlockSTMDeltaFinalizationHandlesMixedSetAndDeltaSequence(t *testing.T) 
 
 func TestBlockSTMDeltaSetClearsPriorEstimateDependency(t *testing.T) {
 	// Regression: a Set entry that post-dates an Estimate must wipe the
-	// estimate signal, mirroring parallel-exec's
-	// `estimate_mark = None` reset on Set. Otherwise the executor falsely
-	// blocks on the cleared predecessor.
+	// estimate signal. Otherwise the executor falsely blocks on the cleared
+	// predecessor.
 	addr := common.HexToAddress("0xddd0000000000000000000000000000000000001")
 	state := newSeededBlockSTMStateForTest(t, func(statedb *state.StateDB) {
 		statedb.CreateAccount(addr)

@@ -104,8 +104,8 @@ func summarizeWriteSet(ws *parallel.TxWriteSet) (accts, objs uint32) {
 // path never contends: each worker appends only to its own slice, and the
 // slices are merged once after all workers have exited.
 type taskTracer struct {
-	startNs  func() int64 // returns nanoseconds since block execution start
-	bufs     [][]TaskTrace
+	startNs func() int64 // returns nanoseconds since block execution start
+	bufs    [][]TaskTrace
 }
 
 // newTaskTracerIfEnabled returns nil when tracing is disabled, which callers

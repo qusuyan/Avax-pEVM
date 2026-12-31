@@ -115,10 +115,11 @@ fi
 touch $OUTPUT_DIR/test
 
 # block_subdir generates the output subdirectory name for a given policy, worker
-# count and max-age window. The historical default window (1000) and emission
-# mode (maxage) add no suffix, so existing outputs and reexec_repacked.sh's
-# naming keep working; other values are appended so the variants can be
-# generated side by side into the same output directory.
+# count and max-age window: <policy>-<workers>[-<emission>]-batch-<window>, with
+# no emission suffix for lookahead, so the variants can be generated side by
+# side into the same output directory. (reexec_repacked.sh and
+# reexec_repacked_cw.sh read <policy>-<workers> directories without these
+# suffixes; reexec_repacked_abl.sh builds the same name as here.)
 block_subdir() {
   local policy="$1"
   local workers="$2"

@@ -86,9 +86,9 @@ func (tr *detScheduleTrace) summary(exec *DeterministicBlockSTMExecutor) string 
 }
 
 // Full schedule determinism: repeated runs with different wall-clock delays
-// must reproduce every stream the doc names — publish stamps, incarnation
-// counts, estimate (abort) events, validation task assignment — plus the
-// dependency and fast-forward events, not merely execution assignments.
+// must reproduce every recorded stream — publish stamps, incarnation counts,
+// estimate (abort) events, validation task assignment — plus the dependency
+// and fast-forward events, not merely execution assignments.
 func TestDetBlockSTMExecutorFullScheduleDeterminism(t *testing.T) {
 	capture := func(delayTx int, delay time.Duration) (string, string) {
 		block := detRMWBlock(14)
@@ -409,8 +409,8 @@ func TestDetBlockSTMExecutorDeltaWithAborts(t *testing.T) {
 	}
 }
 
-// State-root equivalence on the plain RMW workload (the doc's step-7
-// equivalence list starts with the root, not hand-picked keys).
+// State-root equivalence on the plain RMW workload (compare the whole state
+// root, not hand-picked keys).
 func TestDetBlockSTMExecutorRMWStateRoot(t *testing.T) {
 	block := detRMWBlock(12)
 	seqRes, seqState := runSequentialReference(t, block, nil)
@@ -424,7 +424,7 @@ func TestDetBlockSTMExecutorRMWStateRoot(t *testing.T) {
 	}
 }
 
-// Constructor guards (design step 5).
+// Constructor guards.
 func TestDetBlockSTMExecutorConstructorGuards(t *testing.T) {
 	block := detRMWBlock(2)
 	statedb := newDetTestStateDB(t, block.seed)

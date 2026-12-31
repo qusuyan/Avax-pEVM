@@ -1027,12 +1027,11 @@ def build_packing_table(
     """Per worker-count, per engine: mean txns, latency stats, aggregate tps,
     speedup over serial.
 
-    NOTE (§5.3 Table 3): two columns from the paper table are intentionally
-    *not* emitted here because the underlying data is not in the CSVs we
-    consume: (1) per-worker utilization, which needs per-block per-worker gas
-    logs, and (2) fee-revenue change, which needs a separate fee-update model
-    applied to the repacked-block gas totals. See the explicit TODO block in
-    main().
+    NOTE: two columns are intentionally *not* emitted here because the
+    underlying data is not in the CSVs we consume: (1) per-worker utilization,
+    which needs per-block per-worker gas logs, and (2) fee-revenue change,
+    which needs a separate fee-update model applied to the repacked-block gas
+    totals. See the comment before the tables in main().
     """
     parallel = all_runs.loc[all_runs["executor"].isin(PACKING_ENGINES)]
     worker_counts = sorted(int(w) for w in parallel["workers"].unique() if w > 0)
@@ -1242,14 +1241,13 @@ def main() -> int:
 
     # --- Tables: packing characterization + resource overhead.
     #
-    # TODO: requires additional instrumentation -- the following §5.3
-    # artifacts are intentionally NOT produced here because the source CSVs
-    # do not carry the required signals:
-    #   * Worker idle fraction (Figure 10) -- needs a per-block per-worker
-    #     gas-consumed series (workerGas) that the runtime does not log to
-    #     the macrobench CSV today.
-    #   * Utilization column of Table 3 -- same per-worker gas requirement
-    #     as the idle-fraction plot.
+    # Not produced here: the following would need additional instrumentation,
+    # because the source CSVs do not carry the required signals:
+    #   * Worker idle fraction -- needs a per-block per-worker gas-consumed
+    #     series (workerGas) that the runtime does not log to the macrobench
+    #     CSV today.
+    #   * A per-worker utilization column -- same per-worker gas requirement
+    #     as the idle fraction.
     #   * Fee-revenue change projection -- needs a separate model plus the
     #     chain's fee-update rule applied to repacked-block gas totals; the
     #     repacked CSVs do not expose per-block fees.

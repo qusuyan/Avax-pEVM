@@ -712,8 +712,8 @@ func TestCrossWorkerIntervalFillsSubFloorGapForNonConflictingCandidate(t *testin
 }
 
 // =====================================================================
-// Interval-packing-specific tests (see
-// `doc/cross_worker_interval_packing_design.md`).
+// Interval-packing-specific tests (see queueEntry, findGap and insertTask in
+// cross_worker_tunable_helpers.go).
 //
 // The policy's per-worker schedule is a sorted list of `[startGas, endGas)`
 // intervals. A candidate's placement runs a gap search instead of appending
@@ -739,9 +739,8 @@ func TestCrossWorkerIntervalSecondConflicterFitsBelowFirstConflicter(t *testing.
 
 	// c reads slot:a (R-vs-W with a only). execFloor = a.V.endGas + 1.
 	// Under the interval policy, worker 0 has [0,80)+[81,82), worker 1
-	// has [0,80)+[81,82). c with tx.Gas()=100 cannot fit at the floor on
-	// worker 0 (gap [82, 1000)) — wait, it can. Let me pick a smaller
-	// budget where the floor lands c on worker 1's pre-floor range.
+	// has [0,80)+[81,82), so c (tx.Gas()=100, 30 gas used) fits at or
+	// above its floor on either worker.
 	c := candidateWithAccess(2, 100, 30, AccessSet{"slot:a": {}}, nil)
 	pushIncluded(t, policy, c, "c-reads-a")
 
@@ -778,29 +777,17 @@ func TestCrossWorkerIntervalSecondConflicterFitsBelowFirstConflicter(t *testing.
 func TestCrossWorkerIntervalVFailureLeavesQueueUntouched(t *testing.T) {
 	policy := newCrossWorkerPolicy(t, 1, 100)
 
-	// Two small non-conflicting txs fill the queue's [0, ~84) range,
-	// leaving the [84, 100) tail with room only for the smaller of
-	// `txGasLimit=15` + `1` (V) or just `15` (E). A subsequent candidate
-	// with `txGasLimit=20` cannot fit its E worst case in the remaining
-	// 16-gas tail (20 > 16), so the candidate is deferred — that is the
-	// E-side failure path. Rollback is not needed in that branch; the
-	// V-failure path requires E to fit somewhere but V not to. Construct
-	// it: a tx whose E.startGas snaps to the tail (size 15 fits 16) but
-	// whose V cannot find any gap above the resulting eEnd+1.
+	// The V-failure path needs E to fit somewhere but V not to. Two
+	// non-conflicting 40-gas txs are not enough: they leave worker 0 with
+	// [0,40), [41,42), [42,82), [83,84) and free gaps [40,41), [82,83),
+	// [84,100), so a candidate with txGasLimit=15 and 10 gas used places E
+	// at [84,94) and V at 95 — V succeeds. (A txGasLimit=20 candidate would
+	// fail on the E side instead: 20 > 16.)
 	pushIncluded(t, policy, candidateWithAccess(0, 40, 40, nil, AccessSet{"slot:a": {}}), "a")
 	pushIncluded(t, policy, candidateWithAccess(1, 40, 40, nil, AccessSet{"slot:b": {}}), "b")
-	// Worker 0 now holds: [0,40), [41,42), [42,82), [83,84). Wait — that's
-	// 4 intervals for 2 txs; let me track. After a: tasks = [{0,40}, {41,42}].
-	// After b: tasks = [{0,40}, {41,42}, {42,82}, {83,84)}].
-	// Free gaps: [40,41), [82,83), [84,100). c with txGasLimit=15 — gap
-	// [84,100) fits (16 wide); E at 84..99 means eEnd=84+gasUsed. If
-	// gasUsed=10, eEnd=94, V floor=95, V needs 1 gas above eEnd in any
-	// gap. The [84,100) gap was taken by E up to 94 (we committed
-	// [84,94)). Remaining [94,100) — V can fit at 95. So V succeeds.
-	//
-	// Construct the V-failure precisely: make the queue's last interval
-	// run all the way to queueGasLimit=100, so E sits in an earlier gap
-	// but eEnd+1 has no gap >= 1 above it.
+	// Instead, make the queue's last interval run all the way to
+	// queueGasLimit=100, so E sits in an earlier gap but eEnd+1 has no gap
+	// above it.
 	policy = newCrossWorkerPolicy(t, 1, 100)
 	pushIncluded(t, policy, candidateWithAccess(0, 95, 95, nil, AccessSet{"slot:a": {}}), "fills-tail")
 	// Queue now holds [0,95) (E) + [96,97) (V). queueGasLimit=100. Gaps:

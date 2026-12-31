@@ -13,8 +13,10 @@ import (
 	"github.com/ava-labs/libevm/core/types"
 )
 
-// blockSTMTxStatus mirrors the four-state machine described in the design doc.
-// Transitions are protected by per-tx mutexes inside BlockSTMScheduler.
+// blockSTMTxStatus mirrors the four transaction statuses of Block-STM
+// (Gelashvili et al., PPoPP '23, Algorithm 4): READY_TO_EXECUTE, EXECUTING,
+// EXECUTED and ABORTING. Transitions are protected by per-tx mutexes inside
+// BlockSTMScheduler.
 type blockSTMTxStatus uint8
 
 const (
@@ -45,10 +47,11 @@ type blockSTMTxEntry struct {
 	dependents  map[int]struct{}
 }
 
-// BlockSTMScheduler implements the (executionIdx, validationIdx) pair plus
-// per-transaction status/incarnation/dependent bookkeeping described in the
-// design doc. The scheduler operates lock-free on the cursor counters and
-// per-tx mutexes for status transitions.
+// BlockSTMScheduler implements Block-STM's scheduler (Gelashvili et al.,
+// PPoPP '23, Algorithms 4 and 5): the execution_idx/validation_idx cursors
+// plus per-transaction status/incarnation/dependent bookkeeping. The
+// scheduler operates lock-free on the cursor counters and per-tx mutexes for
+// status transitions.
 type BlockSTMScheduler struct {
 	executionIdx   atomic.Int64
 	validationIdx  atomic.Int64
@@ -118,10 +121,10 @@ func (s *BlockSTMScheduler) decreaseValidationIdx(target int) {
 	s.decreaseCount.Add(1)
 }
 
-// checkDone uses the same double-read fence that the Rust reference uses to
-// avoid declaring completion mid-decrease: if decreaseCount is unchanged after
-// observing both cursors past the end and zero active tasks, the block is
-// genuinely finished.
+// checkDone uses Block-STM's double-read fence (check_done reads decrease_cnt
+// before and after the other checks) to avoid declaring completion
+// mid-decrease: if decreaseCount is unchanged after observing both cursors
+// past the end and zero active tasks, the block is genuinely finished.
 func (s *BlockSTMScheduler) checkDone() {
 	observed := s.decreaseCount.Load()
 	if s.executionIdx.Load() >= int64(s.txCount) &&
@@ -350,8 +353,7 @@ type blockSTMTxAccessor interface {
 	TakePendingDep() (int, bool)
 }
 
-// BlockSTMExecutor implements the BlockSTM scheduler described in
-// doc/done/block_stm_design.md and doc/block_stm_delta_design.md. The
+// BlockSTMExecutor implements Block-STM (Gelashvili et al., PPoPP '23). The
 // underlying block state aggregates Set/Delta entries so the executor itself
 // is delta-agnostic.
 type BlockSTMExecutor struct {
@@ -379,7 +381,8 @@ func newBlockSTMExecutor(cfg Config, runtimeCfg *Runtime) (*BlockSTMExecutor, er
 	}
 	// Both BaseTxnState and DeltaTxnState are supported; the block state
 	// aggregates Set/Delta entries via mergeBalanceWrites at read and
-	// finalization time (see doc/block_stm_delta_design.md).
+	// finalization time (see aggregateBalanceBefore and
+	// foldBalanceForFinalization).
 	workers := cfg.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)

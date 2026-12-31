@@ -338,8 +338,8 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 				}
 			case TaskKindValidate:
 				// Rule 3 runtime check: wait for predecessors to complete at a
-				// strictly lower packed position. The busy-wait does no tx work,
-				// so its whole duration counts as spin-wait.
+				// packed position no later than this task's. The busy-wait does
+				// no tx work, so its whole duration counts as spin-wait.
 				spinStart := time.Now()
 				err := e.waitForValidationPredecessors(ctx, workerID, task, liveGas, &stop)
 				spinNanos += int64(time.Since(spinStart))

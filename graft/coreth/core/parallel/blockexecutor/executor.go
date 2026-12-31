@@ -45,10 +45,11 @@ type RunResult struct {
 	TotalWorkerRunTime time.Duration
 	// TotalSpinWaitTime is the summed time workers spent in scheduler wait
 	// loops (the runtime.Gosched() busy-wait that blocks a worker until it is
-	// eligible to take the next task). Only populated by the deterministic and
-	// deterministic-prebuilt executors; zero elsewhere. By construction
-	// TotalSpinWaitTime <= TotalWorkerRunTime, so TotalWorkerRunTime -
-	// TotalSpinWaitTime is the time workers spent doing useful work.
+	// eligible to take the next task). Only populated by the deterministic,
+	// deterministic-prebuilt and deterministic-block-stm executors; zero
+	// elsewhere. By construction TotalSpinWaitTime <= TotalWorkerRunTime, so
+	// TotalWorkerRunTime - TotalSpinWaitTime is the time workers spent doing
+	// useful work.
 	TotalSpinWaitTime time.Duration
 	// TaskTraces holds one entry per task attempt when per-task tracing is
 	// enabled via CORETH_PARALLEL_TASK_TRACE_FILE (see task_trace.go); nil
@@ -124,17 +125,11 @@ func NewDeterministicExecutorFactory(cfg Config, b Builder) (Executor, error) {
 // with the shared (block-wide) gas admission used by the OCC and sequential
 // executors. It is intended as a measurement counterpart to `deterministic`
 // so the overhead of per-worker gas admission can be attributed independently
-// from the scheduler/MVCC bookkeeping. See
-// doc/done/deterministic_shared_gas_design.md.
+// from the scheduler/MVCC bookkeeping.
 //
-// Measurement-mode budget: the shared admission is seeded with 2x the block
-// gas limit. The deterministic scheduler may re-execute a transaction during
-// validation, and each re-execution burns gas on the worker EVM that
-// ultimately draws against the same shared pool. In the worst case every tx
-// re-executes once, so doubling the pool ensures the admission never
-// short-circuits a re-execution and we measure scheduler/MVCC overhead, not
-// gas-limit artifacts. The per-worker variant doesn't need this because each
-// worker has its own budget.
+// The shared admission is seeded with 2x the block gas limit. commitTx charges
+// it once per transaction, with the gas the transaction used; reexecutions do
+// not draw from it.
 const deterministicSharedGasBudgetMultiplier = 2
 
 func NewDeterministicSharedGasExecutorFactory(cfg Config, b Builder) (Executor, error) {
@@ -152,11 +147,10 @@ func NewDeterministicSharedGasExecutorFactory(cfg Config, b Builder) (Executor, 
 }
 
 // NewDeterministicPrebuiltExecutorFactory builds the prebuilt-schedule
-// deterministic executor described in
-// doc/prebuilt_schedule_deterministic_executor_design.md. It consumes the
-// schedule previously installed via SetCurrentSchedule, partitioning into
-// per-worker queues. A nil or missing schedule is reported as a parse-time
-// ScheduleInvalidError.
+// deterministic executor, Rota-Prebuilt (see PrebuiltScheduleExecutor). It
+// consumes the schedule previously installed via SetCurrentSchedule,
+// partitioning into per-worker queues. A nil or missing schedule is reported
+// as a parse-time ScheduleInvalidError.
 func NewDeterministicPrebuiltExecutorFactory(cfg Config, b Builder) (Executor, error) {
 	r, err := b.NewMVCCRuntime()
 	if err != nil {
@@ -172,10 +166,10 @@ func NewDeterministicPrebuiltExecutorFactory(cfg Config, b Builder) (Executor, e
 	return newPrebuiltScheduleExecutor(cfg, r, schedule)
 }
 
-// NewBlockSTMExecutorFactory builds the BlockSTM executor described in
-// doc/done/block_stm_design.md. It accepts both txn states. With the delta txn
+// NewBlockSTMExecutorFactory builds the BlockSTM executor (Block-STM,
+// Gelashvili et al., PPoPP '23). It accepts both txn states. With the delta txn
 // state, its block state aggregates balance deltas through the per-key history
-// (doc/done/block_stm_delta_design.md); that configuration
+// (see StateDBBlockSTMBlockState and validateBalanceRead); that configuration
 // (parallel-block-stm-delta) is the paper's RapidLane baseline.
 func NewBlockSTMExecutorFactory(cfg Config, b Builder) (Executor, error) {
 	r, err := b.NewBlockSTMRuntime()

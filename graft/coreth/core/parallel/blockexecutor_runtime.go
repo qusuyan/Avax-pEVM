@@ -63,7 +63,7 @@ func (b DefaultRuntimeBuilder) NewMVCCRuntime() (*Runtime, error) {
 // NewBlockSTMRuntime builds a Runtime backed by StateDBBlockSTMBlockState.
 // Honors the caller's TxnStateFactory: the BlockSTM block state aggregates
 // Set/Delta entries via mergeBalanceWrites and validates them with both
-// version and value comparison (see doc/block_stm_delta_design.md), so both
+// version and value comparison (see validateBalanceRead), so both
 // NewParallelBaseTxnState and NewParallelDeltaTxnState are valid choices.
 func (b DefaultRuntimeBuilder) NewBlockSTMRuntime() (*Runtime, error) {
 	blockState := NewStateDBBlockSTMBlockState(b.StateDB, b.txHashes(), b.normalizeWorkerCount())

@@ -13,8 +13,7 @@ import (
 // calls it once per pass. Every call must yield fresh *types.Transaction
 // objects (a fresh decode, not a replayed slice of pointers): the builder's
 // double-offer check keys on object identity, and a second pass can begin
-// inside the fill in which the first pass's last filler was declined. See
-// doc/done/filler_generation_design.md.
+// inside the fill in which the first pass's last filler was declined.
 type BlockRangeReader func() (<-chan DecodedBlockResult, error)
 
 // FillerControl selects what the ReplicaFillerSource's parameter p limits.
@@ -87,8 +86,15 @@ type FillerSourceStats struct {
 // transactions in the packer's own input block range, walked as a forward
 // cursor under one of two controls (FillerControl) on the parameter p. It
 // never re-offers: a declined filler is dropped, as is one the draw skipped.
-// Design and rationale, including why per-sender order is deliberately not
-// kept for replicas, are in doc/done/filler_generation_design.md.
+//
+// The cursor does not track the stream. Once fill demand exceeds p, the early
+// forced blocks get the supply and later ones none (Exhausted and
+// ExhaustedAtSourceHeight in FillerSourceStats record whether and where it ran
+// out). A replica can also run before its original: it executes against
+// earlier state, may revert but still uses gas, and can change the original's
+// outcome. Per-sender order is not kept: a replica reuses its original's
+// sender and already-spent nonce, so it executes only under the repack
+// account-check bypass (repackflags.SkipRepackAccountChecks).
 //
 // Next returns false when the source is exhausted for good, when it was
 // stopped by an error, or (count control only) to end a fill that a whole

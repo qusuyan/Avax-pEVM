@@ -29,7 +29,11 @@ var tunableConfigs = map[string]CrossWorkerTunableConfig{
 	// singletons: placement prefers already-opened lanes (earliest feasible
 	// start) and opens the next empty lane only on a no-fit. It warm-starts the
 	// lazy opening with ceil(3W/4) lanes already open, reserving the remaining
-	// quarter for large singletons — at W=2 all lanes are open (no reserve). See
-	// tests/repack/doc/premature_seal_investigation.md.
+	// quarter for large singletons — at W=2 all lanes are open (no reserve).
+	// Fully lazy opening (LazyOpenWarmFrac 0) rarely seals a block; floors
+	// reset only at a seal, so RAW chains grow to the lane limit and pending
+	// transactions pile up. Pre-opening most lanes lets blocks fill and seal,
+	// while the reserved quarter still takes transactions with large gas
+	// limits. The fraction 0.75 was chosen empirically.
 	"cw_lazyopen75": {PolicyName: "cw_lazyopen75", LazyOpenWarmFrac: 0.75},
 }

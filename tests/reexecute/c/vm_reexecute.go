@@ -117,8 +117,7 @@ var (
 		// Deterministic executor with the block-wide shared gas admission used
 		// by the OCC executors. Same scheduler and MVCC bookkeeping as
 		// "deterministic", swapped admission only. Intended for measuring
-		// the overhead contributed by per-worker gas admission. See
-		// doc/done/deterministic_shared_gas_design.md.
+		// the overhead contributed by per-worker gas admission.
 		"parallel-deterministic-shared-gas-base": `{
 			"parallel-execution-type": "deterministic-shared-gas",
 			"parallel-txn-state-type": "base"
@@ -130,15 +129,16 @@ var (
 		// Prebuilt-schedule deterministic executor. Requires that each block in
 		// the replay range have its schedule stored at
 		// reexecute.ScheduleKey(height) in the source LevelDB (produced by the
-		// per-worker packing policy, cw_lazyopen75). See
-		// doc/done/reexecute_with_prebuilt_schedule_design.md.
+		// per-worker packing policy, cw_lazyopen75; see
+		// tests/reexecute/schedule.go).
 		"parallel-deterministic-prebuilt-delta": `{
 			"parallel-execution-type": "deterministic-prebuilt",
 			"parallel-txn-state-type": "delta"
 		}`,
 		// BlockSTM accepts both Base and Delta txn states. The delta variant
-		// aggregates BalanceWriteDelta entries through the per-key history;
-		// see doc/block_stm_delta_design.md.
+		// aggregates BalanceWriteDelta entries through the per-key history
+		// (see StateDBBlockSTMBlockState) and is the paper's RapidLane
+		// baseline.
 		"parallel-block-stm-base": `{
 			"parallel-execution-type": "block-stm",
 			"parallel-txn-state-type": "base"
@@ -152,8 +152,8 @@ var (
 		// gas admission with monotone budgets that keep every attempt and
 		// skip-ahead jump charged, gas+txIndex-filtered append-only store).
 		// Replays any block like "block-stm"; determinism does not depend on
-		// block packing. Accepts both txn states. See
-		// doc/done/deterministic_block_stm_design.md.
+		// block packing. Accepts both txn states. This is Rota-BlockSTM (see
+		// DeterministicBlockSTMExecutor).
 		"parallel-deterministic-block-stm-base": `{
 			"parallel-execution-type": "deterministic-block-stm",
 			"parallel-txn-state-type": "base"
@@ -562,8 +562,8 @@ func (e *vmExecutor) executeSequence(ctx context.Context, blkChan <-chan reexecu
 		// configured with a non-prebuilt executor the factory never calls
 		// takeCurrentSchedule, so installing here is a no-op. When the VM
 		// is configured as prebuilt and ScheduleBytes is nil, the factory
-		// errors out — see Missing Schedule Handling in
-		// doc/reexecute_with_prebuilt_schedule_design.md.
+		// errors out: takeCurrentSchedule returns a parse-time
+		// ScheduleInvalidError.
 		if blkResult.ScheduleBytes != nil {
 			schedule, err := reexecute.DecodeSchedule(blkResult.ScheduleBytes)
 			if err != nil {

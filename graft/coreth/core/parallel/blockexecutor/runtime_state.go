@@ -32,8 +32,9 @@ type txExecutionData struct {
 	// params.CallStipend = 2300 of "free" gas to the child's local pool that
 	// the parent never pays for, but which still flows through the worker
 	// EVM's TopLevelGasConsumed counter via the child's UseGas. Tracked so
-	// commitTx can refund the inflation into perWorkerGasAdmission once
-	// the receipt has been built.
+	// the inflation can be refunded to the gas admission
+	// (refundStipendInflation): by commitTx once the receipt has been built,
+	// or by the deterministic executors right after each execution attempt.
 	stipendCount uint64
 }
 
@@ -180,7 +181,10 @@ type executorCore struct {
 	txStatePool     sync.Pool
 	initialGasLimit uint64
 	gasAdmission    gasAdmission
-	cumulativeGas   atomic.Uint64
+	// cumulativeGas is the running sum behind each receipt's
+	// CumulativeGasUsed. It is correct only because every caller of commitTx
+	// or commitTxWithFitCheck commits transactions in transaction order.
+	cumulativeGas atomic.Uint64
 }
 
 func newExecutorCore(runtimeCfg *Runtime, workerCount int, gasAdmission gasAdmission) (*executorCore, error) {
@@ -367,6 +371,14 @@ func (c *executorCore) commitTxWithFitCheck(txIndex int, data *txExecutionData, 
 			return nil, err
 		}
 	}
+	// The +1 bump comes only after CommitTxn has published the whole write
+	// set. Until then the committing worker's gas clock stays at the commit
+	// version's gas time, so the least-gas gate (or Rota-Prebuilt's Rule 2)
+	// keeps any worker whose snapshot would include this commit from
+	// starting. Bumping during publication would expose a partial write set
+	// and make reexecution depend on timing, so any commit gas
+	// (EstimateCommitGas) is charged before the commit version is derived.
+	// The bump also moves this worker's next snapshot past its own commit.
 	c.AddTopLevelGas(commitWorkerID, 1)
 	return &TxResult{Receipt: receipt}, nil
 }

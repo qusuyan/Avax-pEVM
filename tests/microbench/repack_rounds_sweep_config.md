@@ -1,8 +1,9 @@
-# repack_rounds_sweep.csv — experiment configuration
+# Microbenchmark sweep (paper §6.1) — experiment configuration
 
 Source: `BenchmarkRepackEndToEndMicrobench` in `tests/microbench/repack_e2e_test.go`
 — the single benchmark, which packs each sequence once and replays it under every
-executor (see the regex below to narrow). Data file: `repack_rounds_sweep.csv`.
+executor (see the regex below to narrow). Data file: `repack_zipf_sweep.csv`
+(see Pipeline).
 
 ## Fixed workload
 | parameter | value | notes |
@@ -18,16 +19,18 @@ executor (see the regex below to narrow). Data file: `repack_rounds_sweep.csv`.
 ## Feeder (steady-state TTL-drop) knobs
 | parameter | value | notes |
 |---|---|---|
-| TargetBlocks | 20 | measured blocks per run |
+| TargetBlocks | 5 | measured blocks per run (`REPACK_TARGET_BLOCKS` overrides) |
 | TTL | 3 | pending lifetime in batches |
-| BatchSize | default = `MempoolScale` × `perWorkerTxns` (`MempoolScale` default 8) | overload; `perWorkerTxns` = per-worker gasLimit / `repackTxGasLimit(rhw, 0, 1)` — the *smallest possible* tx: **no state access (0 keys)**, i.e. intrinsic + calldata/dispatch framing only (operation- and round-independent). Using the true floor (not a mean-key tx) makes `perWorkerTxns` an upper bound on txns per lane, so real txns (mean 20 keys, 50 rounds) being ~10–20× heavier means the pool holds far more candidates than a block can fit. Worker-count-independent; `MempoolScale` (or the `REPACK_OVERLOAD` env) sets the factor. |
+| BatchSize | default = `MempoolScale` × `perWorkerTxns` (`MempoolScale` default 12, `defaultMempoolScale`) | overload; `perWorkerTxns` = per-worker gasLimit / `repackTxGasLimit(rhw, 0, 1)` — the *smallest possible* tx: **no state access (0 keys)**, i.e. intrinsic + calldata/dispatch framing only (operation- and round-independent). Using the true floor (not a mean-key tx) makes `perWorkerTxns` an upper bound on txns per lane, so real txns (mean 20 keys, 50 rounds) being ~10–20× heavier means the pool holds far more candidates than a block can fit. Worker-count-independent; `MempoolScale` (or the `REPACK_OVERLOAD` env) sets the factor. |
 
 ## Swept axes
 - **zipf** ∈ {0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0} — contract-selection skew (= conflict rate, given NumKeys=1).
 - **packing × executor** — sweep through packing first so we don't pack txns multiple times for evaluation:
-  - seqfill × {serial, sequential-validate, block-stm, deterministic}
+  - seqfill × {serial, sequential-validate, block-stm}
   - cwlazyopen (`cw_lazyopen75`) × {deterministic, deterministic-prebuilt, deterministic-block-stm}
-- **workers** ∈ {1, 2, 4, 6, 8} — number of workers for different parallel executor types 
+- **workers** ∈ {1, 2, 4, 6, 8, 10, 12, 14, 16} (`repackWorkerCounts`) — number of workers for the parallel executors; serial runs once per (zipf, packing), on the single-lane (w1) packing.
+- Only cells with workers ∈ {8, 16} or zipf ∈ {0, 1, 1.5} run (a filter in the benchmark loop), so serial runs only at zipf ∈ {0, 1, 1.5}.
+- `REPACK_ZIPF`, `REPACK_PACKINGS`, `REPACK_WORKERS` and `REPACK_SEED` narrow the sweep or fix the seed; `REPACK_KEYS_PER_TX`, `REPACK_HASH_ROUNDS` and `REPACK_OPERATION` change the workload.
 
 ## Columns
 
@@ -75,6 +78,6 @@ row per cell). Grouped by what coreth reports:
 - Filter regex (full sweep): `BenchmarkRepackEndToEndMicrobench/`. Narrow by appending `zipf_1.00/`, a packing (`seqfill`/`cwlazyopen`), an executor, or `/w8$`.
 
 ## Pipeline
-1. Run: `go test ./tests/microbench/ -run '^$' -bench BenchmarkRepackEndToEndMicrobench/ -benchtime 1x -timeout 21600s > repack_zipf_sweep.raw.txt`
+1. Run: `go test ./tests/microbench/ -run '^$' -bench BenchmarkRepackEndToEndMicrobench/ -benchtime 1x -timeout 21600s > repack_zipf_sweep.raw.txt` (`tests/microbench/run_repack_e2e_microbench.sh` wraps the same `go test -bench` call but passes no `-timeout`, so Go's 10-minute default applies)
 2. CSV: `python3 tests/microbench/parse_repack_sweep.py repack_zipf_sweep.raw.txt repack_zipf_sweep.csv`
 3. Plots: `python3 scripts/analysis/repack_sweep_analysis.py` → one plot per sweep × comparison set × metric (one comparison set; hardware-metric plots auto-skip until the CSV carries the `cpu*`/`disk*` columns). Add `--dry-run` to print the series without matplotlib.

@@ -7,9 +7,10 @@ import (
 	"sync/atomic"
 )
 
-// The deterministic BlockSTM scheduler (doc/done/deterministic_block_stm_design.md)
-// materializes BlockSTM's task machinery as gas-stamped state read through a
-// cutoff. Every piece of state a claim consults is either:
+// The deterministic BlockSTM scheduler of Rota-BlockSTM (paper §5.5,
+// Instantiating OCC and BlockSTM) materializes BlockSTM's task machinery as
+// gas-stamped state read through a cutoff. Every piece of state a claim
+// consults is either:
 //
 //   - CLAIM-SIDE: mutated only while holding claimMu during a claim. Claims
 //     are serialized by the least-gas gate, so this state needs no stamps —
@@ -80,8 +81,7 @@ type detTxEntry struct {
 	// append-only, guarded by mu. It is what makes the dependency wake stamp
 	// reconstructible at any later wall time: the publish a blocked reader
 	// waits for is the first log entry at or above the reader's cutoff, even
-	// if the blocker has since aborted again (the aborts-again race from the
-	// design review).
+	// if the blocker has since aborted again.
 	publishLog []uint64
 	// dependents maps a blocked transaction to the gas at which its blocked
 	// attempt ended (registeredAtGas). Guarded by mu.
@@ -244,7 +244,6 @@ func (s *detIntSet) remove(v int) {
 
 func (s *detIntSet) empty() bool { return len(s.items) == 0 }
 
-
 type detClaimKind uint8
 
 const (
@@ -256,7 +255,8 @@ const (
 	detClaimValidate
 	// detClaimAdmissionFail: the next execution candidate's gas limit
 	// exceeds the claiming worker's remaining budget — a deterministic
-	// invalid-block error (design doc, Gas Admission case 2).
+	// invalid-block error. Worker-budget exhaustion invalidates the block; a
+	// transaction exhausting its own gas limit is a normal failed receipt.
 	detClaimAdmissionFail
 )
 
@@ -565,8 +565,8 @@ func (s *detBlockSTMScheduler) minPendingStamp() (uint64, bool) {
 // unabsorbed rewinds (the caller established that via minPendingStamp), and
 // every transaction's LIVE status is Executed — summarized by executedCount
 // instead of an O(n) slot scan. The live counter read is the one
-// deliberately unfiltered read in the design; it is only meaningful once the
-// executor has additionally established that every other worker is idle.
+// deliberately unfiltered read in this scheduler; it is only meaningful once
+// the executor has additionally established that every other worker is idle.
 func (s *detBlockSTMScheduler) drainedLocked() bool {
 	if s.execBase < s.txCount || s.valBase < s.txCount || !s.execPending.empty() || !s.valPending.empty() {
 		return false
@@ -620,7 +620,7 @@ func (s *detBlockSTMScheduler) finishExecutionPublish(txIndex int, incarnation u
 // Whether the publish has already wall-happened (self-wake through the
 // publish log) or not (registration; the blocker's publish path emits the
 // wake) yields the same stamp, so the schedule cannot fork on the race. See
-// the design doc's Dependencies section.
+// the paper's Appendix B ("BlockSTM in Rota-BlockSTM").
 func (s *detBlockSTMScheduler) blockOnDependency(txIndex int, blocker int, attemptCutoff uint64, endGas uint64) {
 	if blocker >= txIndex {
 		panic(fmt.Sprintf("det-block-stm: dependency cycle between tx %d and %d", txIndex, blocker))

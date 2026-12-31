@@ -7,7 +7,7 @@ import (
 )
 
 // ExecutorTypeDeterministicBlockSTM selects the deterministic BlockSTM
-// executor (doc/done/deterministic_block_stm_design.md).
+// executor, Rota-BlockSTM (see DeterministicBlockSTMExecutor).
 const ExecutorTypeDeterministicBlockSTM = "deterministic-block-stm"
 
 // deterministicBlockSTMRuntimeBuilder is the extension interface through

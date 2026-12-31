@@ -310,6 +310,10 @@ func (b *StateDBMVCCBlockState) loadAccount(addr common.Address) *mvccAccountObj
 
 // ========================== Functions for Cache Preload Helpers ============================
 
+// preloadWrittenAccounts installs each written account that the shared reader
+// cache loaded, with the cached original values of its written slots, into the
+// StateDB (PreloadParallelAccount), so the ordered WriteBack does not read
+// those accounts and slots from the trie again.
 func (b *StateDBMVCCBlockState) preloadWrittenAccounts() error {
 	var loadErr error
 	b.objectStates.Range(func(addrRaw, writesRaw any) bool {

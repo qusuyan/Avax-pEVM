@@ -277,6 +277,16 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 	if err != nil {
 		return nil, err
 	}
+	// The gas pool is the worker's remaining budget sampled before this
+	// attempt charges anything, so, as in the EVM's block-level check, a
+	// transaction fits when its declared gas limit does not exceed the
+	// remaining budget. The attempt then advances the worker's gas by at
+	// most that limit (plus any stipend inflation, which is refunded to the
+	// budget), so it does not overrun the budget.
+	remainingGas, err := c.remainingGas(workerID)
+	if err != nil {
+		return nil, err
+	}
 	// Pre-charge the minimum intrinsic gas so the per-tx scheduler delta
 	// matches the receipt's gasUsed; the remaining (gas - TxGas) is added
 	// in state_transition.go once the full intrinsic cost is known.
@@ -284,11 +294,6 @@ func (c *executorCore) executeTx(ctx context.Context, workerID int, txIndex int,
 	tx := c.txs[txIndex]
 	txState := c.acquireTxnState()
 	txState.Reset(c.runtime.BlockState, tx.Hash(), txIndex, workerID, snapshotVersion)
-	remainingGas, err := c.remainingGas(workerID)
-	if err != nil {
-		c.releaseTxnState(txState)
-		return nil, err
-	}
 	preStipendCount := evm.ValueTransferCallStipendCount()
 	exec, err := c.runtime.ExecuteTx(ctx, workerID, txIndex, parsed, txState, evm, remainingGas)
 	if err != nil {

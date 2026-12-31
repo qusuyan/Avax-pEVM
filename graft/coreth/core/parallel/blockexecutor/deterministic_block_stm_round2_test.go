@@ -222,7 +222,10 @@ func TestDetBlockSTMExecutorSpeculativeErrRetries(t *testing.T) {
 
 // A pool-starved attempt (ExecuteTx's gas pool, built from the per-worker
 // remaining budget, cannot cover the tx) must surface as the deterministic
-// worker-budget error and must never be Recorded (rev-5 backstop).
+// worker-budget error and must never be Recorded. The claim check makes this
+// unreachable with the real EVM, which needs exactly the declared gas limit
+// from the pool, so the test asks for more than the declared limit to reach
+// the backstop.
 func TestDetBlockSTMExecutorPoolStarvationBackstop(t *testing.T) {
 	// The production runtime raises coreth's own sentinel — a DISTINCT
 	// errors.New from libevm's, with identical text, returned unwrapped by
@@ -243,7 +246,7 @@ func TestDetBlockSTMExecutorPoolStarvationBackstop(t *testing.T) {
 			block.applyWithRemaining = func(txIndex, attempt int, txState parallel.TxnState, remainingGas uint64) (uint64, error, bool) {
 				need := uint64(25_000)
 				if txIndex == 1 {
-					need = 28_500 // above tx1's pool of 70_000 - 42_001
+					need = 55_000 // above tx1's pool of 70_000 - 21_002
 				}
 				if remainingGas < need {
 					return 0, starveFn(remainingGas, need), false

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
+	ethcore "github.com/ava-labs/libevm/core"
 	"github.com/ava-labs/libevm/core/types"
 	"github.com/ava-labs/libevm/core/vm"
 	ethparams "github.com/ava-labs/libevm/params"
@@ -124,10 +125,10 @@ func TestPerWorkerGasAdmissionIsolatesWorkers(t *testing.T) {
 
 func TestPerWorkerGasAdmissionExecuteUsesWorkerSpecificRemainingGas(t *testing.T) {
 	// Verify that ExecuteTx observes the worker-specific remainingGas argument,
-	// derived from limit - evm.TopLevelGasConsumed(workerID). The pre-charge in
-	// executeTx (ethparams.TxGas) is reflected in every sample, and any
-	// additional EVM-side consumption between calls shows up in the next
-	// sample for the same worker only.
+	// derived from limit - evm.TopLevelGasConsumed(workerID). executeTx samples
+	// it before its own TxGas pre-charge, so the pre-charge of an attempt is
+	// reflected only in later samples, and any additional EVM-side
+	// consumption shows up in the next sample for the same worker only.
 	recorder := newRuntimeRecorder(map[int]bool{})
 	runtimeCfg := newTestRuntime(2, recorder)
 	const blockLimit = uint64(1_000_000)
@@ -164,7 +165,7 @@ func TestPerWorkerGasAdmissionExecuteUsesWorkerSpecificRemainingGas(t *testing.T
 	}
 	core.releaseExecutionData(tx1)
 
-	wantFirstSample := blockLimit - ethparams.TxGas
+	wantFirstSample := blockLimit
 	if got := remainingByWorker[0]; len(got) != 1 || got[0] != wantFirstSample {
 		t.Fatalf("unexpected worker 0 remaining gas samples: got %v want [%d]", got, wantFirstSample)
 	}
@@ -177,10 +178,10 @@ func TestPerWorkerGasAdmissionExecuteUsesWorkerSpecificRemainingGas(t *testing.T
 		t.Fatalf("tx0 second execute failed: %v", err)
 	}
 	core.releaseExecutionData(tx0b)
-	// Worker 0's second pass should see the post-tx0 EVM gas (an additional
-	// TxGas pre-charge plus the 100 burned during the prior ExecuteTx)
+	// Worker 0's second pass should see the post-tx0 EVM gas (the first
+	// attempt's TxGas pre-charge plus the 100 burned during its ExecuteTx)
 	// subtracted; worker 1 must remain unaffected.
-	wantSecondSampleW0 := blockLimit - 2*ethparams.TxGas - 100
+	wantSecondSampleW0 := blockLimit - ethparams.TxGas - 100
 	if got := remainingByWorker[0]; len(got) != 2 || got[1] != wantSecondSampleW0 {
 		t.Fatalf("unexpected worker 0 remaining gas after own consumption: got %v want second sample %d", got, wantSecondSampleW0)
 	}
@@ -282,9 +283,9 @@ func TestPerWorkerGasAdmissionExhaustionDoesNotMutateOtherWorkers(t *testing.T) 
 		if parsed.(int) != txIndex {
 			return nil, fmt.Errorf("parsed tx mismatch")
 		}
-		// Worker 0 consumes all but a tiny sliver of the per-worker budget so
-		// the remaining < txGasLimit check fires at commit time. Worker 1's
-		// EVM is left untouched.
+		// With executeTx's TxGas pre-charge, worker 0 consumes all but 1 gas
+		// of its per-worker budget, so the remaining < txGasLimit check fires
+		// at commit time. Worker 1's EVM is left untouched.
 		if txIndex == 0 {
 			bumpTopLevelGasConsumed(evm, blockLimit-ethparams.TxGas-1)
 		}
@@ -314,6 +315,158 @@ func TestPerWorkerGasAdmissionExhaustionDoesNotMutateOtherWorkers(t *testing.T) 
 	}
 	if remaining1 != blockLimit {
 		t.Fatalf("worker 1 remaining gas changed on other worker failure: got %d want %d", remaining1, blockLimit)
+	}
+}
+
+// exactFitProbe stands in for the EVM's block-level check and gas
+// accounting. Like buyGas, its ExecuteTx fails a transaction whose declared
+// gas limit exceeds the gas pool it is given (remainingGas). Otherwise the
+// transaction uses its whole gas limit: executeTx has pre-charged TxGas, and
+// ExecuteTx charges the rest. Per transaction, it records the execution
+// attempts, the gas pool, and the worker's gas when the attempt ends.
+type exactFitProbe struct {
+	mu     sync.Mutex
+	calls  map[int]int
+	pool   map[int]uint64
+	endGas map[int]uint64
+}
+
+func newExactFitProbe() *exactFitProbe {
+	return &exactFitProbe{
+		calls:  make(map[int]int),
+		pool:   make(map[int]uint64),
+		endGas: make(map[int]uint64),
+	}
+}
+
+func (p *exactFitProbe) executeTx(txs types.Transactions) func(context.Context, int, int, any, parallel.TxnState, *vm.EVM, uint64) (*ExecutionResult, error) {
+	return func(_ context.Context, _ int, txIndex int, _ any, _ parallel.TxnState, evm *vm.EVM, remainingGas uint64) (*ExecutionResult, error) {
+		gasLimit := txs[txIndex].Gas()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.calls[txIndex]++
+		p.pool[txIndex] = remainingGas
+		if gasLimit > remainingGas {
+			return &ExecutionResult{Err: ethcore.ErrGasLimitReached}, nil
+		}
+		bumpTopLevelGasConsumed(evm, gasLimit-ethparams.TxGas)
+		p.endGas[txIndex] = evm.TopLevelGasConsumed()
+		return &ExecutionResult{GasUsed: gasLimit}, nil
+	}
+}
+
+func exactFitTxs(gas0, gas1 uint64) types.Transactions {
+	return types.Transactions{
+		types.NewTx(&types.LegacyTx{Nonce: 0, Gas: gas0}),
+		types.NewTx(&types.LegacyTx{Nonce: 1, Gas: gas1}),
+	}
+}
+
+func runExactFitRotaOCC(t *testing.T, txs types.Transactions, blockLimit uint64, probe *exactFitProbe) (RunResult, error) {
+	t.Helper()
+	runtimeCfg := newTestRuntime(len(txs), newRuntimeRecorder(nil))
+	runtimeCfg.Txs = txs
+	runtimeCfg.BlockGasLimit = blockLimit
+	runtimeCfg.ExecuteTx = probe.executeTx(txs)
+	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	return ex.Run(context.Background())
+}
+
+func runExactFitRotaBlockSTM(t *testing.T, txs types.Transactions, blockLimit uint64, probe *exactFitProbe) (RunResult, error) {
+	t.Helper()
+	block := &detTestBlock{txCount: len(txs), blockGasLimit: blockLimit}
+	statedb := newDetTestStateDB(t, nil)
+	blockState := parallel.NewStateDBDeterministicBlockSTMBlockState(statedb, block.txHashes(txs), 1)
+	rt := block.newRuntime(t, blockState, statedb, nil)
+	rt.Txs = txs
+	rt.ExecuteTx = probe.executeTx(txs)
+	ex, err := newDeterministicBlockSTMExecutor(Config{Workers: 1}, rt)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	return ex.Run(context.Background())
+}
+
+func runExactFitRotaPrebuilt(t *testing.T, txs types.Transactions, blockLimit uint64, probe *exactFitProbe) (RunResult, error) {
+	t.Helper()
+	runtimeCfg := newTestRuntime(len(txs), newRuntimeRecorder(nil))
+	runtimeCfg.Txs = txs
+	runtimeCfg.BlockGasLimit = blockLimit
+	runtimeCfg.ExecuteTx = probe.executeTx(txs)
+	// Every task starts at the worker's gas: E(0) at 0, V(0) where E(0)
+	// ends, E(1) after V(0)'s +1 commit bump, and V(1) where E(1) ends.
+	gas0, gas1 := txs[0].Gas(), txs[1].Gas()
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: gas0, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: gas0 + 1, WorkerID: 0}, Validate: TaskSlot{Gas: gas0 + 1 + gas1, WorkerID: 0}},
+	}}
+	ex, err := newPrebuiltScheduleExecutor(Config{Workers: 1}, runtimeCfg, sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	return ex.Run(context.Background())
+}
+
+// TestPerWorkerAdmissionExactFit pins the fit rule under per-worker budgets.
+// As in the EVM's block-level check, a transaction whose declared gas limit
+// equals its worker's remaining budget is admitted and executes, filling the
+// budget exactly, and one whose limit is 1 gas more is rejected. Both
+// transactions run on the only worker, and tx 0 uses its whole gas limit, so
+// the budget left for tx 1 is the block limit less tx 0's gas and the +1
+// bookkeeping bumps the executor charges in between.
+func TestPerWorkerAdmissionExactFit(t *testing.T) {
+	const (
+		blockLimit = uint64(100_000)
+		tx0Gas     = uint64(30_000)
+	)
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, types.Transactions, uint64, *exactFitProbe) (RunResult, error)
+		// budget is the worker's remaining budget when tx 1 is admitted.
+		budget uint64
+		// checkedBeforeExecution is set for the executors that check fit
+		// before a worker executes a transaction; Rota-Prebuilt relies on
+		// the EVM's check against the gas pool.
+		checkedBeforeExecution bool
+	}{
+		// The +1 commit bump of tx 0.
+		{name: "rota-occ", run: runExactFitRotaOCC, budget: blockLimit - tx0Gas - 1, checkedBeforeExecution: true},
+		// The +1 bumps that end the execution and the validation of tx 0.
+		{name: "rota-block-stm", run: runExactFitRotaBlockSTM, budget: blockLimit - tx0Gas - 2, checkedBeforeExecution: true},
+		// The +1 commit bump of tx 0.
+		{name: "rota-prebuilt", run: runExactFitRotaPrebuilt, budget: blockLimit - tx0Gas - 1},
+	} {
+		t.Run(tc.name+"/exact", func(t *testing.T) {
+			probe := newExactFitProbe()
+			res, err := tc.run(t, exactFitTxs(tx0Gas, tc.budget), blockLimit, probe)
+			if err != nil {
+				t.Fatalf("a transaction whose gas limit equals the remaining budget must be admitted and execute: %v", err)
+			}
+			if len(res.Receipts) != 2 || res.Receipts[1] == nil || res.Receipts[1].GasUsed != tc.budget {
+				t.Fatalf("tx 1 must produce a receipt with gas used %d, got %+v", tc.budget, res.Receipts)
+			}
+			if got := probe.pool[1]; got != tc.budget {
+				t.Fatalf("tx 1 gas pool = %d, want the remaining budget %d", got, tc.budget)
+			}
+			if got := probe.endGas[1]; got != blockLimit {
+				t.Fatalf("worker gas after tx 1 = %d, want exactly the budget %d", got, blockLimit)
+			}
+		})
+		t.Run(tc.name+"/over-by-1", func(t *testing.T) {
+			probe := newExactFitProbe()
+			_, err := tc.run(t, exactFitTxs(tx0Gas, tc.budget+1), blockLimit, probe)
+			requireGasLimitReachedAt(t, err, 1)
+			wantCalls := 1
+			if tc.checkedBeforeExecution {
+				wantCalls = 0
+			}
+			if got := probe.calls[1]; got != wantCalls {
+				t.Fatalf("tx 1 executed %d times, want %d", got, wantCalls)
+			}
+		})
 	}
 }
 

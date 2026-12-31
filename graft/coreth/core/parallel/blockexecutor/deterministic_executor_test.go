@@ -1044,17 +1044,16 @@ func requireGasLimitReachedAt(t *testing.T, err error, index int) {
 }
 
 // TestDeterministicExecutorChecksFitBeforeExecution pins the per-worker fit
-// check: a worker claims a transaction only if its declared gas limit, plus
-// the intrinsic gas executeTx charges first, fits the worker's remaining
-// budget, and a transaction that does not fit aborts the block before it
-// executes.
+// check: a worker claims a transaction only if its declared gas limit fits
+// the worker's remaining budget, and a transaction that does not fit aborts
+// the block before it executes.
 func TestDeterministicExecutorChecksFitBeforeExecution(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{})
 	runtimeCfg := newTestRuntime(2, recorder)
-	// Tx 0 fits: 21,000 + TxGas <= 50,000. Its execution advances the worker
-	// by TxGas plus the test runtime's 1,000 and its commit by 1, which
-	// leaves 27,999 gas, too little for tx 1.
-	runtimeCfg.BlockGasLimit = 50_000
+	// Tx 0 fits: 21,000 <= 40,000. Its execution advances the worker by the
+	// TxGas pre-charge plus the test runtime's 1,000 and its commit by 1,
+	// which leaves 17,999 gas, too little for tx 1.
+	runtimeCfg.BlockGasLimit = 40_000
 	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)
@@ -1075,8 +1074,8 @@ func TestDeterministicExecutorChecksFitBeforeExecution(t *testing.T) {
 func TestDeterministicExecutorChecksFitBeforeReexecution(t *testing.T) {
 	recorder := newRuntimeRecorder(map[int]bool{0: true})
 	runtimeCfg := newTestRuntime(1, recorder)
-	// The execution of tx 0 leaves 28,000 gas, too little for a reexecution.
-	runtimeCfg.BlockGasLimit = 50_000
+	// The execution of tx 0 leaves 18,000 gas, too little for a reexecution.
+	runtimeCfg.BlockGasLimit = 40_000
 	ex, err := newDeterministicTestExecutor(Config{Workers: 1}, runtimeCfg)
 	if err != nil {
 		t.Fatalf("new executor failed: %v", err)

@@ -10,7 +10,6 @@ import (
 
 	"github.com/ava-labs/avalanchego/graft/coreth/core/parallel"
 	"github.com/ava-labs/libevm/core/types"
-	ethparams "github.com/ava-labs/libevm/params"
 )
 
 // Versions and worker positions pack a gas time above a 16-bit low field, so
@@ -439,9 +438,9 @@ func (e *DeterministicExecutor) tryClaimExecutionTask(
 // checkFits checks, under per-worker budgets, that transaction txIndex fits
 // the remaining budget of workerID, which is about to execute or reexecute
 // it. As in the EVM's block-level check, the transaction's declared gas limit
-// must not exceed the remaining budget. executeTx charges the intrinsic TxGas
-// before it sizes the gas pool from the budget, so the check counts TxGas
-// too, as the claim check of the deterministic BlockSTM executor does. The
+// must not exceed the remaining budget. executeTx sizes the gas pool from the
+// same budget, sampled before it charges any gas, so a transaction that
+// passes this check also passes the EVM's check against the pool. The
 // budget depends only on this worker's own gas, so the outcome does not
 // depend on timing. Under the shared budget, commitTx checks instead.
 func (e *DeterministicExecutor) checkFits(workerID int, txIndex int) error {
@@ -451,7 +450,7 @@ func (e *DeterministicExecutor) checkFits(workerID int, txIndex int) error {
 	remaining, err := e.core.remainingGas(workerID)
 	// perWorkerGasAdmission errors when the worker's net consumption already
 	// exceeds its budget, which leaves room for no transaction.
-	if err != nil || e.core.txs[txIndex].Gas()+ethparams.TxGas > remaining {
+	if err != nil || e.core.txs[txIndex].Gas() > remaining {
 		return &TxIndexedError{Index: txIndex, Err: fmt.Errorf("gas limit reached")}
 	}
 	return nil

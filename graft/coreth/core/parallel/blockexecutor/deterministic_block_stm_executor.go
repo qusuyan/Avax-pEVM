@@ -321,11 +321,12 @@ func (e *DeterministicBlockSTMExecutor) acquireNextTask(
 				// an anonymous hard error.
 				return false
 			}
-			// Headroom for the execution pre-charge: executeTx advances the
-			// clock by up to TxGas before sampling the gas pool, so a claim
-			// admitted on tx.Gas() alone could systematically starve the
-			// pool one step later (review round 2).
-			return e.core.txs[txIndex].Gas()+ethparams.TxGas <= remaining
+			// As in the EVM's block-level check, the declared gas limit must
+			// not exceed the remaining budget. executeTx sizes the gas pool
+			// from the same budget, sampled before it charges any gas, and
+			// nothing moves this worker's clock between the claim and the
+			// execution, so an admitted claim never starves the pool.
+			return e.core.txs[txIndex].Gas() <= remaining
 		})
 
 		switch claim.kind {
@@ -512,10 +513,12 @@ func (e *DeterministicBlockSTMExecutor) runExecuteTask(ctx context.Context, work
 	}
 
 	if data.exec != nil && isPoolStarvation(data.exec.Err) {
-		// Rev-5 backstop: a pool-starved attempt (the gas pool is built from
-		// the per-worker remaining budget) is worker-budget exhaustion, not
-		// a transaction result. It must never be Recorded — a starved empty
-		// publication would validate cleanly and silently corrupt the block.
+		// Backstop: the claim check guarantees that the gas pool, built from
+		// the per-worker remaining budget, covers the declared gas limit, so
+		// this should not fire. A pool-starved attempt would be worker-budget
+		// exhaustion, not a transaction result. It must never be Recorded — a
+		// starved empty publication would validate cleanly and silently
+		// corrupt the block.
 		e.core.releaseExecutionData(data)
 		return &TxIndexedError{Index: task.txIndex, Err: fmt.Errorf("gas limit reached")}
 	}

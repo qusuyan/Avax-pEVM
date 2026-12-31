@@ -123,12 +123,32 @@ func takeCurrentSchedule() (*Schedule, error) {
 // PrebuiltScheduleExecutor consumes a schedule decided ahead of time and
 // dispatches tasks per-worker according to it. See
 // doc/prebuilt_schedule_deterministic_executor_design.md for the rules.
+//
+// Skip mode (SKIP_INVALID and SKIP_FAILED in Listing 5) is off unless
+// Config sets one of its two flags:
+//
+//   - PrebuiltSkipInvalid: a task that fails a runtime schedule check (Rule 1:
+//     it starts below its worker's current gas; Rule 3: a predecessor
+//     finished after the validation task's position) skips its transaction
+//     instead of aborting the block.
+//   - PrebuiltSkipFailed: a validation task whose read-set validation fails
+//     skips its transaction instead of reexecuting it, so validation never
+//     overruns its slot.
+//
+// A skipped transaction never publishes its writes and runs none of its
+// remaining tasks: skipping E(i) drops V(i) too, and a skipped V(i) commits
+// nothing. Its receipt is nil. The checks are deterministic, so every
+// validator skips the same transactions, and the block's result is that of
+// executing the remaining transactions sequentially.
 type PrebuiltScheduleExecutor struct {
 	cfg          Config
 	core         *executorCore
 	txMeta       []slotMeta
 	txExecData   []slotData
 	workerQueues [][]scheduledTask
+	// skipped[i] is set once transaction i is skipped and never cleared. A
+	// skipped transaction never commits.
+	skipped []atomic.Bool
 }
 
 func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Schedule) (*PrebuiltScheduleExecutor, error) {
@@ -156,6 +176,7 @@ func newPrebuiltScheduleExecutor(cfg Config, runtimeCfg *Runtime, schedule *Sche
 		txMeta:       make([]slotMeta, core.txCount()),
 		txExecData:   make([]slotData, core.txCount()),
 		workerQueues: queues,
+		skipped:      make([]atomic.Bool, core.txCount()),
 	}, nil
 }
 
@@ -298,14 +319,21 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 			// Rule 1: advance the worker gas clock to the scheduled start.
 			// liveGas is the worker's actual gas after the advance, which may
 			// be higher than task.Gas if a prior task over-consumed.
-			liveGas, err := e.advanceToScheduledStart(workerID, task)
+			liveGas, skip, err := e.advanceToScheduledStart(workerID, task)
 			if err != nil {
 				storeErr(err)
 				return
 			}
+			if skip {
+				continue
+			}
 
 			switch task.Kind {
 			case TaskKindExecute:
+				// E(i) runs even if V(i) has already skipped tx i: whether
+				// this worker sees that skip in time depends on real time,
+				// and E(i)'s gas must not. Its result is never committed.
+				//
 				// Rule 2: wait until least-gas worker. The busy-wait does no tx
 				// work, so its whole duration counts as spin-wait.
 				spinStart := time.Now()
@@ -330,7 +358,7 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 				// strictly lower packed position. The busy-wait does no tx work,
 				// so its whole duration counts as spin-wait.
 				spinStart := time.Now()
-				err := e.waitForValidationPredecessors(ctx, workerID, task, liveGas, &stop)
+				skip, err := e.waitForValidationPredecessors(ctx, workerID, task, liveGas, &stop)
 				spinNanos += int64(time.Since(spinStart))
 				if err != nil {
 					storeErr(err)
@@ -338,6 +366,9 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 				}
 				if stop.Load() {
 					return
+				}
+				if skip {
+					continue
 				}
 				if err := e.runValidationTask(workerCtx, workerID, task.TxIndex, receipts, durations, blockStart); err != nil {
 					storeErr(err)
@@ -356,14 +387,19 @@ func (e *PrebuiltScheduleExecutor) Run(ctx context.Context) (RunResult, error) {
 	if err := runErr.Load(); err != nil {
 		return RunResult{}, *err
 	}
-	committed := 0
+	committed, skipped := 0, 0
 	for i := 0; i < txCount; i++ {
-		if e.txMeta[i].state.Load() == slotCommitted {
+		switch {
+		case e.txMeta[i].state.Load() == slotCommitted:
 			committed++
+		case e.skipped[i].Load():
+			skipped++
+			// E(i) may have run; its execution data is never committed.
+			e.core.releaseExecutionData(e.txExecData[i].data.Swap(nil))
 		}
 	}
-	if committed != txCount {
-		return RunResult{}, fmt.Errorf("executor ended before all txs committed: committed=%d total=%d", committed, txCount)
+	if committed+skipped != txCount {
+		return RunResult{}, fmt.Errorf("executor ended before all txs committed or skipped: committed=%d skipped=%d total=%d", committed, skipped, txCount)
 	}
 	if err := e.core.writeBack(); err != nil {
 		return RunResult{}, err
@@ -428,27 +464,40 @@ func buildRunResult(receipts types.Receipts, durations []slotDurations, txCount 
 //     gas than the schedule predicted (for instance, a validation triggered
 //     re-execution). The worker has already published commit/exec boundaries
 //     at the higher gas; there is no way to honor the schedule. Return a
-//     ScheduleInvalidError.
-func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task scheduledTask) (uint64, error) {
+//     ScheduleInvalidError, or, under PrebuiltSkipInvalid, skip the task's
+//     transaction (skip=true) and leave the worker's clock unchanged.
+func (e *PrebuiltScheduleExecutor) advanceToScheduledStart(workerID int, task scheduledTask) (uint64, bool, error) {
 	current, err := e.core.workerGasConsumed(workerID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	switch {
 	case task.Gas == current:
-		return current, nil
+		return current, false, nil
 	case task.Gas > current:
 		if err := e.core.AddTopLevelGas(workerID, task.Gas-current); err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		return task.Gas, nil
+		return task.Gas, false, nil
 	default:
-		return 0, &ScheduleInvalidError{
+		skip, err := e.failCheck(task.TxIndex, &ScheduleInvalidError{
 			Stage:  "runtime",
 			Reason: fmt.Sprintf("worker %d at gas %d cannot run task scheduled to start at lower gas %d (worker has already passed the scheduled start)", workerID, current, task.Gas),
 			Task:   &scheduleTaskRef{Kind: task.Kind, TxIndex: task.TxIndex, Gas: task.Gas, WorkerID: workerID},
-		}
+		})
+		return 0, skip, err
 	}
+}
+
+// failCheck handles a task of txIndex that failed a runtime schedule check
+// (check() in Listing 5). Under PrebuiltSkipInvalid it skips the transaction
+// and returns true; otherwise it returns invalid, which aborts the block.
+func (e *PrebuiltScheduleExecutor) failCheck(txIndex int, invalid *ScheduleInvalidError) (bool, error) {
+	if !e.cfg.PrebuiltSkipInvalid {
+		return false, invalid
+	}
+	e.skipped[txIndex].Store(true)
+	return true, nil
 }
 
 // waitUntilLeastGasWorker implements Rule 2. selfGas is the worker's live
@@ -503,6 +552,14 @@ func (e *PrebuiltScheduleExecutor) isLeastGasWorker(workerID int, selfGas uint64
 // validated against `myPos` without waiting on the other; if either fails, the
 // error names the offending predecessor.
 //
+// It returns skip=true when V(i) must not run: E(i) was skipped, which drops
+// the whole transaction, or a check failed under PrebuiltSkipInvalid. The
+// prior-validation predecessor is the latest transaction before i that is not
+// skipped: a skipped transaction never commits and is never revived. Because
+// parsing enforces V(i) > V(i-1), every earlier validation task is scheduled
+// before V(i), so V(i) never reads the skip flag of a transaction whose
+// validation is scheduled later.
+//
 // liveGas is the worker's effective gas at the start of this task (post
 // Rule 1 advance), which may differ from task.Gas if a prior task
 // over-consumed.
@@ -512,20 +569,26 @@ func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 	task scheduledTask,
 	liveGas uint64,
 	stop *atomic.Bool,
-) error {
+) (bool, error) {
 	myPos := workerPositionForGas(liveGas, workerID)
 	taskRef := &scheduleTaskRef{Kind: task.Kind, TxIndex: task.TxIndex, Gas: liveGas, WorkerID: workerID}
 	txIndex := task.TxIndex
+	prev := txIndex - 1 // latest non-skipped tx before txIndex; -1 if none
 	execChecked := false
-	priorValidateChecked := txIndex == 0 // no V(-1) to wait on
+	priorValidateChecked := false
 	for {
 		if stop.Load() {
-			return nil
+			return false, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		if !execChecked {
+			// E(i) either runs or is skipped at its start, never both, so
+			// the skip flag here means E(i) never ran and never will.
+			if e.skipped[txIndex].Load() {
+				return true, nil
+			}
 			done, pos := e.execCompletionIfDone(txIndex)
 			if done {
 				// Use <= rather than < to match the algorithmic executor's
@@ -535,32 +598,36 @@ func (e *PrebuiltScheduleExecutor) waitForValidationPredecessors(
 				// live gas; atomic ordering of execCompletionPos/state and
 				// txExecData publication ensures the read is safe.
 				if !(pos <= myPos) {
-					return &ScheduleInvalidError{
+					return e.failCheck(txIndex, &ScheduleInvalidError{
 						Stage:     "runtime",
 						Reason:    fmt.Sprintf("Execute(tx=%d) finished at position %d, after Validate(tx=%d) at position %d", txIndex, pos, txIndex, myPos),
 						Task:      taskRef,
 						ActualPos: pos,
-					}
+					})
 				}
 				execChecked = true
 			}
 		}
 		if !priorValidateChecked {
-			done, pos := e.commitCompletionIfDone(txIndex - 1)
-			if done {
+			for prev >= 0 && e.skipped[prev].Load() {
+				prev--
+			}
+			if prev < 0 {
+				priorValidateChecked = true // no earlier tx to wait on
+			} else if done, pos := e.commitCompletionIfDone(prev); done {
 				if !(pos <= myPos) {
-					return &ScheduleInvalidError{
+					return e.failCheck(txIndex, &ScheduleInvalidError{
 						Stage:     "runtime",
-						Reason:    fmt.Sprintf("Validate(tx=%d) finished commit at position %d, after Validate(tx=%d) at position %d", txIndex-1, pos, txIndex, myPos),
+						Reason:    fmt.Sprintf("Validate(tx=%d) finished commit at position %d, after Validate(tx=%d) at position %d", prev, pos, txIndex, myPos),
 						Task:      taskRef,
 						ActualPos: pos,
-					}
+					})
 				}
 				priorValidateChecked = true
 			}
 		}
 		if execChecked && priorValidateChecked {
-			return nil
+			return false, nil
 		}
 		runtime.Gosched()
 	}
@@ -659,6 +726,12 @@ func (e *PrebuiltScheduleExecutor) runValidationTask(
 	}
 	durations[txIndex].readSetValidation = validateDuration
 	durations[txIndex].readSetValidationRatio = runtimeGasRatio(workerGas-validationStartGas, validateDuration)
+	if !valid && e.cfg.PrebuiltSkipFailed {
+		// Skip instead of reexecuting: commit nothing and charge no
+		// end-of-task gas. Run releases the execution data.
+		e.skipped[txIndex].Store(true)
+		return nil
+	}
 	if !valid {
 		reexecutionStartGas := workerGas
 		start := time.Now()

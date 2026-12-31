@@ -23,6 +23,8 @@ const (
 type Factory func(cfg Config, b Builder) (Executor, error)
 
 type RunResult struct {
+	// Receipts is indexed by transaction. The deterministic-prebuilt
+	// executor's skip mode leaves nil the receipt of a skipped transaction.
 	Receipts            types.Receipts
 	FirstExecutionTimes []time.Duration
 	FirstExecFinish     time.Duration
@@ -73,6 +75,13 @@ type Builder = parallel.RuntimeBuilder
 
 type Config struct {
 	Workers int
+
+	// PrebuiltSkipInvalid and PrebuiltSkipFailed turn on the skip mode of the
+	// deterministic-prebuilt executor (SKIP_INVALID and SKIP_FAILED in the
+	// paper's Appendix C); every other executor ignores them. See
+	// PrebuiltScheduleExecutor.
+	PrebuiltSkipInvalid bool
+	PrebuiltSkipFailed  bool
 }
 
 func NewSequentialExecutorFactory(_ Config, b Builder) (Executor, error) {

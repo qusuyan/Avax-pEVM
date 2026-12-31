@@ -178,7 +178,7 @@ WORKER_COLOR_CYCLE = [
     "#8c564b",
 ]
 
-DEFAULT_WARMUP_ROWS = 100
+DEFAULT_WARMUP_ROWS = 50
 
 # Quantile of per-block latency plotted as "the tail" by fig_tail_latency_vs_workers.
 TAIL_QUANTILE = 0.999

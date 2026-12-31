@@ -35,7 +35,7 @@ are imported from repack_ibp_analysis.py so the two figure sets read identically
 Forced blocks (forced=1) are part of the mechanism under study here -- a block is
 forced when a source block leaves the sliding window with transactions still
 pending, and fillers exist precisely to top such blocks up -- so every block in
-each file is kept: no trimming and no --voluntary-only mode.
+each file is kept after the --warmup-rows head: no --voluntary-only mode.
 
 Produces three figures (PDF by default; --format png for raster, pgf for the paper):
   1. ibp-gas-vs-filler       -- mean ibp_gas over all blocks vs filler ratio, one
@@ -65,7 +65,10 @@ import matplotlib.pyplot as plt
 # Shared with the worker-count IBP analysis: importing it also applies the common
 # rcParams styling at module load.
 from repack_ibp_analysis import (
+    CHAIN_COLUMN,
+    DEFAULT_WARMUP_ROWS,
     IBP_COLUMN,
+    run_ibp,
     _save,
     fig_policy_legend,
     policy_label,
@@ -128,7 +131,14 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         default=None,
         help="Restrict the IBP distribution plot to these filler ratios (default: "
-        "all). The mean-vs-filler plot always uses all files.",
+        "all). The IBP-vs-filler plot always uses all files.",
+    )
+    parser.add_argument(
+        "--warmup-rows",
+        type=int,
+        default=DEFAULT_WARMUP_ROWS,
+        help="Initial blocks (in block_index order) skipped from each file, as the "
+        "throughput analysis skips them (default: %(default)s).",
     )
     parser.add_argument(
         "--format",
@@ -162,9 +172,10 @@ def load_ibp_files(
     directory: Path,
     only_policies: list[str] | None = None,
     only_workers: int | None = None,
+    warmup_rows: int = DEFAULT_WARMUP_ROWS,
 ) -> tuple[dict[str, dict[float | None, pd.DataFrame]], int, int]:
     """Map policy -> {filler ratio -> DataFrame (sorted by block_index, every
-    block kept)} for every matching file found in ``directory`` at worker
+    block after the first ``warmup_rows`` kept)} for every matching file found in ``directory`` at worker
     count ``only_workers``, plus that worker count and the (single) batch size.
     An unswept file (no ``-filler-`` suffix) is stored under the CONSTANT key.
     With ``only_workers`` None the directory must hold a single worker count,
@@ -220,12 +231,12 @@ def load_ibp_files(
             path,
             usecols=lambda c: c in {
                 "block_index", "tx_count", "total_gas", "forced", IBP_COLUMN,
-                "filler_tx_count", "filler_gas",
+                CHAIN_COLUMN, "filler_tx_count", "filler_gas",
             },
         )
         if IBP_COLUMN not in frame.columns:
             raise ValueError(f"{path} is missing the '{IBP_COLUMN}' column")
-        frame = frame.sort_values("block_index").reset_index(drop=True)
+        frame = frame.sort_values("block_index").iloc[warmup_rows:].reset_index(drop=True)
         if frame.empty:
             print(f"{path.name}: no blocks; skipping file")
             continue
@@ -264,7 +275,7 @@ def fig_mean_ibp_vs_filler(
     out_dir: Path,
     fmt: str,
 ) -> None:
-    """Mean IBP (gas-weighted) vs filler ratio, one line per swept packing policy,
+    """Run IBP (see run_ibp in repack_ibp_analysis.py) vs filler ratio, one line per swept packing policy,
     continued dotted from its last point to the right edge (the sweep stops once
     every block is full, so higher ratios would give the same result); unswept
     policies (sequential-fill) as a horizontal line in their own color spanning
@@ -283,13 +294,13 @@ def fig_mean_ibp_vs_filler(
         by_filler = by_policy[policy]
         color, marker = policy_style(policy, i)
         if CONSTANT in by_filler:
-            mean = float(by_filler[CONSTANT][IBP_COLUMN].mean())
+            mean = run_ibp(by_filler[CONSTANT])
             ymax = max(ymax, mean)
             ax.hlines(mean, x_left, x_right, color=color, linestyle="-",
                       label=policy_label(policy))
             continue
         xs = sorted(by_filler)
-        means = [float(by_filler[r][IBP_COLUMN].mean()) for r in xs]
+        means = [run_ibp(by_filler[r]) for r in xs]
         ymax = max(ymax, max(means))
         ax.plot(xs, means, color=color, marker=marker, label=policy_label(policy))
         # Saturation: all blocks are full at the last ratio, so the mean stays
@@ -385,7 +396,8 @@ def main() -> int:
         raise FileNotFoundError(f"directory does not exist: {args.directory}")
 
     by_policy, workers, batch = load_ibp_files(
-        args.directory, only_policies=args.policies, only_workers=args.workers
+        args.directory, only_policies=args.policies, only_workers=args.workers,
+        warmup_rows=args.warmup_rows,
     )
     output_dir = args.output_dir or (args.directory / "analysis" / f"{workers}w")
     make_plots(by_policy, workers, output_dir, args.format, args.fillers)
@@ -394,7 +406,7 @@ def main() -> int:
         f"Wrote 3 IBP plots to {output_dir} (workers fixed at {workers}, "
         f"batch size {batch})"
     )
-    print("Mean IBP per policy per filler ratio:")
+    print("IBP per policy per filler ratio (sum gas / sum heaviest chain):")
     for policy in by_policy:
         print(f"  {policy} ({policy_label(policy)}):")
         for r, frame in by_policy[policy].items():
@@ -404,7 +416,7 @@ def main() -> int:
                 if total > 0:
                     extra = f"  filler_gas/total_gas={float(frame['filler_gas'].sum()) / total:.3f}"
             print(
-                f"    filler {filler_label(r)}: mean={frame[IBP_COLUMN].mean():.4f}  "
+                f"    filler {filler_label(r)}: ibp={run_ibp(frame):.4f}  "
                 f"(blocks={len(frame)}){extra}"
             )
     return 0

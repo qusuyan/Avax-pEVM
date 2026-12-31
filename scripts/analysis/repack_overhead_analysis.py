@@ -833,7 +833,7 @@ def main():
     ap.add_argument("--datadir", default=default_datadir, help="dir of per-block CSVs (default: %(default)s)")
     ap.add_argument("--outdir", default=None, help="output dir (default: <datadir>/overhead_plots)")
     ap.add_argument("--format", choices=["pdf", "png", "pgf"], default="pdf")
-    ap.add_argument("--warmup", type=int, default=100, help="skip the first N blocks per file (default: 100)")
+    ap.add_argument("--warmup", type=int, default=50, help="skip the first N blocks per file (default: 50)")
     ap.add_argument("--cdf-workers", type=int, default=None,
                     help="worker count for the throughput CDF (default: max available)")
     ap.add_argument("--dry-run", action="store_true", help="print aggregates instead of rendering")

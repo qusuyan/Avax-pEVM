@@ -21,8 +21,12 @@ present):
 
 Produces four figures (PDF by default; --format png for raster), each from its own
 self-contained function so it can be tuned independently:
-  1. ibp-gas-vs-workers      -- mean ibp_gas over all blocks, vs worker count, with
-                                one line per packing policy.
+  1. ibp-gas-vs-workers      -- run IBP vs worker count, with one line per packing
+                                policy. The run IBP is sum(total_gas) /
+                                sum(longest_gas_chain) over the blocks: the speedup an
+                                ideal executor reaches over the whole run, the IBP
+                                counterpart of aggregate throughput (total work over
+                                total time).
   1b. gas-per-block-vs-workers -- mean total_gas per block, in units of the per-worker
                                 gas limit, vs worker count, with one line per packing
                                 policy (same layout as 1, so the two sit side by side).
@@ -77,6 +81,18 @@ plt.rcParams['axes.spines.right'] = False
 # only blocks the packer emitted voluntarily (forced=0); tx_count and total_gas feed
 # the printed left-out fractions under --voluntary-only.
 IBP_COLUMN = "ibp_gas"
+CHAIN_COLUMN = "longest_gas_chain"
+# Blocks skipped at the head of each run (in block_index order), matching the
+# warm-up rows reexec_repack_analysis.py drops from the benchmark CSVs, so the
+# IBP and throughput figures cover the same blocks.
+DEFAULT_WARMUP_ROWS = 50
+
+
+def run_ibp(frame: pd.DataFrame) -> float:
+    """IBP of a set of blocks: total gas over total heaviest-chain gas, i.e. the
+    per-block IBPs weighted by each block's heaviest chain, which is the speedup an
+    ideal executor reaches over the whole run."""
+    return float(frame[GAS_COLUMN].sum()) / float(frame[CHAIN_COLUMN].sum())
 # Per-block columns summed for the --voluntary-only left-out report: (column, label).
 LEFT_OUT_COLUMNS = (("tx_count", "txns"), ("total_gas", "gas"))
 # Per-block gas column, and the per-worker gas limit the blocks were repacked with
@@ -173,7 +189,7 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         default=None,
         help="Restrict the IBP distribution plot to these worker counts (default: "
-        "all). The mean-vs-workers plot always uses all files; the over-blocks plot "
+        "all). The IBP-vs-workers plot always uses all files; the over-blocks plot "
         "shows a single fixed case (see OVER_BLOCKS_* constants).",
     )
     parser.add_argument(
@@ -181,6 +197,13 @@ def parse_args() -> argparse.Namespace:
         choices=["pdf", "png", "pgf"],
         default="pdf",
         help="Output image format (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--warmup-rows",
+        type=int,
+        default=DEFAULT_WARMUP_ROWS,
+        help="Initial blocks (in block_index order) skipped from each file, as the "
+        "throughput analysis skips them (default: %(default)s).",
     )
     parser.add_argument(
         "--voluntary-only",
@@ -264,10 +287,13 @@ def filter_voluntary(
 
 
 def load_ibp_files(
-    directory: Path, only_policies: list[str] | None = None
+    directory: Path,
+    only_policies: list[str] | None = None,
+    warmup_rows: int = DEFAULT_WARMUP_ROWS,
 ) -> dict[str, dict[int, pd.DataFrame]]:
-    """Map policy -> {worker-count -> DataFrame (sorted by block_index)} for every
-    ``<policy>-<workers>-ibp.csv`` file found in ``directory``."""
+    """Map policy -> {worker-count -> DataFrame (sorted by block_index, first
+    ``warmup_rows`` blocks dropped)} for every ``<policy>-<workers>-ibp.csv`` file
+    found in ``directory``."""
     by_policy: dict[str, dict[int, pd.DataFrame]] = {}
     for path in sorted(directory.glob("*-ibp.csv")):
         match = FILE_RE.match(path.stem)
@@ -279,11 +305,11 @@ def load_ibp_files(
         workers = int(match.group("workers"))
         frame = pd.read_csv(
             path,
-            usecols=lambda c: c in {"block_index", "tx_count", "total_gas", "forced", IBP_COLUMN},
+            usecols=lambda c: c in {"block_index", "tx_count", "total_gas", "forced", IBP_COLUMN, CHAIN_COLUMN},
         )
         if IBP_COLUMN not in frame.columns:
             raise ValueError(f"{path} is missing the '{IBP_COLUMN}' column")
-        frame = frame.sort_values("block_index").reset_index(drop=True)
+        frame = frame.sort_values("block_index").iloc[warmup_rows:].reset_index(drop=True)
         by_policy.setdefault(policy, {})[workers] = frame
     if not by_policy:
         where = f"{directory}"
@@ -349,7 +375,7 @@ def fig_mean_ibp_vs_workers(
     out_dir: Path,
     fmt: str,
 ) -> None:
-    """Mean IBP (gas-weighted) vs worker count, one line per packing policy, with
+    """Run IBP (see run_ibp) vs worker count, one line per packing policy, with
     the dashed y = x reference (IBP equal to the worker count)."""
     fig, ax = plt.subplots(figsize=(1.875, 1.0))
     all_workers = sorted({w for wk in by_policy.values() for w in wk})
@@ -357,7 +383,7 @@ def fig_mean_ibp_vs_workers(
     for i, policy in enumerate(by_policy):
         by_workers = by_policy[policy]
         workers = sorted(by_workers)
-        means = [float(by_workers[w][IBP_COLUMN].mean()) for w in workers]
+        means = [run_ibp(by_workers[w]) for w in workers]
         color, marker = policy_style(policy, i)
         ax.plot(workers, means, color=color, marker=marker, label=policy_label(policy))
 
@@ -506,7 +532,9 @@ def main() -> int:
     if not args.directory.is_dir():
         raise FileNotFoundError(f"directory does not exist: {args.directory}")
 
-    by_policy = load_ibp_files(args.directory, only_policies=args.policies)
+    by_policy = load_ibp_files(
+        args.directory, only_policies=args.policies, warmup_rows=args.warmup_rows
+    )
     output_dir = args.output_dir or (args.directory / "analysis")
 
     # Full set.
@@ -541,14 +569,13 @@ def main() -> int:
                 print(f"  {policy} ({policy_label(policy)}): {fracs}")
 
     print(f"Wrote 4 IBP plots to {output_dir}")
-    print("Mean IBP per policy per worker count:")
+    print("IBP per policy per worker count (all blocks; sum gas / sum heaviest chain):")
     for policy in by_policy:
         print(f"  {policy} ({policy_label(policy)}):")
         for w in sorted(by_policy[policy]):
             frame = by_policy[policy][w]
             print(
-                f"    {w}w: mean={frame[IBP_COLUMN].mean():.4f}  "
-                f"(blocks={len(frame)})"
+                f"    {w}w: ibp={run_ibp(frame):.4f}  (blocks={len(frame)})"
             )
     # Mean gas per block over every block (forced ones included), and the share of
     # the block's gas budget (workers x PER_WORKER_GAS_LIMIT) it fills.

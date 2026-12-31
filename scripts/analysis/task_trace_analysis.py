@@ -127,7 +127,7 @@ def main():
     ap.add_argument("--trace", required=True)
     ap.add_argument("--ibp", required=True)
     ap.add_argument("--start-height", type=int, default=67000001)
-    ap.add_argument("--warmup", type=int, default=100,
+    ap.add_argument("--warmup", type=int, default=50,
                     help="skip the first N blocks seen in the trace")
     ap.add_argument("--out", required=True)
     ap.add_argument("--label", default="")

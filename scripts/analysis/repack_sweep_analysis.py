@@ -23,12 +23,10 @@ Metrics (one plot each)
   diskMBs   (= diskReadMBs   + diskWriteMBs,   aggregated read+write),
   diskIOPS  (= diskReadIOPS  + diskWriteIOPS,  aggregated read+write),
   txsPerBlock (the benchmark's own per-block tx count; reported column, not derived),
-  ibpAvg, ibpGasAvg, ibpTimeAvg
-    ibpAvg     = tx count / longest RAW dependency chain (unweighted hops).
-    ibpGasAvg  = total block gas / gas along the max-gas dependency chain.
-    ibpTimeAvg = total block exec time / time along the max-time dependency chain.
-    The three "longest chains" differ because the per-node weight differs; the gas
-    and time variants reveal whether the parallelizable txns are the cheap ones.
+  ibpGasAgg
+    ibpGasAgg  = total gas of the run's blocks / total gas along their max-gas
+                 dependency chains: the speedup an ideal executor reaches over the
+                 whole run, the IBP counterpart of aggregate throughput.
     IBP is a property of the packed block, not the executor, and only two distinct
     blocks exist: the IBP plots therefore show just sequential-validate and
     deterministic, relabeled "block-level gas limit" and "per-worker gas limit"
@@ -187,9 +185,7 @@ METRICS = [
     ("cpuUtilPct", "cpuUtilPct", "CPU Utilization (%)"),
     ("diskMBs", ("diskReadMBs", "diskWriteMBs"), "disk MB/s (read+write)"),
     ("diskIOPS", ("diskReadIOPS", "diskWriteIOPS"), "disk IOPS (read+write)"),
-    # ("ibpAvg", "ibpAvg", "intra-block parallelism (avg)"),
-    ("ibpGasAvg", "ibpGasAvg", "IBP"),
-    # ("ibpTimeAvg", "ibpTimeAvg", "IBP weighted by exec time (avg)"),
+    ("ibpGasAgg", "ibpGasAgg", "IBP"),
     # Average txns actually included per block, counted directly from the emitted
     # blocks by the benchmark (totalBenchmarkTxs / numBenchmarkBlocks) and reported as
     # the txsPerBlock column. NOTE: this is NOT (txnsFed - txnsDropped)/blocks —
@@ -211,8 +207,7 @@ METRIC_SCALE = {"txnsPerSecExec": 1e-3, "reexec": 1e-3}
 # deliberately DISJOINT from EXECUTOR_STYLE so a packing-policy line can never be
 # mistaken for an executor line. A set that never uses a packing simply omits that
 # line rather than mislabeling another packing's data.
-IBP_KEYS = {"ibpAvg", "ibpGasAvg", "ibpTimeAvg"}
-IBP_KEYS = {"ibpGasAvg"}
+IBP_KEYS = {"ibpGasAgg"}
 IBP_PACKINGS = [
     # (packing, representative executor for data lookup, legend label).
     ("seqfill", "sequential-validate", "Block-level Gas Limit"),
@@ -469,27 +464,7 @@ def draw_txs_per_block(plotted, sweep, ylabel, out_path):
     plt.close(fig)
 
 
-def draw_ibp_avg(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(4.5, 2.3))
-    _line(ax, plotted, styles=PACKING_STYLE)
-    _ibp_worker_refline(ax, sweep)
-    ax.set_xlabel(sweep["xlabel"])
-    ax.set_ylabel(ylabel)
-    if sweep["axis"] == "workers":
-        ax.set_xticks(sweep["xvals"])
-        # Zoom to the data (plus the # workers refline): IBP spans ~2 at high
-        # zipf to hundreds at zipf 0, so a fixed range fits neither.
-        data_max = max(max(ys) for _, _, _, ys, _ in plotted)
-        ax.set_ylim(0, 1.1 * max(data_max, max(sweep["xvals"])))
-    else:
-        ax.set_yscale("log")  # zipf sweep spans a wide IBP range
-    ax.legend(fontsize=7)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=130)
-    plt.close(fig)
-
-
-def draw_ibp_gas_avg(plotted, sweep, ylabel, out_path):
+def draw_ibp_gas(plotted, sweep, ylabel, out_path):
     fig, ax = plt.subplots(figsize=(1.875, 1))
     _line(ax, plotted, styles=PACKING_STYLE)
     _ibp_worker_refline(ax, sweep)
@@ -506,25 +481,6 @@ def draw_ibp_gas_avg(plotted, sweep, ylabel, out_path):
     plt.close(fig)
 
 
-def draw_ibp_time_avg(plotted, sweep, ylabel, out_path):
-    fig, ax = plt.subplots(figsize=(4.5, 2.3))
-    _line(ax, plotted, styles=PACKING_STYLE)
-    _ibp_worker_refline(ax, sweep)
-    ax.set_xlabel(sweep["xlabel"])
-    ax.set_ylabel(ylabel)
-    if sweep["axis"] == "workers":
-        ax.set_xticks(sweep["xvals"])
-        # Zoom to the data (plus the # workers refline); see draw_ibp_avg.
-        data_max = max(max(ys) for _, _, _, ys, _ in plotted)
-        ax.set_ylim(0, 1.1 * max(data_max, max(sweep["xvals"])))
-    else:
-        ax.set_yscale("log")
-    ax.legend(fontsize=7)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=130)
-    plt.close(fig)
-
-
 # Metric key -> its dedicated drawing function.
 DRAW = {
     "txnsPerSecExec": draw_txns_per_sec,
@@ -534,9 +490,7 @@ DRAW = {
     "diskMBs": draw_disk_mbs,
     "diskIOPS": draw_disk_iops,
     "txsPerBlock": draw_txs_per_block,
-    "ibpAvg": draw_ibp_avg,
-    "ibpGasAvg": draw_ibp_gas_avg,
-    "ibpTimeAvg": draw_ibp_time_avg,
+    "ibpGasAgg": draw_ibp_gas,
 }
 
 

@@ -498,12 +498,17 @@ func (b *StateDBDeterministicBlockSTMBlockState) Read(addr common.Address, key A
 //   - a self-destruct shadows every non-balance field at the destruct's
 //     version, even though the per-field history may still hold the
 //     pre-destruct value;
-//   - a (re-)creation voids field entries from older transactions, and an
-//     account (re-)created in the block reads empty rather than falling
-//     through to the baseline (CreateAccount resets every non-balance
-//     field). Without this, a slot written by a transaction that created and
-//     self-destructed a contract would leak into a later re-creation at the
-//     same address.
+//   - a (re-)creation voids field entries from older transactions: such a
+//     field reads empty at the creation's version (CreateAccount resets every
+//     non-balance field). Without this, a slot written by a transaction that
+//     created and self-destructed a contract would leak into a later
+//     re-creation at the same address. Unlike the BlockSTM store, a field
+//     with no visible entry still falls through to the baseline at
+//     COMMITTED_VERSION, which keeps read versions unchanged for accounts
+//     created in the block; this is exact unless the account existed before
+//     the block with a non-empty nonce, code or storage and was destroyed
+//     and re-created in it, which EIP-6780 rules out for a pre-existing
+//     contract.
 //
 // Read and validation's currentFieldVersion both resolve through this
 // helper, so validation re-derives exactly the version Read records. Balance
@@ -539,9 +544,6 @@ func (b *StateDBDeterministicBlockSTMBlockState) resolveFieldRead(account *detAc
 			}
 			return c.entry.value, BlockSTMVersion(c.txIndex, c.entry.incarnation), -1, true
 		}
-	}
-	if hasLife {
-		return StateObjectValue{}, lifeVersion, -1, true
 	}
 	return StateObjectValue{}, 0, -1, false
 }

@@ -114,18 +114,6 @@ var (
 			"parallel-execution-type": "deterministic",
 			"parallel-txn-state-type": "delta"
 		}`,
-		// Deterministic executor with the block-wide shared gas admission used
-		// by the OCC executors. Same scheduler and MVCC bookkeeping as
-		// "deterministic", swapped admission only. Intended for measuring
-		// the overhead contributed by per-worker gas admission.
-		"parallel-deterministic-shared-gas-base": `{
-			"parallel-execution-type": "deterministic-shared-gas",
-			"parallel-txn-state-type": "base"
-		}`,
-		"parallel-deterministic-shared-gas-delta": `{
-			"parallel-execution-type": "deterministic-shared-gas",
-			"parallel-txn-state-type": "delta"
-		}`,
 		// Prebuilt-schedule deterministic executor. Requires that each block in
 		// the replay range have its schedule stored at
 		// reexecute.ScheduleKey(height) in the source LevelDB (produced by the

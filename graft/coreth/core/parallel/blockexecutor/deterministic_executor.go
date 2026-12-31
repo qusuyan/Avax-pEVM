@@ -95,10 +95,9 @@ type DeterministicExecutor struct {
 }
 
 // newDeterministicExecutor builds the deterministic executor. The admission
-// factory is injected so the scheduler implementation is shared between the
-// per-worker gas variant (`deterministic`) and the shared gas variant
-// (`deterministic-shared-gas`); it receives the resolved worker count so a
-// per-worker admission can size itself correctly.
+// factory is injected (NewDeterministicExecutorFactory passes the per-worker
+// admission); it receives the resolved worker count so a per-worker admission
+// can size itself correctly.
 func newDeterministicExecutor(cfg Config, runtimeCfg *Runtime, newAdmission func(workers int) gasAdmission) (*DeterministicExecutor, error) {
 	workers := cfg.Workers
 	if workers <= 0 {

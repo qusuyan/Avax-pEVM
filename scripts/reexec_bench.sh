@@ -5,8 +5,6 @@ START_BLOCK="67000001"
 END_BLOCK="69000000"
 SERIAL_CONFIG="firewood+serial"
 TEST_CONFIGS=(
-  "firewood+parallel-deterministic-shared-gas-base"
-  "firewood+parallel-deterministic-shared-gas-delta"
   "firewood+parallel-sequential-validate-base"
   "firewood+parallel-sequential-validate-delta"
   "firewood+parallel-block-stm-base"

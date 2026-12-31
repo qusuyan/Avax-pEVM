@@ -15,7 +15,6 @@ const (
 	ExecutorTypeSequentialValidate     = "sequential-validate"
 	ExecutorTypeSequentialValidateMVCC = "sequential-validate-mvcc"
 	ExecutorTypeDeterministic          = "deterministic"
-	ExecutorTypeDeterministicSharedGas = "deterministic-shared-gas"
 	ExecutorTypeDeterministicPrebuilt  = "deterministic-prebuilt"
 	ExecutorTypeBlockSTM               = "block-stm"
 )
@@ -121,31 +120,6 @@ func NewDeterministicExecutorFactory(cfg Config, b Builder) (Executor, error) {
 	})
 }
 
-// NewDeterministicSharedGasExecutorFactory builds the deterministic executor
-// with the shared (block-wide) gas admission used by the OCC and sequential
-// executors. It is intended as a measurement counterpart to `deterministic`
-// so the overhead of per-worker gas admission can be attributed independently
-// from the scheduler/MVCC bookkeeping.
-//
-// The shared admission is seeded with 2x the block gas limit. commitTx charges
-// it once per transaction, with the gas the transaction used; reexecutions do
-// not draw from it.
-const deterministicSharedGasBudgetMultiplier = 2
-
-func NewDeterministicSharedGasExecutorFactory(cfg Config, b Builder) (Executor, error) {
-	r, err := b.NewMVCCRuntime()
-	if err != nil {
-		return nil, err
-	}
-	if r == nil {
-		return nil, fmt.Errorf("nil runtime")
-	}
-	sharedBudget := r.BlockGasLimit * deterministicSharedGasBudgetMultiplier
-	return newDeterministicExecutor(cfg, r, func(_ int) gasAdmission {
-		return newSharedGasAdmission(sharedBudget)
-	})
-}
-
 // NewDeterministicPrebuiltExecutorFactory builds the prebuilt-schedule
 // deterministic executor, Rota-Prebuilt (see PrebuiltScheduleExecutor). It
 // consumes the schedule previously installed via SetCurrentSchedule,
@@ -186,8 +160,6 @@ func FactoryByType(executorType string) Factory {
 	switch executorType {
 	case ExecutorTypeDeterministic:
 		return NewDeterministicExecutorFactory
-	case ExecutorTypeDeterministicSharedGas:
-		return NewDeterministicSharedGasExecutorFactory
 	case ExecutorTypeDeterministicPrebuilt:
 		return NewDeterministicPrebuiltExecutorFactory
 	case ExecutorTypeSequentialValidate:

@@ -70,9 +70,6 @@ type CrossWorkerTunablePolicy struct {
 	priorWriteTime    map[string]int64
 	blockMaxGasDepth  uint64
 	blockMaxTimeDepth int64
-	// debug, when non-nil, observes every deferral and natural-seal decision
-	// (see cross_worker_debug.go). Nil in production; SetDebugHook installs it.
-	debug func(CrossWorkerDebugEvent)
 	// lazyOpenWarm is the number of lanes pre-opened at block start
 	// (ceil(LazyOpenWarmFrac * Workers)); lanes with workerID below it count as
 	// opened even while empty. 0 = fully lazy.
@@ -189,7 +186,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 
 	eWorker, eStart := p.chooseExecWorker(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if eWorker < 0 {
-		return p.handleNoFit(candidate, CWReasonNoFitExec, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
+		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	eEnd := eStart + txGasUsed
 
@@ -198,7 +195,7 @@ func (p *CrossWorkerTunablePolicy) PushCandidate(candidate Candidate) (PushResul
 	}
 	vWorker, vStart := p.chooseValWorker(eWorker, validateFloor, queueGasLimit)
 	if vWorker < 0 {
-		return p.handleNoFit(candidate, CWReasonNoFitVal, execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit)
+		return p.handleNoFit(candidate, execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	}
 	vEnd := vStart + validationGasPerTx
 	p.queues[eWorker].insertTask(eStart, eEnd)
@@ -362,56 +359,17 @@ func (p *CrossWorkerTunablePolicy) insertPlaced(packed PackedTx) {
 
 func (p *CrossWorkerTunablePolicy) handleNoFit(
 	candidate Candidate,
-	reason string,
-	execFloor, validateFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
+	execFloor, txGasLimit, txGasUsed, queueGasLimit uint64,
 ) (PushResult, error) {
-	fullBefore := 0
-	if p.debug != nil {
-		fullBefore = p.debugCountFull()
-	}
 	p.markFullForCandidate(execFloor, txGasLimit, txGasUsed, queueGasLimit)
 	if allCrossQueuesFull(p.queues) {
 		if len(p.placed) == 0 {
 			return PushResult{}, fmt.Errorf("candidate at sequence %d does not fit on any worker (execFloor=%d, queueGasLimit=%d)", candidate.Sequence, execFloor, queueGasLimit)
 		}
-		if p.debug != nil {
-			p.debug(CrossWorkerDebugEvent{
-				Kind:          CWDebugSeal,
-				Reason:        reason,
-				Seq:           candidate.Sequence,
-				Sender:        candidate.Sender,
-				TxGasLimit:    candidate.Tx.Gas(),
-				SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
-				ExecFloor:     execFloor,
-				ValidateFloor: validateFloor,
-				QueueGasLimit: queueGasLimit,
-				QueueMaxEnd:   p.debugQueueSnapshot(),
-				FullBefore:    fullBefore,
-				FullAfter:     p.debugCountFull(),
-				PlacedTxs:     len(p.placed),
-			})
-		}
 		block, schedule := p.flush()
 		return PushResult{EmittedBlock: block, EmittedSchedule: schedule}, nil
 	}
 	// Block stays open and this candidate is deferred.
-	if p.debug != nil {
-		p.debug(CrossWorkerDebugEvent{
-			Kind:          CWDebugDefer,
-			Reason:        reason,
-			Seq:           candidate.Sequence,
-			Sender:        candidate.Sender,
-			TxGasLimit:    candidate.Tx.Gas(),
-			SchedGas:      candidate.Metadata.EffectiveGas(candidate.Tx.Gas()),
-			ExecFloor:     execFloor,
-			ValidateFloor: validateFloor,
-			QueueGasLimit: queueGasLimit,
-			QueueMaxEnd:   p.debugQueueSnapshot(),
-			FullBefore:    fullBefore,
-			FullAfter:     p.debugCountFull(),
-			PlacedTxs:     len(p.placed),
-		})
-	}
 	return PushResult{CandidateIncluded: false}, nil
 }
 

@@ -96,13 +96,10 @@ EXECUTORS = (
     "deterministic",
     "block-stm",
 )
-# Canonical plotting/legend order for the parallel engines, matching EXECUTOR_ORDER in
-# repack_sweep_analysis.py and EXECUTORS in repack_overhead_analysis.py so an executor
-# appears in the same position across every production-trace figure: OCC, RapidLane,
-# Deterministic, Deterministic (Prebuilt), then Deterministic (Shared Gas) and
-# Deterministic (RapidLane), which have no sweep counterpart and are appended to the
-# deterministic group. serial is drawn separately as a reference, so it is not
-# listed here.
+# Canonical plotting/legend order for the parallel engines, matching EXECUTORS in
+# repack_overhead_analysis.py so an executor appears in the same position across the
+# production-trace figures: OCC, RapidLane, Rota-OCC, Rota-BlockSTM, Rota-Prebuilt.
+# serial is drawn separately as a reference, so it is not listed here.
 EXECUTOR_ORDER = (
     "sequential-validate",
     "block-stm",

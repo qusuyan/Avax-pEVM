@@ -673,3 +673,131 @@ func TestParallelExecutorsMatchSequentialEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+// TestParallelExecutorsMatchSequentialOnRecreatedContract re-executes, under
+// each parallel executor, a block in which a factory deploys a contract with
+// CREATE2 whose init code writes a slot and self-destructs (so EIP-6780
+// deletes the contract), deploys it again at the same address with the same
+// init code, which this time leaves the slot alone, and then calls it. The
+// contract's runtime code copies the slot into another slot. The slot is zero
+// after the second deployment, so an executor whose store resolved it to the
+// destroyed contract's value would write that value, spend more gas, and
+// fail InsertChain's state-root and gas checks.
+func TestParallelExecutorsMatchSequentialOnRecreatedContract(t *testing.T) {
+	cpcfg := *params.TestChainConfig
+	config := &cpcfg
+	config.ShanghaiTime = u64(0)
+	config.CancunTime = u64(0)
+
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		sender   = crypto.PubkeyToAddress(key.PublicKey)
+		signer   = types.LatestSigner(config)
+		gasPrice = big.NewInt(225000000000)
+		factory  = common.HexToAddress("0x000000000000000000000000000000000000FAC7")
+		// CREATE2(CALLVALUE, 0, CALLDATASIZE, salt 0) of the calldata, which
+		// CALLDATACOPY puts in memory first.
+		factoryCode = []byte{
+			0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+			0x60, 0x00, 0x36, 0x60, 0x00, 0x34, 0xf5, // CREATE2(CALLVALUE, 0, CALLDATASIZE, 0)
+			0x50, 0x00, // POP, STOP
+		}
+		// SSTORE(1, SLOAD(7)).
+		runtimeCode = []byte{0x60, 0x07, 0x54, 0x60, 0x01, 0x55, 0x00}
+		// With a non-zero endowment: SSTORE(7, 0xaa) and SELFDESTRUCT to the
+		// caller. Otherwise: return runtimeCode, which follows at offset 24.
+		initCode = append([]byte{
+			0x34, 0x60, 0x10, 0x57, // JUMPI(16, CALLVALUE)
+			0x60, 0x07, 0x60, 0x18, 0x60, 0x00, 0x39, // CODECOPY(0, 24, 7)
+			0x60, 0x07, 0x60, 0x00, 0xf3, // RETURN(0, 7)
+			0x5b,                         // 16: JUMPDEST
+			0x60, 0xaa, 0x60, 0x07, 0x55, // SSTORE(7, 0xaa)
+			0x33, 0xff, // SELFDESTRUCT(CALLER)
+		}, runtimeCode...)
+		contract = crypto.CreateAddress2(factory, [32]byte{}, crypto.Keccak256(initCode))
+	)
+	gspec := &Genesis{
+		Config:    config,
+		Timestamp: uint64(upgrade.InitiallyActiveTime.Unix()),
+		Alloc: types.GenesisAlloc{
+			factory: types.Account{Code: factoryCode, Nonce: 1},
+			sender:  types.Account{Balance: big.NewInt(4000000000000000000)},
+		},
+		GasLimit: cortina.GasLimit,
+	}
+	mkTx := func(nonce uint64, to common.Address, value int64, gasLimit uint64, data []byte) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(nonce, to, big.NewInt(value), gasLimit, gasPrice, data), signer, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	engine := dummy.NewCoinbaseFaker()
+	_, blocks, _, err := GenerateChainWithGenesis(gspec, engine, 1, 10, func(_ int, gen *BlockGen) {
+		gen.AddTx(mkTx(gen.TxNonce(sender), factory, 1, 300_000, initCode)) // deploy, write, destruct
+		gen.AddTx(mkTx(gen.TxNonce(sender), factory, 0, 300_000, initCode)) // deploy again
+		gen.AddTx(mkTx(gen.TxNonce(sender), contract, 0, 100_000, nil))     // copy slot 7 to slot 1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	insertAll := func(t *testing.T, cfg vm.Config) *BlockChain {
+		t.Helper()
+		chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), DefaultCacheConfig, gspec, engine, cfg, common.Hash{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := chain.InsertChain(blocks); err != nil {
+			chain.Stop()
+			t.Fatalf("insert failed: %v", err)
+		}
+		return chain
+	}
+
+	// Serial reference; check that the scenario played out as intended.
+	reference := insertAll(t, vm.Config{})
+	defer reference.Stop()
+	refState, err := reference.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := refState.GetCode(contract); string(got) != string(runtimeCode) {
+		t.Fatalf("contract code = %x, want the runtime code %x: the second deployment did not happen", got, runtimeCode)
+	}
+	for _, slot := range []common.Hash{common.BigToHash(big.NewInt(7)), common.BigToHash(big.NewInt(1))} {
+		if got := refState.GetState(contract, slot); got != (common.Hash{}) {
+			t.Fatalf("reference slot %v = %v, want zero", slot, got)
+		}
+	}
+	for _, receipt := range reference.GetReceiptsByHash(blocks[0].Hash()) {
+		if receipt.Status != types.ReceiptStatusSuccessful {
+			t.Fatalf("reference receipt %d failed", receipt.TransactionIndex)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  vm.Config
+	}{
+		{"sequential", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialExecutorFactory)}},
+		{"sequential-validate/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewSequentialValidateExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"deterministic/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"deterministic-block-stm/delta/workers=1", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 1}},
+		{"deterministic-block-stm/delta/workers=4", vm.Config{ParallelExecutionType: blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory), ParallelExecutionWorkers: 4}},
+		{"deterministic-block-stm/base/workers=4", vm.Config{
+			ParallelExecutionType:    blockexecutor.Factory(blockexecutor.NewDeterministicBlockSTMExecutorFactory),
+			ParallelTxnStateType:     parallel.TxnStateFactory(parallel.NewParallelBaseTxnState),
+			ParallelExecutionWorkers: 4,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := insertAll(t, tc.cfg)
+			chain.Stop()
+		})
+	}
+}

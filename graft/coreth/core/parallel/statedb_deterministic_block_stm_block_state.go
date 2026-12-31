@@ -481,40 +481,69 @@ func (b *StateDBDeterministicBlockSTMBlockState) Read(addr common.Address, key A
 	if key.Kind == StateObjectBalance {
 		return b.readBalance(addr, cutoffGas, readerTx, workerID)
 	}
-	if account := b.loadAccount(addr); account != nil {
-		// Destruct visibility: if the winning lifecycle contribution is a
-		// self-destruct, non-balance fields read empty at that version.
-		// Known limitation: unlike the BlockSTM store's resolveFieldRead, a
-		// (re-)creation does not void older field entries. Re-creation
-		// publishes fresh nonce and code entries, which shadow the stale
-		// ones, but a storage slot written before a cross-transaction
-		// destruct-then-recreate and not rewritten after it resolves to its
-		// pre-destruct value (or the baseline) instead of zero. The result
-		// is deterministic, so read-set validation does not catch it.
-		if c, ok := account.existence.resolve(cutoffGas, readerTx); ok {
-			if c.entry.kind == detEntryEstimate {
-				return nil, &ErrEstimateDependency{BlockingTx: c.txIndex}
-			}
-			if !c.entry.exists {
-				return &VersionedValue{
-					Value:   StateObjectValue{},
-					Version: BlockSTMVersion(c.txIndex, c.entry.incarnation),
-				}, nil
-			}
-		}
-		if history := account.objectHistory(key); history != nil {
-			if c, ok := history.resolveField(cutoffGas, readerTx); ok {
-				if c.entry.kind == detEntryEstimate {
-					return nil, &ErrEstimateDependency{BlockingTx: c.txIndex}
-				}
-				return &VersionedValue{
-					Value:   c.entry.value,
-					Version: BlockSTMVersion(c.txIndex, c.entry.incarnation),
-				}, nil
-			}
-		}
+	value, version, estimateTx, found := b.resolveFieldRead(b.loadAccount(addr), key, cutoffGas, readerTx)
+	if estimateTx >= 0 {
+		return nil, &ErrEstimateDependency{BlockingTx: estimateTx}
+	}
+	if found {
+		return &VersionedValue{Value: value, Version: version}, nil
 	}
 	return b.readBaseline(addr, key, workerID)
+}
+
+// resolveFieldRead resolves the value and version a reader at (cutoffGas,
+// readerTx) observes for a non-balance field. It applies the lifecycle rule
+// of the BlockSTM store's resolveFieldRead (and of WriteBack's
+// shouldApplyField) to the entries visible at the cutoff:
+//   - a self-destruct shadows every non-balance field at the destruct's
+//     version, even though the per-field history may still hold the
+//     pre-destruct value;
+//   - a (re-)creation voids field entries from older transactions, and an
+//     account (re-)created in the block reads empty rather than falling
+//     through to the baseline (CreateAccount resets every non-balance
+//     field). Without this, a slot written by a transaction that created and
+//     self-destructed a contract would leak into a later re-creation at the
+//     same address.
+//
+// Read and validation's currentFieldVersion both resolve through this
+// helper, so validation re-derives exactly the version Read records. Balance
+// is excluded: the fold resolves it, and a destruct's zeroing Set entry
+// applies the shadow there.
+//
+// estimateTx >= 0 reports a blocking estimate; found=false means the reader
+// falls through to the baseline at COMMITTED_VERSION. A field entry voided by
+// the lifecycle rule never blocks on its estimate: it cannot affect the
+// result, so depending on it would be a spurious dependency.
+func (b *StateDBDeterministicBlockSTMBlockState) resolveFieldRead(account *detAccountState, key AccountFieldKey, cutoffGas uint64, readerTx int) (value StateObjectValue, version ObjectVersion, estimateTx int, found bool) {
+	if account == nil {
+		return StateObjectValue{}, 0, -1, false
+	}
+	life, hasLife := account.existence.resolve(cutoffGas, readerTx)
+	var lifeVersion ObjectVersion
+	if hasLife {
+		if life.entry.kind == detEntryEstimate {
+			return StateObjectValue{}, 0, life.txIndex, false
+		}
+		lifeVersion = BlockSTMVersion(life.txIndex, life.entry.incarnation)
+		if !life.entry.exists {
+			return StateObjectValue{}, lifeVersion, -1, true
+		}
+	}
+	if history := account.objectHistory(key); history != nil {
+		if c, ok := history.resolveField(cutoffGas, readerTx); ok {
+			if hasLife && c.txIndex < life.txIndex {
+				return StateObjectValue{}, lifeVersion, -1, true
+			}
+			if c.entry.kind == detEntryEstimate {
+				return StateObjectValue{}, 0, c.txIndex, false
+			}
+			return c.entry.value, BlockSTMVersion(c.txIndex, c.entry.incarnation), -1, true
+		}
+	}
+	if hasLife {
+		return StateObjectValue{}, lifeVersion, -1, true
+	}
+	return StateObjectValue{}, 0, -1, false
 }
 
 // readBalance runs the decreasing-order fold. The result always carries a
@@ -871,12 +900,11 @@ func (b *StateDBDeterministicBlockSTMBlockState) selectRecordedReadSet(txIndex i
 }
 
 // validateReadSet re-resolves every recorded read through the FULL read rule
-// — including the existence/destruct gating — so a read that was served by
-// the destruct gate re-resolves to the lifecycle entry's version and passes
-// while the destruct stands. This is an intentional divergence from the
-// existing BlockSTM store's currentValueVersion, which walks only the field
-// history; transplanting that here would make cross-tx destruct-gated reads
-// permanently mismatch and livelock.
+// — including the lifecycle gating of resolveFieldRead — so a read served by
+// a destruct or (re-)creation re-resolves to the lifecycle entry's version
+// and passes while that lifecycle entry stands, as in the BlockSTM store's
+// currentValueVersion. Walking only the field history would make such reads
+// mismatch forever and livelock.
 func (b *StateDBDeterministicBlockSTMBlockState) validateReadSet(rs *TxReadSet, cutoffGas uint64, readerTx int, workerID int) bool {
 	if rs == nil {
 		return true
@@ -926,33 +954,18 @@ func (b *StateDBDeterministicBlockSTMBlockState) validateReadSet(rs *TxReadSet, 
 }
 
 // currentFieldVersion resolves the version a reader at (cutoffGas, readerTx)
-// would observe for a non-balance key right now, applying the same destruct
-// gating as Read. ok=false means the resolution hit an estimate (cannot
-// validate yet — treat as mismatch).
+// would observe for a non-balance key right now, through resolveFieldRead as
+// Read does. ok=false means the resolution hit an estimate (cannot validate
+// yet — treat as mismatch).
 func (b *StateDBDeterministicBlockSTMBlockState) currentFieldVersion(account *detAccountState, key AccountFieldKey, cutoffGas uint64, readerTx int) (ObjectVersion, bool) {
-	if account == nil {
-		return COMMITTED_VERSION, true
-	}
-	if c, ok := account.existence.resolve(cutoffGas, readerTx); ok {
-		if c.entry.kind == detEntryEstimate {
-			return 0, false
-		}
-		if !c.entry.exists {
-			return BlockSTMVersion(c.txIndex, c.entry.incarnation), true
-		}
-	}
-	history := account.objectHistory(key)
-	if history == nil {
-		return COMMITTED_VERSION, true
-	}
-	c, ok := history.resolveField(cutoffGas, readerTx)
-	if !ok {
-		return COMMITTED_VERSION, true
-	}
-	if c.entry.kind == detEntryEstimate {
+	_, version, estimateTx, found := b.resolveFieldRead(account, key, cutoffGas, readerTx)
+	if estimateTx >= 0 {
 		return 0, false
 	}
-	return BlockSTMVersion(c.txIndex, c.entry.incarnation), true
+	if !found {
+		return COMMITTED_VERSION, true
+	}
+	return version, true
 }
 
 func (b *StateDBDeterministicBlockSTMBlockState) currentExistsVersion(account *detAccountState, cutoffGas uint64, readerTx int) (ObjectVersion, bool) {

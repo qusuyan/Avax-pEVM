@@ -206,15 +206,15 @@ func TestDetBlockSTMRetractFallThrough(t *testing.T) {
 	detPublishStorage(s, 0, 0, 50, addr, slotB, common.HexToHash("0x0b"))
 
 	// tx 1 incarnation 0 writes both slots; aborted; incarnation 1 writes
-	// only slotA -> slotB retracted at inc 1's publish gas.
+	// only slotA -> slotB retracted at inc 1's publish gas. tx 1 writes to
+	// the account tx 0 created without re-creating it: a re-creation would
+	// void tx 0's slotB.
 	ws := NewTxWriteSet()
-	ws.CreateAccount(addr)
 	ws.Set(addr, StorageKey(slotA), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1a"))))
 	ws.Set(addr, StorageKey(slotB), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x1b"))))
 	s.Record(1, 0, 100, NewTxReadSet(), ws)
 	s.AppendEstimates(1, 0, 150)
 	ws = NewTxWriteSet()
-	ws.CreateAccount(addr)
 	ws.Set(addr, StorageKey(slotA), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0x2a"))))
 	dnwk := s.Record(1, 1, 200, NewTxReadSet(), ws)
 	if !dnwk {
@@ -405,8 +405,8 @@ func TestDetBlockSTMValidationCatchesDeltaBelowLatest(t *testing.T) {
 // Cross-tx destruct-gated reads must validate: a predecessor writes a field,
 // a later predecessor destructs the account without writing that field, and
 // a successor's read (served empty at the lifecycle version) re-resolves to
-// the same lifecycle version. This is the intentional divergence from the
-// existing store's field-only currentValueVersion.
+// the same lifecycle version, because validation resolves through the same
+// lifecycle rule as Read instead of the field history alone.
 func TestDetBlockSTMValidationOfDestructGatedRead(t *testing.T) {
 	addr := common.HexToAddress("0x9999999999999999999999999999999999999999")
 	slot := common.HexToHash("0x1")
@@ -438,6 +438,81 @@ func TestDetBlockSTMValidationOfDestructGatedRead(t *testing.T) {
 	*rs.GetObjectVersionCache(addr, StorageKey(slot)) = got
 	if !s.validateReadSet(rs, 400, 4, 0) {
 		t.Fatalf("destruct-gated read must validate while the destruct stands")
+	}
+}
+
+// A contract created and self-destructed in one transaction (EIP-6780), then
+// re-created at the same address by a later transaction, must not leak the
+// first incarnation's storage: the re-creation voids every older field entry,
+// so a successor reads the slot as empty at the re-creation's version, as in
+// the BlockSTM store's resolveFieldRead. Validation resolves the same way: a
+// read served before the re-creation was visible (empty at the destruct's
+// version) fails once it is, although the destructing transaction's own
+// storage entry carries that same version.
+func TestDetBlockSTMRecreateVoidsOlderFieldEntries(t *testing.T) {
+	addr := common.HexToAddress("0xaaaa000000000000000000000000000000000009")
+	slot := common.HexToHash("0x1")
+	s := newDetBlockSTMStateForTest(t, 5, 1)
+
+	// tx 0 creates the contract, writes the slot, and self-destructs it.
+	ws := NewTxWriteSet()
+	ws.CreateAccount(addr)
+	ws.Set(addr, NonceKey(), testStateObjectValuePtr(NewNonceValue(1)))
+	ws.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xaa"))))
+	if !ws.DestructAccount6780(addr) {
+		t.Fatalf("an account created in the same transaction must self-destruct")
+	}
+	s.Record(0, 0, 100, NewTxReadSet(), ws)
+
+	// tx 4 reads the slot while only the destruct is visible, and publishes.
+	before := detReadStorage(t, s, addr, slot, 150, 4)
+	if !before.Value.IsEmpty() || before.Version != BlockSTMVersion(0, 0) {
+		t.Fatalf("read after the destruct = %+v, want empty at tx 0's version", before)
+	}
+	rs := NewTxReadSet()
+	*rs.GetObjectVersionCache(addr, StorageKey(slot)) = before
+	s.Record(4, 0, 160, rs, NewTxWriteSet())
+
+	// tx 1 re-creates the contract without writing the slot.
+	ws = NewTxWriteSet()
+	ws.CreateAccount(addr)
+	ws.Set(addr, NonceKey(), testStateObjectValuePtr(NewNonceValue(1)))
+	s.Record(1, 0, 200, NewTxReadSet(), ws)
+
+	got := detReadStorage(t, s, addr, slot, 300, 4)
+	if v, _ := got.Value.Storage(); !got.Value.IsEmpty() {
+		t.Fatalf("the re-created contract leaked the destructed incarnation's slot value %v", v)
+	}
+	if got.Version != BlockSTMVersion(1, 0) {
+		t.Fatalf("read after the re-creation version %d, want tx 1's version", got.Version)
+	}
+	if s.ValidateReadSetAt(4, 300, 0) {
+		t.Fatalf("a read served before the re-creation must fail validation once the re-creation is visible")
+	}
+	if !s.ValidateReadSetAt(4, 200, 0) {
+		t.Fatalf("below the re-creation's stamp the read must still validate")
+	}
+	reread := NewTxReadSet()
+	*reread.GetObjectVersionCache(addr, StorageKey(slot)) = got
+	if !s.validateReadSet(reread, 300, 4, 0) {
+		t.Fatalf("the read after the re-creation must validate")
+	}
+
+	// An estimate on the voided entry cannot change the read, so it does
+	// not block it.
+	s.AppendEstimates(0, 0, 250)
+	got = detReadStorage(t, s, addr, slot, 300, 4)
+	if !got.Value.IsEmpty() || got.Version != BlockSTMVersion(1, 0) {
+		t.Fatalf("read with tx 0 aborted = %+v, want empty at tx 1's version", got)
+	}
+
+	// A write after the re-creation is visible as usual.
+	ws = NewTxWriteSet()
+	ws.Set(addr, StorageKey(slot), testStateObjectValuePtr(NewStorageValue(common.HexToHash("0xcc"))))
+	s.Record(2, 0, 350, NewTxReadSet(), ws)
+	got = detReadStorage(t, s, addr, slot, 400, 4)
+	if v, _ := got.Value.Storage(); v != common.HexToHash("0xcc") || got.Version != BlockSTMVersion(2, 0) {
+		t.Fatalf("read after tx 2's write = %+v, want tx 2's value", got)
 	}
 }
 

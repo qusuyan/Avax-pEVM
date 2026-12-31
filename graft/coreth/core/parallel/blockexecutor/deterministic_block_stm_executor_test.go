@@ -138,8 +138,8 @@ func TestDetSchedulerAbortAndReexecution(t *testing.T) {
 	s.finishExecutionPublish(0, 0, 30, false)
 	s.finishExecutionPublish(1, 0, 35, false)
 
-	// The validation of tx0 is claimed at 40 and fails; rev 8: the abort is
-	// stamped at the strict cutoff, i.e. the claim position itself.
+	// The validation of tx0 is claimed at 40 and fails; the abort is stamped
+	// at the strict cutoff, i.e. the claim position itself.
 	if c := s.claim(40, afford); c.kind != detClaimValidate || c.txIndex != 0 {
 		t.Fatalf("claim = %+v", c)
 	}

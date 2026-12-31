@@ -3,6 +3,7 @@ package blockexecutor
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -513,7 +514,130 @@ func TestPrebuiltScheduleStopBreaksWaits(t *testing.T) {
 	}
 }
 
+// ---------- Skip mode ----------
+
+// TestPrebuiltScheduleSkipInvalidLateExecuteDropsTx: E(1) is scheduled at
+// 22_000, but V(0)'s commit leaves worker 0 at 22_001. Under
+// PrebuiltSkipInvalid all of tx 1 is dropped: E(1) never runs, V(1) is
+// skipped, and V(2) walks back past tx 1 to V(0).
+func TestPrebuiltScheduleSkipInvalidLateExecuteDropsTx(t *testing.T) {
+	recorder := newRuntimeRecorder(nil)
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 22_000, WorkerID: 0}, Validate: TaskSlot{Gas: 50_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 50_000, WorkerID: 0}, Validate: TaskSlot{Gas: 74_000, WorkerID: 0}},
+	}}
+	cfg := Config{Workers: 1, PrebuiltSkipInvalid: true}
+	ex, err := newPrebuiltScheduleExecutor(cfg, newTestRuntime(3, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	res, err := ex.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	requireSkippedTxs(t, res, recorder, 3, 1)
+	if got := recorder.execCalls[1]; got != 0 {
+		t.Fatalf("E(1) ran %d times, want 0", got)
+	}
+	// Cumulative gas covers only the transactions that remain.
+	if got, want := res.Receipts[2].CumulativeGasUsed, res.Receipts[0].GasUsed+res.Receipts[2].GasUsed; got != want {
+		t.Fatalf("receipt 2 cumulative gas = %d, want %d", got, want)
+	}
+}
+
+// TestPrebuiltScheduleSkipInvalidLateValidateSkipsTx: V(1) is scheduled at
+// 22_500 on worker 1, below E(1)'s end at 23_000. Under PrebuiltSkipInvalid
+// tx 1 is skipped (E(1) ran but nothing is committed), and V(2) on worker 1
+// walks back past tx 1 to V(0) on worker 0.
+func TestPrebuiltScheduleSkipInvalidLateValidateSkipsTx(t *testing.T) {
+	recorder := newRuntimeRecorder(nil)
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 22_000, WorkerID: 0}},
+		{Execute: TaskSlot{Gas: 0, WorkerID: 1}, Validate: TaskSlot{Gas: 22_500, WorkerID: 1}},
+		{Execute: TaskSlot{Gas: 23_000, WorkerID: 1}, Validate: TaskSlot{Gas: 47_000, WorkerID: 1}},
+	}}
+	cfg := Config{Workers: 2, PrebuiltSkipInvalid: true}
+	ex, err := newPrebuiltScheduleExecutor(cfg, newTestRuntime(3, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	res, err := ex.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	requireSkippedTxs(t, res, recorder, 3, 1)
+	if got := recorder.execCalls[1]; got != 1 {
+		t.Fatalf("E(1) ran %d times, want 1", got)
+	}
+}
+
+// TestPrebuiltScheduleSkipInvalidRule3SkipsTx: V(0) on worker 1 at gas 0
+// precedes E(0)'s end on worker 0, the Rule 3 violation of
+// TestPrebuiltScheduleRule3RuntimePredecessorFinishedLate. Under
+// PrebuiltSkipInvalid tx 0 is skipped instead of aborting the block.
+func TestPrebuiltScheduleSkipInvalidRule3SkipsTx(t *testing.T) {
+	recorder := newRuntimeRecorder(nil)
+	sched := &Schedule{Txs: []TxPlacement{
+		{Execute: TaskSlot{Gas: 0, WorkerID: 0}, Validate: TaskSlot{Gas: 0, WorkerID: 1}},
+	}}
+	cfg := Config{Workers: 2, PrebuiltSkipInvalid: true}
+	ex, err := newPrebuiltScheduleExecutor(cfg, newTestRuntime(1, recorder), sched)
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	res, err := ex.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	requireSkippedTxs(t, res, recorder, 1, 0)
+}
+
+// TestPrebuiltScheduleSkipFailedSkipsInsteadOfReexecuting: V(0) fails
+// validation once. Without the flag, its reexecution overruns E(1)'s slot and
+// the block aborts (TestPrebuiltScheduleReexecutionInvalidatesScheduleForLaterTasks).
+// Under PrebuiltSkipFailed tx 0 is skipped without reexecution, so V(0) stays
+// in its slot and tx 1 commits.
+func TestPrebuiltScheduleSkipFailedSkipsInsteadOfReexecuting(t *testing.T) {
+	recorder := newRuntimeRecorder(map[int]bool{0: true})
+	cfg := Config{Workers: 1, PrebuiltSkipFailed: true}
+	ex, err := newPrebuiltScheduleExecutor(cfg, newTestRuntime(2, recorder), singleWorkerStandardSchedule(2))
+	if err != nil {
+		t.Fatalf("new executor: %v", err)
+	}
+	res, err := ex.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	requireSkippedTxs(t, res, recorder, 2, 0)
+	if got := recorder.execCalls[0]; got != 1 {
+		t.Fatalf("tx 0 executed %d times, want 1 (no reexecution)", got)
+	}
+}
+
 // ---------- Helpers ----------
+
+// requireSkippedTxs checks that exactly the skipped transactions have a nil
+// receipt and that the others committed in transaction order.
+func requireSkippedTxs(t *testing.T, res RunResult, recorder *runtimeRecorder, txCount int, skipped ...int) {
+	t.Helper()
+	if len(res.Receipts) != txCount {
+		t.Fatalf("got %d receipts, want %d", len(res.Receipts), txCount)
+	}
+	var wantCommits []int
+	for i, r := range res.Receipts {
+		isSkipped := slices.Contains(skipped, i)
+		if (r == nil) != isSkipped {
+			t.Fatalf("receipt %d = %v, want nil exactly for skipped txs %v", i, r, skipped)
+		}
+		if !isSkipped {
+			wantCommits = append(wantCommits, i)
+		}
+	}
+	if !slices.Equal(recorder.commitOrder, wantCommits) {
+		t.Fatalf("commit order = %v, want %v", recorder.commitOrder, wantCommits)
+	}
+}
 
 // singleWorkerStandardSchedule returns a 1-worker schedule whose every gas
 // value matches the worker's natural live gas progression under the default
